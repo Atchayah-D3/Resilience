@@ -212,6 +212,13 @@ as NL-N-I01 run 803dfa.
   accepted, the run records whether the login holds the right to set that parameter.
 - **FR-007**: Limit test 1 runs as in 1a: one process (no helpers for that one transaction, even
   though the session raised its helpers), and must end with 53400 (`temp_limit_enforced`).
+  Each sorted row carries a 500-character column, so the 1 GB of work_mem and the 4 GB limit are
+  filled within the hold (run 81cf71, 27 Nov 2026: with 50 characters, 283 warehouses and the CPU
+  98-100% busy, it had written 3.93 GB when the hold ended). `temp_limit_enforced` is true only
+  for 53400, false when the whole sort finished, and **not measured** when the test was cancelled
+  at the end of the hold or ended by another error (the limit was never reached; still a fail).
+  `temp_gb_written` is counted until the report sessions have closed (the server counts a
+  temporary file only when it is closed); without that reading it is not measured.
 - **FR-008**: Limit test 2 runs as in 1a; in 1b the run is not refused because the session's time
   limit is off, the harness cancels it at the end of the fault, and its run time is recorded
   (not judged).

@@ -75,6 +75,7 @@ SAMPLE_RETRY_S = 5.0
 WORST_SECONDS = 10                   # the customers' slowest seconds of the hold, for the main wait
 # Run 1b: the server's answer to a session that may not change a setting (temp_file_limit: superuser only)
 INSUFFICIENT_PRIVILEGE = "42501"
+TEMP_LIMIT_SQLSTATE = "53400"            # temporary file size exceeds temp_file_limit
 # the report login's settings compared before and after a 1b run (the role itself, never a session's)
 ROLE_KEYS = ("role_exists", "role_can_login", "role_connection_limit", "role_max_parallel_workers_per_gather",
              "role_work_mem", "role_temp_file_limit", "role_statement_timeout")
@@ -666,7 +667,7 @@ class AnalyticsLoadFault(HeldFault):
             out.update({"report_helpers_total_max": max(int(s.get("helpers_total") or 0) for s in samples)} if samples
                        else self._not("report_helpers_total_max", "no activity sample was taken while the reports ran"))
         if self._declared("temp_gb_written"):
-            out.update(self._temp_written(samples))
+            out.update(self._temp_written(state))
         tests = state.get("limit_tests") or {}
         if self._declared("limit_test_2_ran_s"):
             timed = tests.get("limit_timeout")
@@ -737,16 +738,33 @@ class AnalyticsLoadFault(HeldFault):
             return self._not(name, "the write prober recorded fewer than two successful writes around the hold")
         return {name: round(max(b - a for a, b in zip(ok, ok[1:])) / 1e9, 3)}
 
-    def _temp_written(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
-        """Temporary bytes the database wrote while the reports ran (pg_stat_database, every
-        session's; the customers write next to none)."""
+    @staticmethod
+    def _temp_counted(state: dict[str, Any]) -> tuple[int | None, int | None, str | None]:
+        """(bytes, files, None) the database counted as temporary data from the reports' first
+        sample to the reading taken once their sessions had closed (pg_stat_database, every
+        session's; the customers write next to none), or (None, None, why). The server counts a
+        file only when it is closed: a report cancelled at the end of the hold is counted only in
+        the reading after the close, so without that reading the figure would be too low."""
+        known = [s for s in state.get("samples") or [] if s.get("temp_bytes") is not None]
+        if not known:
+            return None, None, "no sample of the database's temporary bytes was taken while the reports ran"
+        closed = state.get("closed_sample") or {}
+        if closed.get("error") or closed.get("temp_bytes") is None:
+            return None, None, ("the database's temporary bytes were not read after the report sessions closed (the "
+                                "server counts a file only when it is closed, so the files of a report cancelled at "
+                                f"the end of the hold would be missing): {closed.get('error') or 'no reading'}")
+        written = max(0, int(closed["temp_bytes"]) - int(known[0]["temp_bytes"]))
+        files = max(0, int(closed.get("temp_files") or 0) - int(known[0].get("temp_files") or 0))
+        return written, files, None
+
+    def _temp_written(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Temporary data the database wrote for the reports, counted until their sessions closed."""
         name = "temp_gb_written"
-        known = [s for s in samples if s.get("temp_bytes") is not None]
-        if len(known) < 2:
-            return self._not(name, "fewer than two samples of the database's temporary bytes")
-        written = int(known[-1]["temp_bytes"]) - int(known[0]["temp_bytes"])
-        self.ctx.facts["temp_files_written"] = int(known[-1].get("temp_files") or 0) - int(known[0].get("temp_files") or 0)
-        return {name: round(max(0, written) / 1024 ** 3, 3)}
+        written, files, why = self._temp_counted(state)
+        if written is None:
+            return self._not(name, why or "unknown")
+        self.ctx.facts["temp_files_written"] = files
+        return {name: round(written / 1024 ** 3, 3)}
 
     def _record_waits(self, events: list[Any]) -> None:
         """facts["analytics_waits"]: what the sessions waited on in the baseline and the hold. Evidence
@@ -843,11 +861,7 @@ class AnalyticsLoadFault(HeldFault):
             return {}
         tests = state.get("limit_tests") or {}
         out: dict[str, Any] = {}
-        temp = tests.get("limit_temp")
-        if temp is None:
-            out.update(self._not("temp_limit_enforced", "limit test 1 never ended (or never started)"))
-        else:
-            out["temp_limit_enforced"] = temp.get("outcome") == "error" and temp.get("sqlstate") == "53400"
+        out.update(self._temp_limit(tests.get("limit_temp"), state))
         timed = tests.get("limit_timeout")
         timeout = duration_s((self._observed or {}).get("role_statement_timeout"))
         if timed is None or timeout is None:
@@ -860,6 +874,28 @@ class AnalyticsLoadFault(HeldFault):
             out["statement_timeout_enforced"] = (timed.get("outcome") == "error" and timed.get("sqlstate") == "57014"
                                                  and overrun <= TIMEOUT_TOLERANCE_S)
         return out
+
+    def _temp_limit(self, temp: dict[str, Any] | None, state: dict[str, Any]) -> dict[str, Any]:
+        """Limit test 1: True only when temp_file_limit stopped it (53400); False when the whole
+        sort finished (more than the limit was written and nothing stopped it). Ended any other way
+        (cancelled at the end of the hold, another error) the limit was never reached: not measured,
+        never False -- it says nothing about whether the database enforces the limit."""
+        name = "temp_limit_enforced"
+        if temp is None:
+            return self._not(name, "limit test 1 never ended (or never started)")
+        outcome, code = temp.get("outcome"), temp.get("sqlstate")
+        if outcome == "error" and code == TEMP_LIMIT_SQLSTATE:
+            return {name: True}
+        if outcome == "completed":
+            return {name: False}
+        written, _, _ = self._temp_counted(state)
+        so_far = (f"; the database had written {written / 1024 ** 3:.2f} GB of temporary data for the reports in all"
+                  if written is not None else "")
+        if outcome == "cancelled":
+            return self._not(name, f"limit test 1 did not reach the temp_file_limit: it was still sorting when the "
+                                   f"reports were ended and was cancelled after {temp.get('seconds')} s{so_far}")
+        return self._not(name, f"limit test 1 was ended before reaching the temp_file_limit, by "
+                               f"{code or 'an error'}: {temp.get('error') or outcome}{so_far}")
 
     def _customer_limit_errors(self) -> dict[str, Any]:
         """Customer transactions that failed with a limit's error code: from the workload's

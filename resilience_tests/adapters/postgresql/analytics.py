@@ -94,10 +94,15 @@ Q4_SQL = (f"SELECT sum(ol_amount), count(*) FROM {S}.order_line "
           f"WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id BETWEEN $3 AND $3 + 1999")
 Q4_FIRST_ORDER_MAX = 1001        # orders 1..3,000 per district at load; 2,000 of them per query
 DISTRICTS = 10
-# Limit test 1: every order line sorted with an extra 50-character column, without helpers
+LIMIT_TEMP_PAD = 500             # characters added to every row limit test 1 sorts (see below)
+# Limit test 1: every order line sorted with an extra 500-character column, without helpers
 # (temp_file_limit counts per process; split over 3 processes each part could stay under it).
 # $1: the rows minus 10, so the whole table must be sorted but only 10 rows come back.
-LIMIT_TEMP_SQL = (f"SELECT *, repeat('x', 50) AS pad FROM {S}.order_line "
+# 500 characters (about 620 bytes a row in the sort): the 4 GB is reached after about 8 M rows even
+# with work_mem = 1GB (run 1b). With 50 characters (about 170 bytes) it took about 30 M rows: on
+# e2-u22-3 (27 Nov 2026, 283 warehouses, 98.8 M rows, CPU 98-100% busy) limit test 1 had written
+# 3.93 GB when the 5-minute hold ended and was cancelled before the limit could stop it.
+LIMIT_TEMP_SQL = (f"SELECT *, repeat('x', {LIMIT_TEMP_PAD}) AS pad FROM {S}.order_line "
                   f"ORDER BY ol_amount DESC, ol_o_id, ol_number OFFSET $1 LIMIT 10")
 # Limit test 2: a calculation over the whole table that runs far longer than statement_timeout
 LIMIT_TIMEOUT_SQL = f"SELECT sum(ol_amount * g) FROM {S}.order_line, generate_series(1, 1000) AS g"
@@ -112,6 +117,7 @@ LIMIT_SQLSTATES = ("53400", "57014")
 START_CHECK_S = 2.0              # a report that fails at once (no permission) fails within this
 CONNECT_TIMEOUT_S = 10.0
 STOP_TIMEOUT_S = 15.0            # a cancelled query and the session's close
+CLOSED_SAMPLE_POLLS = 25         # after the stop: wait up to 25 x 0.2 s for the sessions to leave
 SERVER_GONE_POLLS = 50           # terminated backends take a moment to leave pg_stat_activity
 SERVER_GONE_PAUSE_S = 0.2
 KEEP_RECORDS = 40                # first report records kept in full (plus every one that did not complete)
@@ -531,6 +537,7 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
                 "sessions": reports["sessions"], "by_kind": {k: v.as_dict() for k, v in reports["kinds"].items()},
                 "limit_tests": reports["limit_tests"], "records": reports["records"], "failed": reports["failed"],
                 "failed_sessions": reports["failed_sessions"], "samples": reports["samples"],
+                "closed_sample": reports.get("closed_sample"),
                 "overrides": reports["overrides"], "attempts": reports["attempts"],
                 "attempt_session": reports["attempt_session"]}
 
@@ -560,9 +567,28 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
         if self._reports is not None:
             self._reports["stopped"] = True
             self._reports["stopped_mono_ns"] = time.monotonic_ns()
+            self._reports["closed_sample"] = await self._closed_sample()
         await self._close_sampler()
         return {"stopped": True, "tasks_ended": len(done), "tasks_not_ended": len(pending),
                 "sessions_closed": closed, "sessions_cut_off": cut}
+
+    async def _closed_sample(self) -> dict[str, Any]:
+        """The database's temporary-file counters once every report session has left. The server
+        counts a temporary file in pg_stat_database only when the file is closed, so the files of a
+        report cancelled at the end of the hold appear only now, never in the samples taken while
+        the reports ran. A reading that cannot be taken, or sessions that do not leave, carry an
+        `error`: what needs the reading is then not measured."""
+        last: dict[str, Any] = {}
+        for _ in range(CLOSED_SAMPLE_POLLS):
+            try:
+                last = await self.analytics_sample()
+            except Exception as exc:  # noqa: BLE001 -- recorded; temp_gb_written is then not measured
+                return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+            if not last.get("sessions_open"):
+                return last
+            await asyncio.sleep(SERVER_GONE_PAUSE_S)
+        return {**last, "error": f"{last.get('sessions_open')} report session(s) still open "
+                                 f"{CLOSED_SAMPLE_POLLS * SERVER_GONE_PAUSE_S:g} s after the stop"}
 
     async def revert_analytics(self) -> dict[str, Any]:
         detail: dict[str, Any] = {"in_process": await self.stop_analytics()}

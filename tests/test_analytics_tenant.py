@@ -342,7 +342,8 @@ def state(**extra: Any) -> dict[str, Any]:
             "attempts": [{"session": 2, "setting": "temp_file_limit", "asked": "-1", "answer": "refused",
                           "sqlstate": "42501", "error": "permission denied"}], "attempt_session": 2,
             "samples": [{"helpers_total": 6, "temp_bytes": 0, "temp_files": 0},
-                        {"helpers_total": 8, "temp_bytes": 6 * 1024 ** 3, "temp_files": 30}],
+                        {"helpers_total": 8, "temp_bytes": 2 * 1024 ** 3, "temp_files": 10}],
+            "closed_sample": {"sessions_open": 0, "temp_bytes": 6 * 1024 ** 3, "temp_files": 30},
             "limit_tests": {"limit_timeout": {"outcome": "cancelled", "seconds": 299.4}},
             "started_mono_ns": 0, "stopped_mono_ns": int(300.5e9)}
     return {**base, **extra}

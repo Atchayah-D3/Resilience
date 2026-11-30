@@ -55,7 +55,7 @@ SELECT ol_w_id, ol_d_id, ol_o_id, ol_amount FROM resilience_tpcc.order_line
 -- expected: ERROR: temporary file size exceeds temp_file_limit (53400)
 BEGIN;
 SET LOCAL max_parallel_workers_per_gather = 0;
-SELECT *, repeat('x', 50) AS pad FROM resilience_tpcc.order_line
+SELECT *, repeat('x', 500) AS pad FROM resilience_tpcc.order_line
  ORDER BY ol_amount DESC, ol_o_id, ol_number OFFSET <minus_10> LIMIT 10;
 ROLLBACK;
 ```
