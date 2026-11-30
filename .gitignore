@@ -5,3 +5,10 @@ load/jmeter/results/
 results/
 load/jmeter/jmeter.log
 __pycache__/
+
+# secrets — never commit
+.env
+rrb.env
+*.pw
+keyring/
+docker/sim/.env

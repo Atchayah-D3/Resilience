@@ -28,6 +28,9 @@
 #                          real infra, start sampler.py on each DB server with --run <same id> instead.
 #   APPS                   ","-separated app management URLs polled by the first sampler,
 #                          e.g. "http://app1:8081,http://app2:8081"
+#   POOLERS                ";"-separated name=dsn list of connection-pooler admin consoles (pgbouncer-compatible
+#                          SHOW POOLS / SHOW STATS), polled by the first sampler -> metrics/pooler.csv, e.g.
+#                          "rw=host=pgb1 port=6432 dbname=pgbouncer user=stats;ro=host=pgb2 port=6432 dbname=pgbouncer user=stats"
 #   GEN_SAMPLER [1]        also sample THIS machine's CPU as a load generator (proposal 9.2: a run is void
 #                          above 70 % generator CPU). On other generators run: sampler.py --run <id> --name genN --no-db
 #   OSTOOLS [1]            also record vmstat / iostat / sar / pidstat at 1 s into the run folder when installed
@@ -65,8 +68,8 @@ write_meta() {   # status [exit code]
 {"run": $(json_str "$RUN"), "profile": "$PROFILE", "tool": "$TOOL", "status": "$1", "load_exit_code": ${2:-null}, "interrupted_epoch": ${INTERRUPTED_EPOCH:-null},
  "started_utc": "$STARTED_UTC", "started_epoch": $STARTED_EPOCH, "ended_utc": $( [[ -n "${ENDED_UTC:-}" ]] && json_str "$ENDED_UTC" || echo null),
  "host": $(json_str "$(hostname)"), "target": $(json_str "${BASE_URL:-${PROTOCOL:-http}://${HOST:-localhost}:${PORT:-8080}}"),
- "samplers": $(json_str "$SAMPLERS"), "apps": $(json_str "$APPS"),
- "settings": {$(for v in KEYS STEPS STEP_HOLD STEP_RAMP SETTLE SPIKE_RATE SPIKE_RISE SPIKE_HOLD IDLE_RATE SMOKE_RATE SMOKE_DURATION PRE_VUS MAX_VUS NEW_CONN THINK_MS CEN_ID REMOTE; do
+ "samplers": $(json_str "$SAMPLERS"), "apps": $(json_str "$APPS"), "poolers": $(json_str "${POOLERS:-}"),
+ "settings": {$(for v in KEYS STEPS STEP_HOLD STEP_RAMP SETTLE SPIKE_RATE SPIKE_RISE SPIKE_HOLD IDLE_RATE SMOKE_RATE SMOKE_DURATION PRE_VUS MAX_VUS NEW_CONN THINK_MS CEN_ID REMOTE TARGET_RATE; do
      [[ -n "${!v:-}" ]] && printf '%s: %s, ' "$(json_str "$v")" "$(json_str "${!v}")"; done | sed 's/, $//')}}
 EOF
 }
@@ -86,6 +89,9 @@ if [[ "$SAMPLERS" != "none" && -n "$SAMPLERS" ]]; then
     [[ -n "$dsn" ]] && args+=(--dsn "$dsn")
     if (( first )) && [[ -n "$APPS" ]]; then
       IFS=',' read -ra apps <<< "$APPS"; for u in "${apps[@]}"; do args+=(--app "$u"); done
+    fi
+    if (( first )) && [[ -n "${POOLERS:-}" ]]; then
+      IFS=';' read -ra pls <<< "$POOLERS"; for pl in "${pls[@]}"; do [[ -n "$pl" ]] && args+=(--pooler "$pl"); done
     fi
     first=0
     python3 "$KIT/analysis/sampler.py" "${args[@]}" > "$DIR/sampler-$name.log" 2>&1 &

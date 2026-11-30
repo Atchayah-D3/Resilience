@@ -1,0 +1,104 @@
+# Laptop model of the quick-win topology (docker/sim/README.md), all on one Docker network:
+#   k6 (rrb-kit) -> haproxy -> api1, api2 -> pgbouncer-rw / pgbouncer-ro -> sdb-primary / sdb-replica
+# pgbouncer stands in for sdbPool (transaction mode); its numbers are NOT sdbPool's.
+#   docker compose -f docker/sim/compose.yml --env-file docker/sim/.env up -d
+name: rrb-sim
+
+x-api: &api
+  image: rrb-api:1.0.0
+  restart: unless-stopped
+  mem_limit: 1g
+  environment: &api-env
+    JAVA_OPTS: "-Xms512m -Xmx640m -XX:+UseZGC -XX:+ExitOnOutOfMemoryError"
+    DB_PRIMARY_HOST: pgbouncer-rw
+    DB_PRIMARY_PORT: "6432"
+    DB_REPLICA_ENABLED: "true"
+    DB_REPLICA_HOST: pgbouncer-ro
+    DB_REPLICA_PORT: "6432"
+    DB_NAME: ${DB_NAME:-rrb_off}
+    DB_USER: rrb_app
+    DB_PASSWORD: ${DB_PASSWORD:?set in .env}
+    RRB_TOKEN_SECRET: ${RRB_TOKEN_SECRET:?set in .env}
+    DB_PRIMARY_POOL_SIZE: ${APP_POOL_SIZE:-30}
+    DB_REPLICA_POOL_SIZE: ${APP_POOL_SIZE:-30}
+  depends_on: [pgbouncer-rw, pgbouncer-ro]
+
+x-pgbouncer: &pgbouncer
+  image: edoburu/pgbouncer:latest
+  restart: unless-stopped
+  environment: &pgb-env
+    DB_USER: rrb_app
+    DB_PASSWORD: ${DB_PASSWORD}
+    AUTH_TYPE: scram-sha-256
+    LISTEN_PORT: "6432"
+    POOL_MODE: transaction
+    MAX_CLIENT_CONN: "2000"
+    DEFAULT_POOL_SIZE: ${PGB_POOL_SIZE:-40}
+    RESERVE_POOL_SIZE: "0"
+    IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+    ADMIN_USERS: rrb_app
+    STATS_USERS: rrb_app
+
+services:
+  sdb-primary:
+    image: rrb-shaktidb:18.6.3.0
+    restart: unless-stopped
+    shm_size: 256m
+    environment: {ROLE: primary, POSTGRES_PASSWORD: "${PG_SUPERUSER_PASSWORD:?set in .env}"}
+    volumes: ["sdb-primary:/var/lib/shaktidb/data", "sdb-keyring:/var/lib/shaktidb/keyring"]
+    ports: ["127.0.0.1:${PRIMARY_PORT:-5450}:5432"]
+  sdb-replica:
+    image: rrb-shaktidb:18.6.3.0
+    restart: unless-stopped
+    shm_size: 256m
+    environment: {ROLE: replica, PRIMARY_HOST: sdb-primary, SLOT: replica1, POSTGRES_PASSWORD: "${PG_SUPERUSER_PASSWORD}"}
+    volumes: ["sdb-replica:/var/lib/shaktidb/data", "sdb-keyring:/var/lib/shaktidb/keyring"]
+    ports: ["127.0.0.1:${REPLICA_PORT:-5451}:5432"]
+    depends_on: [sdb-primary]
+
+  haproxy:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    ports: ["8180:8080", "8404:8404"]
+    depends_on: [api1, api2]
+
+  api1: *api
+  api2: *api
+
+  pgbouncer-rw:
+    <<: *pgbouncer
+    environment: {<<: *pgb-env, DB_HOST: sdb-primary, DB_PORT: "5432"}
+    depends_on: [sdb-primary]
+  pgbouncer-ro:
+    <<: *pgbouncer
+    environment: {<<: *pgb-env, DB_HOST: sdb-replica, DB_PORT: "5432"}
+    depends_on: [sdb-replica]
+
+  # Monitoring is opt-in (--profile monitoring): on the real setup it runs on its own host, and on
+  # the laptop Grafana's background work competes with the system under test.
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.retention.time=7d]
+    volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "prometheus-data:/prometheus"]
+    ports: ["9090:9090"]
+  grafana:
+    image: grafana/grafana:13.3.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment: {GF_SECURITY_ADMIN_PASSWORD: admin, GF_AUTH_ANONYMOUS_ENABLED: "true", GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer}
+    volumes:
+      - ../../monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  sdb-primary:
+  sdb-replica:
+  sdb-keyring:
+  prometheus-data:
+  grafana-data:

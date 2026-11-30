@@ -1,0 +1,8 @@
+results
+app
+local
+monitoring
+**/__pycache__
+load/*.csv
+load/jmeter
+*.log

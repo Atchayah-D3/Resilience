@@ -207,6 +207,25 @@ def window_metrics(meta, ticks, texts, a, b, sessions):
     per_s = lambda v: None if v is None else v / dt
     per_sess = lambda v: None if (v is None or not sessions) else v / sessions
 
+    # ---------------------------------------------------------------- connection poolers
+    if meta.get("poolers"):
+        pl = {}
+        for n in meta["poolers"]:
+            xs = [((t.get("pooler") or {}).get(n) or {}) for t in ts]
+            ok = [x for x in xs if x and "error" not in x]
+            if not ok:
+                continue
+            q0, q1 = ok[0], ok[-1]
+            dx = (q1.get("total_xact_count") or 0) - (q0.get("total_xact_count") or 0)
+            dw = (q1.get("total_wait_time") or 0) - (q0.get("total_wait_time") or 0)
+            pl[n] = {"xact_s": dx / dt if dx >= 0 else None,
+                     "avg_wait_ms": dw / dx / 1000 if dx > 0 and dw >= 0 else None,
+                     "cl_waiting_max": max(x.get("cl_waiting") or 0 for x in ok),
+                     "maxwait_ms": 1000 * max(x.get("maxwait_s") or 0 for x in ok),
+                     "sv_max": max((x.get("sv_active") or 0) for x in ok),
+                     "errors": len(xs) - len(ok)}
+        m["poolers"] = pl
+
     # ---------------------------------------------------------------- database
     if m["role"] != "generator":
         db0, db1 = t0.get("db"), t1.get("db")
@@ -548,13 +567,20 @@ def main():
     ap.add_argument("--max-error", type=float, default=0.001, help="max request error rate (default 0.1%%)")
     ap.add_argument("--min-achieved", type=float, default=0.98, help="achieved/target sessions (default 0.98)")
     ap.add_argument("--no-index", action="store_true", help="do not refresh <results>/index.html")
-    ap.add_argument("--target-rate", type=int, default=25000,
-                    help="sessions/s the acceptance criteria are evaluated at (proposal: 25,000)")
+    ap.add_argument("--target-rate", type=int, default=None,
+                    help="sessions/s the acceptance criteria are evaluated at (default: TARGET_RATE "
+                         "recorded in run.json by run_test.sh, else the proposal's 25,000)")
     ap.add_argument("--headroom", type=float, default=1.2, help="AC-01 headroom factor (proposal: 1.2)")
     a = ap.parse_args()
     limits = {k: float(v) for k, v in (x.split("=") for x in a.p99.split(","))}
     run = os.path.abspath(a.run_dir)
     name = os.path.basename(run)
+    if a.target_rate is None:   # re-analysis evaluates at the same target as the original run
+        try:
+            with open(os.path.join(run, "run.json")) as f:
+                a.target_rate = int(json.load(f)["settings"]["TARGET_RATE"])
+        except (OSError, ValueError, KeyError, TypeError):
+            a.target_rate = 25000
 
     summaries, plans = load_k6(run)
     if plans:
@@ -900,6 +926,18 @@ def main():
                     if any((m.get("app_db_errors") or {}).values()) or not m.get("app_http") else "0",
                     fmt(m.get("app_cpu_max_pct"), 0, "%"), fmt(m.get("app_gc_pct"), 2, "%"),
                     fmt(m.get("app_gc_max_ms"), 0, " ms"), fdict(m.get("app_http"))))
+            R.append("")
+        if samplers[sname][0].get("poolers"):
+            R += [f"### Connection poolers (sampled by {sname})", "",
+                  "pgbouncer-compatible admin console (`SHOW POOLS` / `SHOW STATS`). Clients waiting > 0 means "
+                  "the pooler's server pool is the queue, not the database.", "",
+                  "| step | pooler | transactions/s | avg pool wait | max clients waiting | max wait | max server conns busy | samples failed |",
+                  "|---:|---|---:|---:|---:|---:|---:|---:|"]
+            for s in ordered:
+                for pn, pm in sorted(((s["db"].get(sname) or {}).get("poolers") or {}).items()):
+                    R.append("| {:,} | {} | {} | {} | {} | {} | {} | {} |".format(
+                        s["target"], pn, fmt(pm.get("xact_s"), 0), fmt(pm.get("avg_wait_ms"), 3, " ms"),
+                        pm["cl_waiting_max"], fmt(pm.get("maxwait_ms"), 0, " ms"), pm["sv_max"], pm["errors"]))
             R.append("")
     R += ["## Notes", "",
           "- p99/p95 with several generators = worst generator (conservative); counts are summed.",

@@ -15,6 +15,9 @@ per-second VALUES (rates, %, ms), so nobody has to diff counters by hand:
   metrics/app.csv               app servers (summed): requests/s by status and endpoint, server-side
                                 p50/p99 per endpoint, DB transaction p99 (AC-02/AC-03), pool
                                 active/waiting/timeouts, JVM CPU, GC
+  metrics/pooler.csv            connection pooler(s) (pgbouncer-compatible, sampler --pooler): clients
+                                active / waiting, server connections, max wait, transactions/s, avg
+                                pool wait and transaction time per transaction
   metrics/events.jsonl          everything above as one time-ordered stream, plus run_start,
                                 step_start/step_end, interrupted and run_end markers
   metrics/README.md             what every column means
@@ -318,6 +321,36 @@ APP_DOC = [
 ]
 
 
+POOLER_DOC = [
+    ("<p>_cl_active", "client connections linked to a server connection or idle (app pool connections)"),
+    ("<p>_cl_waiting", "clients waiting for a server connection (pooler queue: > 0 means the pool is too small)"),
+    ("<p>_sv_active / _sv_idle / _sv_used", "server connections to the database: in use / idle / idle after use"),
+    ("<p>_maxwait_ms", "longest current client wait for a server connection"),
+    ("<p>_xact_s", "transactions per second through the pooler"),
+    ("<p>_avg_wait_ms", "average time a transaction waited for a server connection in this second"),
+    ("<p>_avg_xact_ms", "average transaction time seen by the pooler in this second"),
+]
+
+
+def pooler_row(p0, p1, dt, names):
+    row = {}
+    for n in names:
+        x0, x1 = ((p0.get("pooler") or {}).get(n) or {}), ((p1.get("pooler") or {}).get(n) or {})
+        if "error" in x1 or not x1:
+            continue
+        for k in ("cl_active", "cl_waiting", "sv_active", "sv_idle", "sv_used"):
+            row[f"{n}_{k}"] = x1.get(k)
+        row[f"{n}_maxwait_ms"] = r((x1.get("maxwait_s") or 0) * 1000, 1)
+        dx = d(x0, x1, "total_xact_count")
+        if dx is not None and dx < 0:          # pooler restarted (counters reset)
+            dx = None
+        row[f"{n}_xact_s"] = None if dx is None else r(dx / dt, 1)
+        dw, dxt = d(x0, x1, "total_wait_time"), d(x0, x1, "total_xact_time")
+        row[f"{n}_avg_wait_ms"] = r(dw / dx / 1000, 3) if dx and dw is not None else None
+        row[f"{n}_avg_xact_ms"] = r(dxt / dx / 1000, 3) if dx and dxt is not None else None
+    return row
+
+
 def write_csv(path, rows, fields):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -359,10 +392,10 @@ def export(run, samplers=None, windows=None, start=None, end=None, interrupted_a
         ev(end, "workload", "load_end", {})
 
     files = []
-    app_done = False
+    app_done = pooler_done = False
     for name, (meta, ticks, _) in samplers.items():
         is_db = meta.get("role", "db") == "db"
-        dbr, osr, wr, apr = [], [], [], []
+        dbr, osr, wr, apr, por = [], [], [], [], []
         for p0, p1 in zip(ticks, ticks[1:]):
             dt = p1["ts"] - p0["ts"]
             if dt <= 0:
@@ -385,6 +418,11 @@ def export(run, samplers=None, windows=None, start=None, end=None, interrupted_a
                         wr.append({**base, "wait_event": k, "avg_sessions": v})
                     if wv:
                         ev(ts, f"db:{name}", "waits", wv)
+            if meta.get("poolers") and not pooler_done:
+                x = pooler_row(p0, p1, dt, meta["poolers"])
+                if x:
+                    por.append({**base, **x})
+                    ev(ts, "pooler", "metrics", x)
             if meta.get("apps") and not app_done:
                 x = app_row(p0, p1, dt, meta["apps"])
                 if x:
@@ -404,6 +442,11 @@ def export(run, samplers=None, windows=None, start=None, end=None, interrupted_a
             write_csv(os.path.join(out, "app.csv"), apr, fields)
             files.append("app.csv")
             app_done = True
+        if por:
+            fields = list(dict.fromkeys(k for row in por for k in row if k not in ("utc", "epoch", "step")))
+            write_csv(os.path.join(out, "pooler.csv"), por, fields)
+            files.append("pooler.csv")
+            pooler_done = True
 
     events.sort(key=lambda e: e["t_wall"])
     with open(os.path.join(out, "events.jsonl"), "w") as f:
@@ -418,7 +461,7 @@ def export(run, samplers=None, windows=None, start=None, end=None, interrupted_a
            "Empty cell = not measured. Rates are per second over the interval that ENDS at `utc`.", "",
            "Files: " + ", ".join(f"`{x}`" for x in sorted(files)), "",
            "`events.jsonl`: one JSON object per line, time ordered: `{t_wall, utc, source, kind, data}`. "
-           "source = orchestrator | workload | db:<sampler> | os:<sampler> | app; kind = run_start, "
+           "source = orchestrator | workload | db:<sampler> | os:<sampler> | app | pooler; kind = run_start, "
            "load_start, step_start, step_end, interrupted, load_end, metrics, waits. "
            "`data` of a metrics event has the same fields as the matching CSV row.", "",
            "Per-second percentiles come from histogram buckets (~10-20 % wide) and few requests at low "
@@ -426,7 +469,9 @@ def export(run, samplers=None, windows=None, start=None, end=None, interrupted_a
            "The samplers' own queries show up in the database counters (about 10-20 commits/s and some "
            "rows fetched per database even with no load); compare steps with the idle rows (empty `step`).", ""]
     for title, cols in (("db-&lt;sampler&gt;.csv", DB_COLS), ("os-&lt;sampler&gt;.csv", OS_COLS),
-                        ("waits-&lt;sampler&gt;.csv", WAITS_COLS), ("app.csv", APP_DOC)):
+                        ("waits-&lt;sampler&gt;.csv", WAITS_COLS), ("app.csv", APP_DOC),
+                        ("pooler.csv (&lt;p&gt; = pooler name)", [(c.replace("<", "&lt;").replace(">", "&gt;"), m)
+                                                               for c, m in POOLER_DOC])):
         doc += [f"## {title}", "", "| column | meaning |", "|---|---|"] + [f"| `{c}` | {m} |" for c, m in cols] + [""]
     with open(os.path.join(out, "README.md"), "w") as f:
         f.write("\n".join(doc).replace("&lt;", "<").replace("&gt;", ">"))

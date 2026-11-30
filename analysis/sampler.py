@@ -246,6 +246,40 @@ def read_app(url, timeout=2.0):
     return out
 
 
+POOLER_INT = ("cl_active", "cl_waiting", "sv_active", "sv_idle", "sv_used", "sv_login")
+POOLER_TOTALS = ("total_xact_count", "total_query_count", "total_xact_time", "total_wait_time")
+
+
+def read_pooler(psql_bin, dsn, timeout=3.0):
+    """pgbouncer-compatible admin console (SHOW POOLS / SHOW STATS), summed over the benchmark
+    databases. Cumulative totals (xact count, xact/wait time in us) are diffed by the exporter."""
+    try:
+        r = subprocess.run([psql_bin, "-X", "-A", "-F", "\t", "-P", "footer=off", "-d", dsn,
+                            "-c", "SHOW POOLS", "-c", "SHOW STATS"], capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return {"error": str(e)[:200]}
+    if r.returncode != 0:
+        return {"error": (r.stderr or r.stdout).strip()[:200]}
+    out, hdr = {"maxwait_s": 0.0}, None
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if f and f[0] == "database":
+            hdr = f
+            continue
+        if not hdr or len(f) != len(hdr):
+            continue
+        row = dict(zip(hdr, f))
+        if row["database"] == "pgbouncer":        # the admin console itself
+            continue
+        for k in POOLER_INT + POOLER_TOTALS:
+            if row.get(k, "").lstrip("-").isdigit():
+                out[k] = out.get(k, 0) + int(row[k])
+        if "maxwait" in row:
+            w = int(row["maxwait"] or 0) + int(row.get("maxwait_us") or 0) / 1e6
+            out["maxwait_s"] = max(out["maxwait_s"], w)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", required=True, help="label for this machine, e.g. primary, replica, gen1")
@@ -263,6 +297,9 @@ def main():
     ap.add_argument("--detail-every", type=int, default=5,
                     help="pg_stat_statements + hot tables every N intervals (default 5)")
     ap.add_argument("--app", action="append", default=[], help="app server management URL, e.g. http://app1:8081 (repeatable)")
+    ap.add_argument("--pooler", action="append", default=[],
+                    help="name=dsn of a connection pooler admin console (pgbouncer-compatible SHOW POOLS / "
+                         "SHOW STATS), e.g. rw=\"host=pgb1 port=6432 dbname=pgbouncer user=stats\" (repeatable)")
     ap.add_argument("--duration", type=float, default=0, help="stop after N seconds (default: until Ctrl+C)")
     ap.add_argument("--feature-status", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                              "..", "features", "feature_status.sql"))
@@ -306,6 +343,7 @@ def main():
     meta = {"type": "meta", "name": a.name, "role": role, "host": socket.gethostname(), "ncpu": os.cpu_count(),
             "clk_tck": os.sysconf("SC_CLK_TCK"), "started": time.time(), "interval": a.interval,
             "wait_samples": n_wait, "detail_every": a.detail_every, "pgss": has_pgss, "apps": a.app,
+            "poolers": [x.split("=", 1)[0] for x in a.pooler],
             "features": features, "mem_total": read_os()["mem"].get("MemTotal")}
     out.write(json.dumps(meta) + "\n")
     what = "OS only" if a.no_db else f"pg_stat_statements={'yes' if has_pgss else 'NO'}"
@@ -322,6 +360,7 @@ def main():
         os_ts = time.time()
         os_snap = read_os()
         apps = {u: read_app(u) for u in a.app}
+        poolers = {n: read_pooler(a.psql, d) for n, d in (x.split("=", 1) for x in a.pooler)}
         if a.no_db:
             tick = {"type": "tick", "ts": os_ts}
         else:
@@ -345,6 +384,8 @@ def main():
         tick["os"] = os_snap
         tick["os_ts"] = os_ts
         tick["app"] = apps
+        if poolers:
+            tick["pooler"] = poolers
         out.write(json.dumps(tick, separators=(",", ":")) + "\n")
         n += 1
 

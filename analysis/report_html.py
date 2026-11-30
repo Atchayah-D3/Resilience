@@ -426,7 +426,7 @@ def render_index(runs, compares, out_path):
                 f'<td>{esc(m.get("profile") or s.get("profile") or "?")}</td><td>{esc(s["tool"])}</td>'
                 f'<td>{esc(features_short(s.get("features")))}</td>'
                 f'<td class="r">{(f"{min(st):,} – {max(st):,}") if st else "-"}</td>'
-                f'<td class="r">{f"{s["knee"]:,}" if s.get("knee") else "-"}</td>'
+                f'<td class="r">{format(s["knee"], ",") if s.get("knee") else "-"}</td>'
                 f'<td>{verdict_badge(v)}</td><td>{_ac_summary(s)}</td></tr>')
         else:
             why = m.get("status") or "not analyzed"

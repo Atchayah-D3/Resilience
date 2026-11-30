@@ -12,6 +12,7 @@ features/    sdbTDE / sdbAudit / sdbImmutable on-off procedure and scripts      
 monitoring/  Prometheus, Grafana dashboard, exporters, pg_stat_statements setup -> monitoring/README.md
 analysis/    run sampler, knee-point report (HTML), ON-vs-OFF comparison, index -> analysis/README.md
 run_test.sh  one command per run: run folder, samplers, load, report, index
+docker/      rrb-api and rrb-kit images for the real-load runs             -> docker/README.md
 ```
 
 ## 1. Database (DBA, on the primary)
