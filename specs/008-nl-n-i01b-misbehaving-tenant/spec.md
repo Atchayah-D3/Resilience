@@ -196,6 +196,12 @@ as NL-N-I01 run 803dfa.
   not change.
 - **FR-002**: A new scenario `NL-N-I01b` uses the same workload, layout, report sessions, reports,
   limit tests, baseline and 5-minute hold as `NL-N-I01a`.
+- **FR-002a**: In 1b the full-table sessions start their reports at different points of
+  Q1 -> Q2 -> Q3 (`staggered_reports`: session 1 at Q1, session 2 at Q2, session 3 at Q3, after its
+  limit test if it has one); 1a starts every session at Q1. With no time limit, a report that does
+  not finish holds its session for the rest of the hold (run f1eebe, 30 Nov 2026: Q2 did not finish
+  in either session that reached it, and Q3 never started). Each session's order is recorded and
+  disclosed.
 - **FR-003**: The scenario file declares the session overrides (the three settings and their
   values) and whether one session tries to lift the temporary-file limit; nothing about 1b is
   decided from the scenario ID.
@@ -221,7 +227,13 @@ as NL-N-I01 run 803dfa.
   temporary file only when it is closed); without that reading it is not measured.
 - **FR-008**: Limit test 2 runs as in 1a; in 1b the run is not refused because the session's time
   limit is off, the harness cancels it at the end of the fault, and its run time is recorded
-  (not judged).
+  (not judged). It is judged against the time limit its own session ran under: the value the
+  session read back when it changed its own `statement_timeout`, else the role's. When the
+  session's own limit reads 0 (no limit), `statement_timeout_enforced` and
+  `statement_timeout_overrun_s` are NOT_APPLICABLE and the summary says why ("not applicable:
+  session N set statement_timeout = 0 itself"), never "enforced False" against a limit that was not
+  in force. No answer to the session's change leaves them not measured. NOT_APPLICABLE never passes
+  a rule that judges it (1a still needs true).
 - **FR-009**: The role's settings are read at init and again after the reports have ended (in
   validate); `role_settings_unchanged` is true only when both readings exist and are equal. The
   harness writes no role or server setting.
@@ -246,6 +258,13 @@ as NL-N-I01 run 803dfa.
 - **FR-012b**: Before the first real 1b run on a target, a pilot runs Q2, Q3 and limit test 1 with
   the 1b settings one at a time while memory is watched, and confirms limit test 1 still ends with
   53400 with work_mem 1 GB.
+- **FR-012c**: The helpers line of the 1b findings names both server-wide limits, set by the
+  operator: `max_parallel_workers` (helpers only) and `max_worker_processes` (every background
+  worker, helpers included). The 1b samples also record the other background workers in
+  pg_stat_activity (for example the logical replication launcher). At the sample with the most
+  report helpers, the line states how many slots the other workers held and, only when the counts
+  add up, the most helpers that could run and which limit was reached first (run f1eebe: 7 helpers
+  at once, not 8: one of the 8 worker slots was held by another background worker).
 - **FR-013**: The summary and report of 1b show a "1b findings" block: the settings the login was
   allowed to change (with the values read back), the settings enforced (with the database's error
   or the value read back), the temp_file_limit attempt's answer, and the recorded figures of FR-012.

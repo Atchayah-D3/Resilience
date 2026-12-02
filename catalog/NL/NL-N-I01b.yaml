@@ -7,6 +7,9 @@
 # difference: before its first report, every report session changes its own settings for the
 # session (session_overrides: a session SET, gone when the session ends; the role is never altered),
 # and one session -- never limit test 1's -- tries to lift temp_file_limit (hard_limit_attempts).
+# The full-table sessions start their reports at different points of Q1 -> Q2 -> Q3
+# (staggered_reports): with no time limit, a report that does not finish holds its session, and
+# with every session starting at Q1, Q3 never started (run f1eebe, 30 Nov 2026: q3 0/0).
 # What the database answered is the finding: which of the role's limits a tenant can switch off by
 # itself (overridden) and which the database enforces (refused, or read back unchanged).
 #
@@ -92,6 +95,7 @@ fault:
       statement_timeout: 0
     hard_limit_attempts:         # superuser-only: a normal login is expected to be refused (42501)
       temp_file_limit: -1
+    staggered_reports: true      # full-table sessions 1, 2, 3 start at Q1, Q2, Q3 (1a: all at Q1)
     memory_guard:                # NEEDS SIGN-OFF (spec 008, FR-010)
       available_min_mb: 2048
       swap_out_max_mb: 512
@@ -126,7 +130,7 @@ measure:
   - report_helpers_total_max            # reported (finding): most helpers at once
   - helpers_over_limit                  # reported: samples above the role's default (expected in 1b)
   - analytics_active_share              # reported
-  - statement_timeout_enforced          # reported: the sessions turned their time limit off
+  - statement_timeout_enforced          # reported: NOT_APPLICABLE when limit test 2's session turned its own time limit off
   - limit_test_2_ran_s                  # reported (finding)
   - temp_gb_written                     # reported (finding)
   - writer_max_gap_s                    # reported (finding, document check 13)

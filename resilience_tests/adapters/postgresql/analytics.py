@@ -155,6 +155,17 @@ TAGGED_SQL = (f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '
 SETTING_SQL = "SELECT current_setting($1)"
 SET_OWN_SQL = "SELECT set_config($1, $2, false)"          # false: for the session, not the transaction
 SET_PRIVILEGE_SQL = "SELECT has_parameter_privilege(current_user, $1, 'SET')"
+# Run 1b: the server processes that are NOT background workers (PostgreSQL 17's backend types).
+# Every other backend_type in pg_stat_activity is a background worker's own name (for example
+# "logical replication launcher"), and each holds one of the max_worker_processes slots that the
+# parallel helpers ("parallel worker", counted apart) also need.
+NOT_BACKGROUND_WORKERS = ("client backend", "parallel worker", "autovacuum launcher", "autovacuum worker",
+                          "background writer", "checkpointer", "walwriter", "archiver", "startup", "walreceiver",
+                          "walsender", "walsummarizer", "slotsync worker", "logger", "standalone backend",
+                          "not initialized", "io worker")
+OTHER_WORKERS_SQL = ("SELECT coalesce(json_object_agg(backend_type, n), '{}'::json) FROM "
+                     "(SELECT backend_type, count(*) AS n FROM pg_stat_activity "
+                     "WHERE NOT (backend_type = ANY($1::text[])) GROUP BY backend_type) w")
 TERMINATE_SQL = (f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
                  f"WHERE application_name = '{ANALYTICS_APPLICATION_NAME}' AND pid <> pg_backend_pid()")
 
@@ -174,6 +185,15 @@ def plan_figures(explain: Any) -> dict[str, Any]:
     return {"shared_hit": int(top.get("Shared Hit Blocks", 0)), "shared_read": int(top.get("Shared Read Blocks", 0)),
             "temp_written": int(top.get("Temp Written Blocks", 0)), "workers_planned": planned,
             "workers_launched": launched}
+
+
+def report_cycle(kind: str, start: int = 0) -> tuple[str, ...]:
+    """The reports a session repeats: Q1 -> Q2 -> Q3 for a full-table session, beginning at the
+    `start`-th of them (run 1b, staggered_reports); Q4 for an index session."""
+    if kind != "full":
+        return ("q4",)
+    k = start % len(FULL_TABLE_CYCLE)
+    return FULL_TABLE_CYCLE[k:] + FULL_TABLE_CYCLE[:k]
 
 
 def attempt_session(plan: list[str], limit_tests: bool) -> int | None:
@@ -260,8 +280,15 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
         if conn is None or conn.is_closed():
             conn = self._sample_conn = await self._connect(timeout_s=5.0, server_settings={
                 "application_name": "resilience-analytics-sampler"})
+        reports = self._reports
         try:
             sample = json.loads(await conn.fetchval(SAMPLE_SQL, ANALYTICS_APPLICATION_NAME, timeout=5.0))
+            if reports is not None and reports.get("count_workers") and not reports["stopped"]:
+                try:
+                    sample["other_workers"] = json.loads(await conn.fetchval(
+                        OTHER_WORKERS_SQL, list(NOT_BACKGROUND_WORKERS), timeout=5.0))
+                except asyncpg.PostgresError as exc:      # recorded; the helper counts still stand
+                    sample["other_workers_error"] = f"{exc.sqlstate}: {exc}"[:300]
         except Exception:
             await self._close_sampler()
             raise
@@ -269,7 +296,6 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
         sample["helpers_max"] = max(helpers, default=0)       # most helpers of one report
         sample["helpers_total"] = sum(helpers)
         sample["t_mono_ns"] = time.monotonic_ns()
-        reports = self._reports
         if reports is not None and not reports["stopped"]:
             reports["samples"].append(dict(sample))           # kept for the fault's confirmation (minute 1)
         return sample
@@ -338,7 +364,8 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
     async def start_analytics(self, *, full_table_sessions: int, index_sessions: int, limit_tests: bool,
                               extra_warehouses: tuple[int, int] | None,
                               session_overrides: Mapping[str, str] | None = None,
-                              hard_limit_attempts: Mapping[str, str] | None = None) -> dict[str, Any]:
+                              hard_limit_attempts: Mapping[str, str] | None = None,
+                              staggered_reports: bool = False) -> dict[str, Any]:
         login = self.node.analytics
         if login is None:
             return {"supported": False, "error": "the environment names no analytics login (node.analytics)"}
@@ -356,7 +383,10 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
         plan = (["full"] * full_table_sessions) + (["index"] * index_sessions)
         self._reports = {"started_mono_ns": time.monotonic_ns(), "stopped": False, "rows": rows,
                          "kinds": {}, "records": [], "failed": [], "limit_tests": {}, "sessions": [], "samples": [],
-                         "failed_sessions": [], "overrides": [], "attempts": [], "attempt_session": None}
+                         "failed_sessions": [], "overrides": [], "attempts": [], "attempt_session": None,
+                         # run 1b: the sessions raise their own helpers, so the samples also record
+                         # which other background workers hold the server's worker slots
+                         "count_workers": bool(session_overrides)}
         self._report_stop = asyncio.Event()
         conns: list[asyncpg.Connection] = []
         try:
@@ -387,10 +417,12 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
             first = None
             if limit_tests and kind == "full" and i < 2:
                 first = "limit_temp" if i == 0 else "limit_timeout"
+            start = i if staggered_reports and kind == "full" else 0    # the full-table sessions come first
             pid = int(c.get_server_pid())
-            sessions.append({"session": i + 1, "kind": kind, "pid": pid, "first": first})
+            sessions.append({"session": i + 1, "kind": kind, "pid": pid, "first": first,
+                             **({"cycle": list(report_cycle(kind, start))} if staggered_reports else {})})
             tasks.append(asyncio.create_task(
-                self._run_session(i + 1, kind, c, first, extra_warehouses, random.Random(rng.random())),
+                self._run_session(i + 1, kind, c, first, extra_warehouses, random.Random(rng.random()), start),
                 name=f"report-{i + 1}"))
         self._report_tasks = tuple(tasks)
         self._reports["sessions"] = sessions
@@ -452,9 +484,9 @@ class AnalyticsMixin(AnalyticsSupport, PostgreSQLCore):
         return out
 
     async def _run_session(self, session: int, kind: str, conn: asyncpg.Connection, first: str | None,
-                           extra: tuple[int, int] | None, rng: random.Random) -> None:
+                           extra: tuple[int, int] | None, rng: random.Random, start: int = 0) -> None:
         assert self._report_stop is not None and self._reports is not None
-        queries = itertools.chain([first] if first else [], itertools.cycle(FULL_TABLE_CYCLE if kind == "full" else ("q4",)))
+        queries = itertools.chain([first] if first else [], itertools.cycle(report_cycle(kind, start)))
         for query in queries:
             if self._report_stop.is_set():
                 return

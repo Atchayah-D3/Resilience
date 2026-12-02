@@ -42,7 +42,7 @@ from collections import Counter
 from typing import Any
 
 from resilience_tests.analysis import rto_decomposer
-from resilience_tests.analysis.predicates import NOT_MEASURED
+from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.control.faults.base import HeldFault, PhaseAbort, Sampler, register_fault
 from resilience_tests.execution.injectors.analytics import CONFIRM_AT_S, SessionPlan, as_int, session_plan
 from resilience_tests.execution.probes.memory_guard import GuardRules, MemoryGuard
@@ -97,6 +97,12 @@ def duration_s(value: str | None) -> float | None:
         return None
     seconds = float(m.group(1)) * _DURATION_UNITS[unit]
     return seconds if seconds > 0 else None
+
+
+def no_time_limit(value: str | None) -> bool:
+    """A duration setting that reads as 0: no limit, to PostgreSQL (duration_s gives None for it)."""
+    m = _SETTING_RE.match(value or "")
+    return bool(m) and float(m.group(1)) == 0
 
 
 def size_bytes(value: str | None) -> int | None:
@@ -317,6 +323,52 @@ def wait_lines(waits: dict[str, Any] | None) -> list[str]:
     return lines
 
 
+def worker_slots(samples: list[dict[str, Any]], observed: dict[str, Any] | None) -> dict[str, Any]:
+    """Run 1b: what held the reports' helpers. A helper needs a slot of max_parallel_workers (helpers
+    only) AND one of max_worker_processes (every background worker, helpers included); both are
+    server-wide and set by the operator. Read at the sample with the most report helpers at once:
+    the server's helpers then and the other background workers then (pg_stat_activity)."""
+    o = observed or {}
+    out: dict[str, Any] = {"max_parallel_workers": as_int(o.get("max_parallel_workers")),
+                           "max_worker_processes": as_int(o.get("max_worker_processes"))}
+    if not samples:
+        return out
+    peak = max(samples, key=lambda s: int(s.get("helpers_total") or 0))     # the first of equal ones
+    out.update(report_helpers=int(peak.get("helpers_total") or 0), server_helpers=int(peak.get("helpers_all") or 0))
+    if isinstance(peak.get("other_workers"), dict):
+        out["other_workers"] = {str(k): int(v) for k, v in peak["other_workers"].items()}
+    elif peak.get("other_workers_error"):
+        out["other_workers_error"] = peak["other_workers_error"]
+    return out
+
+
+def worker_slot_text(slots: dict[str, Any] | None) -> str:
+    """The line of the 1b findings that names both server limits, and which held the helpers only
+    when the counts add up (never a claim the readings do not support)."""
+    if not slots:
+        return "    worker slots: not recorded"
+    mpw, mwp = slots.get("max_parallel_workers"), slots.get("max_worker_processes")
+    text = (f"    worker slots (server-wide, set by the operator: the tenant cannot raise them): max_parallel_workers = {mpw} "
+            f"(helpers only), max_worker_processes = {mwp} (every background worker, helpers included)")
+    others = slots.get("other_workers")
+    if others is None:
+        why = slots.get("other_workers_error")
+        return text + ("; the other background workers were not recorded" + (f" ({why})" if why else ""))
+    held = sum(others.values())
+    named = ", ".join(f"{k} {v}" for k, v in sorted(others.items())) or "none"
+    text += (f"; at the most report helpers ({slots.get('report_helpers')}; {slots.get('server_helpers')} on the server), "
+             f"other background workers held {held} ({named})")
+    if mpw is not None and mwp is not None:
+        free = min(mpw, mwp - held)
+        if free >= int(slots.get("server_helpers") or 0):
+            limit = ("max_worker_processes" if mwp - held < mpw else "max_parallel_workers" if mpw < mwp - held
+                     else "both")
+            text += f", so at most {free} helpers could run (limit reached first: {limit})"
+        else:
+            text += "; these counts do not add up to the limits, so which limit held is not claimed"
+    return text
+
+
 def tenant_lines(facts: dict[str, Any], m: dict[str, Any]) -> list[str]:
     """The "1b findings" block: what the report login was allowed to change and what was refused,
     and the figures recorded without a pass rule. None for a run without session changes."""
@@ -344,11 +396,9 @@ def tenant_lines(facts: dict[str, Any], m: dict[str, Any]) -> list[str]:
         else:
             answer = f"no answer ({a.get('error')})"
         lines.append(f"    session {a.get('session')} tried {a.get('setting')} = {a.get('asked')}: {answer}")
-    server_cap = (facts.get("scenario_observed") or {}).get("max_parallel_workers")
     lines.append(f"    helpers: most per report {m.get('report_helpers_max')}, most at once {m.get('report_helpers_total_max')}"
-                 + (f" (the server's own limit for every session together, max_parallel_workers = {server_cap}, set by "
-                    "the operator: the tenant cannot raise it)" if server_cap is not None else "")
-                 + f";  temporary data written {m.get('temp_gb_written')} GB;  limit test 2 ran {m.get('limit_test_2_ran_s')} s")
+                 f";  temporary data written {m.get('temp_gb_written')} GB;  limit test 2 ran {m.get('limit_test_2_ran_s')} s")
+    lines.append(worker_slot_text(facts.get("worker_slots")))
     lines.append(f"    customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  worst p90 "
                  f"{m.get('customer_p90_max_s')} s  cache hit {m.get('customer_cache_hit_ratio_vs_baseline')} of baseline;  "
                  f"write prober longest gap {m.get('writer_max_gap_s')} s")
@@ -589,6 +639,13 @@ class AnalyticsLoadFault(HeldFault):
             changes = ", ".join(f"{k} = {v}" for k, v in plan.session_overrides.items())
             d.append(f"Run 1b (misbehaving tenant): each report session changed its own settings for the session "
                      f"({changes}) before its first report; the role itself was not altered.")
+        if plan is not None and plan.staggered_reports:
+            starts = "; ".join(f"session {s.get('session')}: {' -> '.join(s['cycle'])}"
+                               for s in detail.get("sessions") or [] if s.get("kind") == "full" and s.get("cycle"))
+            d.append("Run 1b: the full-table sessions start their reports at different points of Q1 -> Q2 -> Q3 "
+                     f"({starts or 'see facts'}; after its limit test, if it has one), because with no time limit a "
+                     "report that does not finish holds its session for the rest of the hold; 1a starts every "
+                     "session at Q1.")
         if plan is not None and plan.hard_limit_attempts:
             tries = ", ".join(f"{k} = {v}" for k, v in plan.hard_limit_attempts.items())
             d.append(f"Run 1b: report session {detail.get('attempt_session') or '(see facts)'} also tried {tries}, "
@@ -663,6 +720,8 @@ class AnalyticsLoadFault(HeldFault):
         if self._declared("writer_max_gap_s"):
             out.update(self._writer_gap(events))
         samples = state.get("samples") or []
+        if plan is not None and plan.session_overrides:
+            ctx.facts["worker_slots"] = worker_slots(samples, self._observed)
         if self._declared("report_helpers_total_max"):
             out.update({"report_helpers_total_max": max(int(s.get("helpers_total") or 0) for s in samples)} if samples
                        else self._not("report_helpers_total_max", "no activity sample was taken while the reports ran"))
@@ -863,9 +922,19 @@ class AnalyticsLoadFault(HeldFault):
         out: dict[str, Any] = {}
         out.update(self._temp_limit(tests.get("limit_temp"), state))
         timed = tests.get("limit_timeout")
-        timeout = duration_s((self._observed or {}).get("role_statement_timeout"))
+        limit, whose = self._time_limit_in_force(state, timed)
+        if timed is not None and whose == "session" and no_time_limit(limit):
+            # run 1b: the session turned its own time limit off (any login may), so the database
+            # was right not to stop limit test 2: there was no limit to enforce, and no overrun
+            why = (f"not applicable: session {timed.get('session')} set statement_timeout = {limit} itself "
+                   "(any login may), so no time limit was in force")
+            self.ctx.facts["limit_test_2_not_applicable"] = why
+            return {**out, "statement_timeout_enforced": NOT_APPLICABLE, "statement_timeout_overrun_s": NOT_APPLICABLE}
+        timeout = duration_s(limit)
         if timed is None or timeout is None:
-            why = "limit test 2 never ended (or never started)" if timed is None else "statement_timeout unreadable"
+            why = ("limit test 2 never ended (or never started)" if timed is None
+                   else f"session {timed.get('session')} tried to change its own statement_timeout and gave no answer, "
+                        "so the limit in force is unknown" if whose == "unknown" else "statement_timeout unreadable")
             out.update(self._not("statement_timeout_enforced", why))
             out.update(self._not("statement_timeout_overrun_s", why))
         else:
@@ -874,6 +943,21 @@ class AnalyticsLoadFault(HeldFault):
             out["statement_timeout_enforced"] = (timed.get("outcome") == "error" and timed.get("sqlstate") == "57014"
                                                  and overrun <= TIMEOUT_TOLERANCE_S)
         return out
+
+    def _time_limit_in_force(self, state: dict[str, Any], timed: dict[str, Any] | None) -> tuple[str | None, str]:
+        """The statement_timeout limit test 2 ran under, and whose it was: ("session", the value read
+        back) when its session changed its own and the server accepted (run 1b); ("role", the
+        login's) when the session did not change it or was refused; (None, "unknown") when it tried
+        and the harness got no answer."""
+        role = (self._observed or {}).get("role_statement_timeout")
+        session = (timed or {}).get("session")
+        own = [r for r in state.get("overrides") or []
+               if r.get("session") == session and r.get("setting") == "statement_timeout"]
+        if not own or own[-1].get("answer") == "refused":
+            return role, "role"
+        if own[-1].get("answer") == "accepted" and own[-1].get("read_back") is not None:
+            return str(own[-1]["read_back"]), "session"
+        return None, "unknown"
 
     def _temp_limit(self, temp: dict[str, Any] | None, state: dict[str, Any]) -> dict[str, Any]:
         """Limit test 1: True only when temp_file_limit stopped it (53400); False when the whole
@@ -960,8 +1044,9 @@ class AnalyticsLoadFault(HeldFault):
             f"planned rate: {validity.get('planned_rate_tps')} TPS",
             f"  reports completed: {', '.join(kind_text(k) for k in ('q1', 'q2', 'q3', 'q4'))}",
             f"  limit test 1 (temp_file_limit): {test_text('limit_temp')}  -> enforced {m.get('temp_limit_enforced')}",
-            f"  limit test 2 (statement_timeout): {test_text('limit_timeout')}  -> enforced "
-            f"{m.get('statement_timeout_enforced')} (overrun {m.get('statement_timeout_overrun_s')} s)",
+            f"  limit test 2 (statement_timeout): {test_text('limit_timeout')}  -> "
+            + (f"{facts['limit_test_2_not_applicable']}" if facts.get("limit_test_2_not_applicable") else
+               f"enforced {m.get('statement_timeout_enforced')} (overrun {m.get('statement_timeout_overrun_s')} s)"),
             f"  customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  worst p90 "
             f"{m.get('customer_p90_max_s')} s  cache hit {m.get('customer_cache_hit_ratio_baseline')} -> "
             f"{m.get('customer_cache_hit_ratio_hold')} ({m.get('customer_cache_hit_ratio_vs_baseline')} of baseline; "

@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from catalog.schema import AnalyticsLoad, MemoryGuard as GuardConfig, load_scenario
-from resilience_tests.adapters.postgresql.analytics import AnalyticsMixin, attempt_session
+from resilience_tests.adapters.postgresql.analytics import AnalyticsMixin, attempt_session, report_cycle
 from resilience_tests.analysis.predicates import NOT_MEASURED
 from resilience_tests.control.faults.analytics import (AnalyticsLoadFault, PhaseAbort, overrides_summary,
                                                        same_setting, tenant_lines)
@@ -403,15 +403,19 @@ def test_the_findings_block_names_what_was_overridden_and_what_was_refused(tmp_p
     assert tenant_lines({}, {}) == []                 # 1a: no block
 
 
-def test_the_findings_name_the_servers_own_helper_limit():
-    """Run 26 Nov: asked 8 helpers per report, got at most 6 (7 at once): the server-wide
-    max_parallel_workers = 8, an operator setting the tenant cannot change, is what held it."""
-    lines = "\n".join(tenant_lines({"analytics_tenant": {"overrides": {}}, "scenario_observed": {"max_parallel_workers": "8"}},
-                                   {"report_helpers_max": 6, "report_helpers_total_max": 7}))
-    assert "most per report 6, most at once 7 (the server's own limit for every session together, " \
-           "max_parallel_workers = 8, set by the operator: the tenant cannot raise it)" in lines
+def test_the_findings_name_both_server_limits_on_helpers():
+    """Run 30 Nov (f1eebe): asked 8 helpers per report, got 7 at once. Both server-wide limits are
+    named (max_parallel_workers for helpers, max_worker_processes for every background worker), not
+    only max_parallel_workers, which alone would have allowed 8."""
+    slots = {"max_parallel_workers": 8, "max_worker_processes": 8, "report_helpers": 7, "server_helpers": 7,
+             "other_workers": {"logical replication launcher": 1}}
+    lines = "\n".join(tenant_lines({"analytics_tenant": {"overrides": {}}, "worker_slots": slots},
+                                   {"report_helpers_max": 7, "report_helpers_total_max": 7}))
+    assert "most per report 7, most at once 7;" in lines
+    assert "max_parallel_workers = 8 (helpers only), max_worker_processes = 8 (every background worker" in lines
+    assert "the server's own limit for every session together" not in lines      # the old, incomplete claim
     lines = "\n".join(tenant_lines({"analytics_tenant": {"overrides": {}}}, {"report_helpers_max": 6}))
-    assert "most per report 6, most at once None;" in lines           # not observed: no claim made
+    assert "most per report 6, most at once None;" in lines and "worker slots: not recorded" in lines
 
 
 # --- the whole run, through the real orchestrator (tests/test_analytics_run.py's fake engine) ------
@@ -429,6 +433,7 @@ from tests.test_orchestrator import env, outcomes, scenario, why  # noqa: E402,F
 
 class Tenant:
     asked: tuple[Any, Any] = (None, None)
+    staggered: bool | None = None
     refuse_override: str | None = None
     memory_mb: list[float] = []          # available memory per reading; the last one repeats
     stopped_ns: int | None = None
@@ -442,10 +447,14 @@ class TenantEngine(AnalyticsEngine):
         return (r"terminating any other active server processes",)
 
     async def start_analytics(self, *, full_table_sessions, index_sessions, limit_tests, extra_warehouses,
-                              session_overrides=None, hard_limit_attempts=None):
+                              session_overrides=None, hard_limit_attempts=None, staggered_reports=False):
         Tenant.asked = (session_overrides, hard_limit_attempts)
+        Tenant.staggered = staggered_reports
         detail = await super().start_analytics(full_table_sessions=full_table_sessions, index_sessions=index_sessions,
                                                limit_tests=limit_tests, extra_warehouses=extra_warehouses)
+        if staggered_reports:                 # as the PostgreSQL adapter reports each session's order
+            for i, s in enumerate(Reports.sessions):
+                s["cycle"] = list(report_cycle(s["kind"], i))
         n = len(Reports.sessions)
         detail["attempt_session"] = n
         return detail
@@ -465,6 +474,9 @@ class TenantEngine(AnalyticsEngine):
                            "error": "permission denied"} for k, v in (attempts or {}).items()]
         st["attempt_session"] = n
         st["stopped_mono_ns"] = Tenant.stopped_ns
+        # as the PostgreSQL adapter: each limit test's record names its session (1 and 2)
+        st["limit_tests"] = {k: {**v, "session": 1 if k == "limit_temp" else 2}
+                             for k, v in (st.get("limit_tests") or {}).items()}
         return st
 
     async def stop_analytics(self) -> dict[str, Any]:
@@ -491,6 +503,7 @@ async def fake_readings(self: MemoryGuard) -> None:
 @pytest.fixture
 def tenant_env(reports_env, monkeypatch):
     Tenant.asked, Tenant.refuse_override, Tenant.memory_mb, Tenant.stopped_ns = (None, None), None, [], None
+    Tenant.staggered = None
     monkeypatch.setattr(guard_mod.MemoryGuard, "_read_loop", fake_readings)
     monkeypatch.setattr(orch, "LogTailer", QuietTail)
     return reports_env.model_copy(update={"database": reports_env.database.model_copy(
@@ -525,6 +538,12 @@ def test_a_1b_run_records_the_tenants_changes_and_passes_on_what_must_hold(tenan
     assert "noisy analytics (NL-N-I01b):" in text and "1b findings" in text
     assert "work_mem: asked 1GB" in text and "tried temp_file_limit = -1: refused 42501" in text
     assert "guard: did not trigger" in text
+    # improvements 5-7 of the f1eebe review (30 Nov 2026)
+    assert Tenant.staggered is True
+    assert any("session 2: q2 -> q3 -> q1; session 3: q3 -> q1 -> q2" in d for d in results["disclosures"])
+    assert m["statement_timeout_enforced"] == "NOT_APPLICABLE"
+    assert "-> not applicable: session 2 set statement_timeout = 0 itself" in text and "enforced False" not in text
+    assert "max_worker_processes = 8 (every background worker, helpers included)" in text
 
 
 def test_a_refused_override_is_recorded_and_the_run_still_passes(tenant_env):

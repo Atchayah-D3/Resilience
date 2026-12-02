@@ -142,6 +142,8 @@ class OsSshAnalyticsDriver(FaultInjector):
             tenant["session_overrides"] = dict(self.plan.session_overrides)
         if self.plan.hard_limit_attempts:
             tenant["hard_limit_attempts"] = dict(self.plan.hard_limit_attempts)
+        if self.plan.staggered_reports:
+            tenant["staggered_reports"] = True
         detail = dict(await self._database_adapter(node).start_analytics(
             full_table_sessions=self.sessions.full_table, index_sessions=self.sessions.index,
             limit_tests=self.sessions.limit_tests, extra_warehouses=tuple(extra) if extra else None, **tenant))

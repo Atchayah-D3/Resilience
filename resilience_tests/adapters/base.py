@@ -698,14 +698,17 @@ class AnalyticsSupport:
     async def start_analytics(self, *, full_table_sessions: int, index_sessions: int, limit_tests: bool,
                               extra_warehouses: tuple[int, int] | None,
                               session_overrides: Mapping[str, str] | None = None,
-                              hard_limit_attempts: Mapping[str, str] | None = None) -> dict[str, Any]:
+                              hard_limit_attempts: Mapping[str, str] | None = None,
+                              staggered_reports: bool = False) -> dict[str, Any]:
         """Open the report sessions and start their queries; return once every session is open and
         running: {supported: True, t0_mono_ns, sessions, application_name} or {supported: False, error}.
 
         `session_overrides` (run 1b): before its first report, every session changes these of its
         own settings for the session only and reads them back; `hard_limit_attempts`: one session
         (never limit test 1's) tries to change these, each as a statement on its own. The answers
-        are in analytics_state()["overrides"] / ["attempts"]; a refusal never stops a session."""
+        are in analytics_state()["overrides"] / ["attempts"]; a refusal never stops a session.
+        `staggered_reports` (run 1b): full-table session k (from 0) starts its cycle of reports at
+        the (k mod 3)-th report instead of the first."""
         return {"supported": False, "error": f"{type(self).__name__} cannot run noisy-analytics reports"}
 
     async def analytics_sample(self) -> dict[str, Any]:

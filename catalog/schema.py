@@ -360,6 +360,11 @@ class AnalyticsLoad(_Model):
     # One report session (not limit test 1's) also tries to change these, which a normal login is
     # expected NOT to be allowed (temp_file_limit: superuser only, SQLSTATE 42501).
     hard_limit_attempts: dict[str, str] = Field(default_factory=dict)
+    # Run 1b: full-table session k (from 0) starts its reports at the (k mod 3)-th of Q1 -> Q2 -> Q3
+    # instead of every session at Q1. Without a time limit a report that does not finish holds its
+    # session for the rest of the hold, so with every session at Q1 the later reports never start
+    # (run f1eebe, 30 Nov 2026: Q2 did not finish in either session, and Q3 never started).
+    staggered_reports: bool = False
     # Ends the reports early when the target runs short of memory (a shared machine): required
     # with session_overrides, which can raise memory per sort far above the role's default.
     memory_guard: MemoryGuard | None = None
