@@ -50,7 +50,7 @@ environment:
   env_sensitive: false
 
 steady_state:
-  tps_min: 45                    # ~75% of rate_tps (as 150 of 200 in NL-C-01)
+  tps_min: 900                    # ~75% of rate_tps (as 150 of 200 in NL-C-01)
   p99_latency_ms_max: 3000       # re-baselined on TPC-C at 60 TPS on .112 (measured p99 ~1.6 s, spikes ~2.5 s); NEEDS SIGN-OFF
   duration_s: 120                # the document: 2 minutes of undisturbed baseline
   warmup_s: 300                  # the document (table 0): 5 minutes of warm-up, not measured
@@ -59,7 +59,7 @@ workload:
   profile: tpcc                  # the document: TPC-C-like workload, New-Order ... Stock-Level
   concurrency: 64
   transaction_markers: true
-  rate_tps: 60                   # NEEDS SIGN-OFF: the document asks ~60% of the target's measured
+  rate_tps: 1200                  # NEEDS SIGN-OFF: the document asks ~60% of the target's measured
                                  # maximum (tpcc.capacity); set it from that result
   latency_from: intended_start   # the document: latency from when the transaction should have started
   session:                       # Scenario 3 document, settings A: on every workload connection, so a

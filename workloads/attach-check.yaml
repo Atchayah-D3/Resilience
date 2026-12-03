@@ -1,5 +1,5 @@
 # The common workload for the first live checks of the attach story (specs/007) on e2-u22-3:
-# the data already loaded there (283 warehouses, so nothing is reloaded) at a fixed 60 TPS (no
+# the data already loaded there (283 warehouses, so nothing is reloaded) at a fixed 1200 TPS (no
 # capacity record needed), running until the suite runner stops it.
 #   pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/attach-check.yaml \
 #       --scenario NL-N-I03a --scenario NL-N-I03b -q -rA
@@ -20,7 +20,7 @@ workload:
   profile: tpcc
   concurrency: 64
   transaction_markers: true
-  rate_tps: 60
+  rate_tps: 1200
   latency_from: intended_start
   # document v2 standing rule 1: every session sets its own timeouts, nothing relies on a role or server value
   session: {lock_timeout: "0", statement_timeout: "0", transaction_timeout: "0", idle_in_transaction_session_timeout: "0"}
