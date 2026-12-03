@@ -40,15 +40,21 @@ from resilience_tests.execution.workload.driver import (
 )
 from resilience_tests.execution.workload.markers import MarkerJournals, diff_from_journals
 from resilience_tests.observability.event_stream import Event, EventStream
+from tests.lock_contended import contended_raw, contended_scenario
 from tests.test_adapter_seam import NODE, FakeAdapter, FakeSession
 
 CATALOG = load_catalog()
-IDS = ("NL-N-I03a", "NL-N-I03b", "NL-N-I03c")
+IDS = ("NL-N-I03a", "NL-N-I03b", "NL-N-I03c", "NL-N-I03d")
+# the contended-table form 3c had before it moved to TPC-C (tests/lock_contended.py)
+CONTENDED = contended_scenario()
+SCENARIOS = {**CATALOG.scenarios, "contended": CONTENDED}
 PROFILE = load_profile("e2-dedicated-vm")
 S = 1_000_000_000   # ns per second
 
 
 def raw(sid: str = "NL-N-I03a") -> dict[str, Any]:
+    if sid == "contended":
+        return contended_raw()
     return yaml.safe_load((CATALOG_ROOT / "NL" / f"{sid}.yaml").read_text())
 
 
@@ -70,7 +76,7 @@ def test_the_three_runs_are_internal_scenarios_of_category_nl_n():
 
 def test_only_run_3a_is_judged_on_the_lock_timeout():
     judged = {sid for sid in IDS if any("ddl_lock_timeout_fired" in a for a in CATALOG.scenarios[sid].accept)}
-    assert judged == {"NL-N-I03a"}
+    assert judged == {"NL-N-I03a", "NL-N-I03d"}       # 3d: the same protection, behind the vacuum
 
 
 def test_runs_3a_and_3b_judge_the_checks_of_the_scenario_3_document():
@@ -118,10 +124,13 @@ def test_an_internal_scenario_is_not_environment_sensitive():
     ("NL-N-I03a", lambda d: d["fault"].update(duration="permanent"), "duration"),
     # 3a is on TPC-C's stock; the harness's contended table needs its marker workload share
     ("NL-N-I03a", lambda d: d["fault"]["lock_pileup"].update(table="contended_table"), "contended_share"),
-    ("NL-N-I03c", lambda d: d["fault"]["lock_pileup"].update(table="tpcc_stock"), "tpcc_stock"),
-    ("NL-N-I03c", lambda d: d["workload"].pop("contended_share"), "contended_share"),
-    ("NL-N-I03c", lambda d: d["requires"].remove("contended_table"), "contended_table"),
-    ("NL-N-I03c", lambda d: d["workload"].update(contended_share=1.0), "contended_share"),
+    ("contended", lambda d: d["fault"]["lock_pileup"].update(table="tpcc_stock"), "tpcc_stock"),
+    ("contended", lambda d: d["workload"].pop("contended_share"), "contended_share"),
+    ("contended", lambda d: d["requires"].remove("contended_table"), "contended_table"),
+    ("contended", lambda d: d["workload"].update(contended_share=1.0), "contended_share"),
+    # 3d: the vacuum must be waited for by a schema change that waits, not one that rewrites
+    ("NL-N-I03d", lambda d: d["fault"]["lock_pileup"].update(ddl="add_column_rewrite"), "anti_wraparound_autovacuum"),
+    ("NL-N-I03d", lambda d: d["fault"]["lock_pileup"].update(blocker_wait_s=0), "blocker_wait_s"),
 ])
 def test_a_malformed_lock_pileup_scenario_is_refused(sid, change, message):
     d = raw(sid)
@@ -195,7 +204,7 @@ def run(adapter, workload, seconds: float = 2.2) -> tuple[list[dict[str, Any]], 
 
 def test_a_share_of_transactions_uses_the_contended_table_and_each_group_is_sampled():
     adapter = ContendedAdapter(NODE)
-    events, diff = run(adapter, CATALOG.scenarios["NL-N-I03c"].workload)
+    events, diff = run(adapter, CONTENDED.workload)
     assert adapter.prepared == 1
     assert any(e["kind"] == "contended_table" for e in events)
     assert diff.rpo_txn == 0 and diff.acked > 0
@@ -219,7 +228,7 @@ def test_an_engine_without_a_contended_table_refuses_the_workload():
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         with pytest.raises(UnsupportedWorkload, match="contended table"):
-            WorkloadDriver(FakeAdapter(NODE), CATALOG.scenarios["NL-N-I03c"].workload,
+            WorkloadDriver(FakeAdapter(NODE), CONTENDED.workload,
                            MarkerJournals(d), EventStream(d / "e.jsonl"))
 
 
@@ -257,11 +266,11 @@ def state(**over) -> dict[str, Any]:
     return s
 
 
-def behaviour(st: dict[str, Any], sid: str = "NL-N-I03c", **facts) -> LockPileupFault:
-    """The fault's behaviour on the harness's contended table (run 3c's workload) by default;
+def behaviour(st: dict[str, Any], sid: str = "contended", **facts) -> LockPileupFault:
+    """The fault's behaviour on the harness's contended table (the marker workload) by default;
     sid NL-N-I03a for TPC-C's stock table."""
     ctx = SimpleNamespace(
-        scenario=CATALOG.scenarios[sid], adapter=StateAdapter(st), facts={"lock_pileup_state": st, **facts},
+        scenario=SCENARIOS[sid], adapter=StateAdapter(st), facts={"lock_pileup_state": st, **facts},
         not_measured={}, disclosures=[], t0_ns=T0, baseline=SimpleNamespace(duration_s=10.0, tps=100.0, p99_ms=5.0),
         phase_timeout_s=lambda phase: 120.0)
     return LockPileupFault(ctx)
@@ -276,7 +285,7 @@ def probes(start_ns: int, end_ns: int, step_ns: int) -> list[Event]:
     return [ev(t, "write_prober", "write_probe", ok=True) for t in range(start_ns, end_ns, step_ns)]
 
 
-def measure(st: dict[str, Any], events: list[Event], sid: str = "NL-N-I03c") -> tuple[dict[str, Any], LockPileupFault]:
+def measure(st: dict[str, Any], events: list[Event], sid: str = "contended") -> tuple[dict[str, Any], LockPileupFault]:
     b = behaviour(st, sid)
     return asyncio.run(b.measure(events)), b
 
@@ -440,9 +449,11 @@ def test_on_tpcc_stock_the_table_users_are_new_order_and_stock_level():
 
 
 class LeftoversAdapter(StateAdapter):
-    def __init__(self, st: dict[str, Any], columns: list[str], fail: bool = False) -> None:
+    def __init__(self, st: dict[str, Any], columns: list[str], fail: bool = False,
+                 options: list[str] | None = None, vacuums: int = 0) -> None:
         super().__init__(st)
         self.columns, self.fail, self.reverted = columns, fail, 0
+        self.options, self.vacuums = options or [], vacuums
 
     async def revert_lock_pileup(self) -> dict[str, Any]:
         self.reverted += 1
@@ -451,7 +462,8 @@ class LeftoversAdapter(StateAdapter):
     async def lock_pileup_leftovers(self) -> dict[str, Any]:
         if self.fail:
             raise ConnectionRefusedError("down")
-        return {"sessions": 0, "probe_columns": self.columns}
+        return {"sessions": 0, "probe_columns": self.columns, "table_options": self.options,
+                "blocker_vacuums": self.vacuums}
 
 
 def test_the_probe_column_and_sessions_left_are_read_back_after_the_revert():
@@ -524,7 +536,7 @@ class PileupAdapter:
 
 def driver(adapter: PileupAdapter, sid: str = "NL-N-I03a") -> OsSshLockPileupDriver:
     d = OsSshLockPileupDriver(PROFILE, "lock_pileup")
-    d.configure(CATALOG.scenarios[sid].fault, None, adapter)
+    d.configure(SCENARIOS[sid].fault, None, adapter)
     return d
 
 
@@ -534,7 +546,12 @@ def test_the_driver_starts_the_catalogued_plan_through_the_runs_adapter():
     assert detail["t0_mono_ns"] == 123 and detail["action"] == "lock_pileup"
     assert adapter.calls == [("start", {"blocker": "none", "ddl": "add_column_rewrite",
                                         "ddl_lock_timeout_s": 5.0, "ddl_after_s": 0.0,
-                                        "table": "contended_table"})]
+                                        "table": "tpcc_stock", "blocker_wait_s": 600.0})]
+    adapter = PileupAdapter({"supported": True, "t0_mono_ns": 456})
+    asyncio.run(driver(adapter, "NL-N-I03d").inject(NODE))
+    assert adapter.calls == [("start", {"blocker": "anti_wraparound_autovacuum", "ddl": "add_column",
+                                        "ddl_lock_timeout_s": 5.0, "ddl_after_s": 10.0,
+                                        "table": "tpcc_stock", "blocker_wait_s": 600.0})]
 
 
 def test_a_pile_up_the_engine_did_not_start_has_not_landed():
@@ -556,3 +573,141 @@ def test_revert_goes_through_the_adapter():
     adapter = PileupAdapter({})
     assert asyncio.run(driver(adapter).revert(NODE))["sessions_remaining"] == 0
     assert adapter.calls == [("revert", None)]
+
+
+def test_3a_and_3b_gate_the_write_prober():
+    """Document v2, check 10 (standing rule 7): in the judged run 3a the separate write prober
+    never goes more than 5 s without a successful write. 3b judges it too -- the team's addition:
+    an independent writer is the database's own behaviour, not a length the test sets. A longer
+    gap fails the rule, and a gap that could not be measured fails it too."""
+    from resilience_tests.analysis.predicates import evaluate, parse
+    a, b = CATALOG.scenarios["NL-N-I03a"], CATALOG.scenarios["NL-N-I03b"]
+    rule = next(r for r in a.accept if r.startswith("writer_max_stall_s"))
+    assert rule == "writer_max_stall_s <= 5"
+    assert rule in b.accept
+    pred = parse(rule)
+    assert evaluate(pred, {"writer_max_stall_s": 4.8}) is True
+    assert evaluate(pred, {"writer_max_stall_s": 5.2}) is False
+    with pytest.raises(LookupError):                       # NOT_MEASURED never passes
+        evaluate(pred, {"writer_max_stall_s": NOT_MEASURED})
+
+
+def test_every_session_of_scenario_3_and_its_workloads_sets_its_own_idle_timeout():
+    """Document v2, standing rule 1: the workload sessions set idle_in_transaction_session_timeout
+    themselves, and the common workloads carry the same session settings as the scenarios (the
+    attach check requires them to be equal)."""
+    import yaml
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    for sid in ("NL-N-I03a", "NL-N-I03b"):
+        assert CATALOG.scenarios[sid].workload.session.get("idle_in_transaction_session_timeout") == "0"
+    for name in ("attach-check.yaml", "oltp-common.yaml"):
+        session = yaml.safe_load((root / "workloads" / name).read_text())["workload"]["session"]
+        assert session == CATALOG.scenarios["NL-N-I03a"].workload.session, name
+
+
+# --- runs 3b, 3c and 3d after the v2 document -------------------------------------------------
+
+def test_3b_and_3c_judge_the_return_to_normal_but_not_the_freeze_they_record():
+    """The freeze's length is set by the test (3b: the read is held) or by the table's size (3c),
+    so it is recorded, not judged; the return to normal after it is the database's own, and is."""
+    for sid in ("NL-N-I03b", "NL-N-I03c"):
+        sc = CATALOG.scenarios[sid]
+        assert "rto_to_slo_s <= 60" in sc.accept, sid
+        for speed in ("queue_freeze_s", "longest_table_wait_s", "other_tables_tps_lost_pct"):
+            assert speed in sc.measure and not any(r.startswith(speed) for r in sc.accept), (sid, speed)
+
+
+def test_3c_rewrites_tpcc_stock_on_the_common_workload_and_must_end_cleanly():
+    c, a = CATALOG.scenarios["NL-N-I03c"], CATALOG.scenarios["NL-N-I03a"]
+    plan = c.fault.lock_pileup
+    assert plan.table == "tpcc_stock" and plan.blocker == "none" and plan.ddl == "add_column_rewrite"
+    assert c.workload.profile == "tpcc" and c.workload.session == a.workload.session   # attaches like 3a
+    assert "tpcc_workload" in c.requires and "contended_table" not in c.requires
+    for rule in ("ddl_ended_cleanly == true", "blocker_visible == true", "server_crash_restarts == 0",
+                 "probe_column_absent == true", "partial_commits == 0", "tpcc_consistency_violations == 0"):
+        assert rule in c.accept, rule
+    assert c.fault.duration >= 120.0          # the cap leaves room for a rewrite of minutes
+
+
+def test_3d_is_3a_behind_the_engines_anti_wraparound_vacuum_and_cleans_up_after_it():
+    d, a = CATALOG.scenarios["NL-N-I03d"], CATALOG.scenarios["NL-N-I03a"]
+    plan = d.fault.lock_pileup
+    assert plan.blocker == "anti_wraparound_autovacuum" and plan.ddl == "add_column"
+    assert plan.ddl_lock_timeout_s == a.fault.lock_pileup.ddl_lock_timeout_s and plan.table == "tpcc_stock"
+    assert set(a.accept) <= set(d.accept)                    # every check of 3a ...
+    assert {"table_settings_restored == true", "blocker_vacuum_left == 0"} <= set(d.accept)   # ... plus cleanup
+    assert d.priority == "P0" and d.workload.session == a.workload.session
+
+
+def test_waiting_for_the_vacuum_extends_the_inject_phase():
+    b = behaviour(state(), "NL-N-I03d")
+    a = behaviour(state(), "NL-N-I03a")
+    assert b.phase_extension_s("fault_inject") == 120.0 + 600.0
+    assert a.phase_extension_s("fault_inject") == 120.0
+
+
+def test_the_vacuum_named_as_the_blocker_makes_the_culprit_visible():
+    vac = state(blocker="anti_wraparound_autovacuum", reader_pid=None, blocker_pid=33,
+                chain={"ddl": {"pid": 22, "blocked_by": [33]}, "blocker": {"pid": 33}, "queued_sessions": 4})
+    m, _ = measure(vac, [], "NL-N-I03d")
+    assert m["blocker_visible"] is True
+    m, _ = measure({**vac, "chain": {"ddl": {"pid": 22, "blocked_by": [44]}}}, [], "NL-N-I03d")
+    assert m["blocker_visible"] is False                     # held up by something else: not named
+
+
+@pytest.mark.parametrize("outcome, clean", [("completed", True), ("cancelled", True),
+                                            ("lock_timeout", False), ("error", False)])
+def test_a_rewrite_ends_cleanly_when_it_finishes_or_is_cancelled_at_the_cap(outcome, clean):
+    m, _ = measure(state(blocker="none", reader_pid=None, ddl="add_column_rewrite", ddl_outcome=outcome), [],
+                   "NL-N-I03c")
+    assert m["ddl_ended_cleanly"] is clean
+
+
+def test_the_tables_parameters_and_the_vacuum_left_after_3d_are_read_back():
+    b = behaviour(state(), "NL-N-I03d")
+    b.ctx.adapter = LeftoversAdapter(state(), [], options=["resilience_tpcc.stock: autovacuum_freeze_max_age=100000"],
+                                     vacuums=1)
+    m = asyncio.run(b.measure([]))
+    assert m["table_settings_restored"] is False and m["blocker_vacuum_left"] == 1
+    b.ctx.adapter = LeftoversAdapter(state(), [])
+    m = asyncio.run(b.measure([]))
+    assert m["table_settings_restored"] is True and m["blocker_vacuum_left"] == 0
+    b.ctx.adapter = LeftoversAdapter(state(), [], fail=True)
+    m = asyncio.run(b.measure([]))
+    assert m["table_settings_restored"] is NOT_MEASURED and m["blocker_vacuum_left"] is NOT_MEASURED
+
+
+# --- the database's own behaviour in the unprotected runs (3b, 3c) ------------------------------
+
+def test_3b_and_3c_judge_the_databases_own_behaviour_during_the_freeze():
+    for sid in ("NL-N-I03b", "NL-N-I03c"):
+        accept = CATALOG.scenarios[sid].accept
+        for rule in ("server_crash_restarts == 0", "blocker_visible == true", "writer_max_stall_s <= 5",
+                     "freeze_end_lag_s <= 2", "rto_to_slo_s <= 60"):
+            assert rule in accept, (sid, rule)
+
+
+def test_the_freeze_ends_with_its_cause_counted_from_the_read_release_or_the_schema_change_end():
+    released, ended = ISSUED + 60 * S, ISSUED + 60 * S + S // 50          # 3b: the ALTER completes 20 ms later
+    st = state(blocker_released_mono_ns=released, ddl_ended_mono_ns=ended, ddl_outcome="completed")
+    events = (tpcc_samples(released - 3 * S, 3, users=0, others=0)            # frozen
+              + tpcc_samples(released, 3, users=40, others=100))              # commits in the first second after
+    m, b = measure(st, events, "NL-N-I03b")
+    assert m["freeze_end_lag_s"] == 1.0 and b.ctx.facts["freeze_cause_end"]["by"] == "blocker released"
+    # 3c: no blocker; the cause is the rewrite itself, and the table users stay frozen 3 s more
+    rewrite = state(blocker="none", reader_pid=None, blocker_released_mono_ns=None, ddl_ended_mono_ns=ended,
+                    ddl_outcome="completed", ddl="add_column_rewrite")
+    events = tpcc_samples(ended, 3, users=0, others=0) + tpcc_samples(ended + 3 * S, 2, users=40, others=100)
+    m, b = measure(rewrite, events, "NL-N-I03c")
+    assert m["freeze_end_lag_s"] == 4.0 and b.ctx.facts["freeze_cause_end"]["by"] == "schema change ended"
+    from resilience_tests.analysis.predicates import evaluate, parse
+    assert evaluate(parse("freeze_end_lag_s <= 2"), m) is False          # a 4 s lag fails the rule
+
+
+def test_a_freeze_whose_table_users_never_commit_again_is_not_measured_never_a_pass():
+    st = state(ddl_ended_mono_ns=ISSUED + 5 * S, ddl_outcome="completed")
+    m, b = measure(st, tpcc_samples(ISSUED + 5 * S, 40, users=0, others=100), "NL-N-I03b")
+    assert m["freeze_end_lag_s"] is NOT_MEASURED and "did not commit" in b.ctx.not_measured["freeze_end_lag_s"]
+    m, b = measure(state(ddl_ended_mono_ns=None, ddl_outcome=None), [], "NL-N-I03b")
+    assert m["freeze_end_lag_s"] is NOT_MEASURED

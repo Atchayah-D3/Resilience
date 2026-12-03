@@ -12,7 +12,8 @@ queues behind it and the schema change's own lock timeout.
   confirm    the blocking chain the adapter saw from the server: the schema change held up
              (by the read, or holding its lock) AND a workload session queued behind it
   revert     every tagged session ended on the server; the probe columns the schema change
-             added are dropped. Idempotent.
+             added are dropped; a table's storage parameters set for an anti-wraparound vacuum
+             (blocker anti_wraparound_autovacuum) are reset and that vacuum stopped. Idempotent.
 
 The pile-up is released by the fault's behaviour (control/faults/lock_pileup.py) at the moment
 its queue clears; the ledger entry stays outstanding until cleanup's revert has removed what
@@ -69,7 +70,7 @@ class OsSshLockPileupDriver(FaultInjector):
         detail = dict(await self._database_adapter(node).start_lock_pileup(
             blocker=self.plan.blocker, ddl=self.plan.ddl,
             ddl_lock_timeout_s=self.plan.ddl_lock_timeout_s, ddl_after_s=self.plan.ddl_after_s,
-            table=self.plan.table))
+            table=self.plan.table, blocker_wait_s=self.plan.blocker_wait_s))
         if not detail.get("supported"):
             raise FaultNotLanded(f"lock pile-up not started: {detail.get('error')}", detail)
         detail.setdefault("t0_mono_ns", time.monotonic_ns())

@@ -22,7 +22,8 @@ workload:
   transaction_markers: true
   rate_tps: 60
   latency_from: intended_start
-  session: {lock_timeout: "0", statement_timeout: "0", transaction_timeout: "0"}
+  # document v2 standing rule 1: every session sets its own timeouts, nothing relies on a role or server value
+  session: {lock_timeout: "0", statement_timeout: "0", transaction_timeout: "0", idle_in_transaction_session_timeout: "0"}
   tpcc:
     warehouses: 283
     worker_processes: 2

@@ -42,7 +42,8 @@ def test_scenario_3_declares_the_documents_server_and_session_settings():
     for sid in ("NL-N-I03a", "NL-N-I03b"):
         sc = load_catalog().scenarios[sid]
         assert sc.server_settings == {"log_lock_waits": "on", "deadlock_timeout": "1s"}
-        assert sc.workload.session == {"lock_timeout": "0", "statement_timeout": "0", "transaction_timeout": "0"}
+        assert sc.workload.session == {"lock_timeout": "0", "statement_timeout": "0", "transaction_timeout": "0",
+                                       "idle_in_transaction_session_timeout": "0"}   # document v2, standing rule 1
 
 
 def test_yaml_booleans_become_the_servers_on_and_off():

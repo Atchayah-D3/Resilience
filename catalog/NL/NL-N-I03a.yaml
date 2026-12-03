@@ -23,14 +23,16 @@
 #   4 other_tables_tps_lost_pct <= 10: what the others lost over the minute after the schema change
 #   5 blocker_visible: the server names the schema change and what it waits for
 #   6 rto_to_slo_s <= 60: back to normal (TPS >= 95% of baseline, p99 <= 1.5x, 60 s straight --
-#     the document's working definition) within 60 s of the queue clearing. TPS is judged over
-#     the 60 s window, p99 in every second of it (LockPileupFault.slo_tps_window_s)
+#     the document's working definition) within 60 s of the queue clearing. TPS and the p99 of
+#     all its transactions are judged over the 60 s window (rto_decomposer._slo_recovery_windowed)
 #   7 probe_column_absent: the probe column is gone after the run (and cleanup's revert keeps the
 #     ledger entry outstanding while one is left); harness_sessions_left == 0 (table 20)
 #   8 rpo_txn == 0, corruption_count == 0, structural_integrity_errors == 0 (Framework §16.3),
 #     partial_commits == 0 and tpcc_consistency_violations == 0 (TPC-C: no damaged data)
 # Also judged: settings_unchanged (document 2.3 cleanup check).
-# Also gated: server_crash_restarts == 0. oltp_tps_ratio / oltp_p99_ratio (Framework §10.6
+# Also gated: server_crash_restarts == 0 (document v2 check 9) and writer_max_stall_s <= 5
+# (document v2 check 10, standing rule 7: the separate write prober, every 200 ms, never goes
+# more than 5 s without a successful write -- the 5 s of TPC-C's response limit). oltp_tps_ratio / oltp_p99_ratio (Framework §10.6
 # contention acceptance) are reported, not gated: the hold includes the queue by design.
 # lock_waits_logged (the server's own lock-wait lines; needs log_lock_waits on) is reported.
 #
@@ -64,6 +66,7 @@ workload:
     lock_timeout: "0"            #   queued query waits in the lock queue instead of giving up on its own,
     statement_timeout: "0"       #   and the freeze is measured the same way whatever the server's
     transaction_timeout: "0"     #   defaults are (session settings only; nothing on the server changes)
+    idle_in_transaction_session_timeout: "0"   # document v2 standing rule 1: every session sets it itself
   tpcc:
     warehouses: 64               # must equal the loaded data (loaded on .112: 64)
 
@@ -133,6 +136,7 @@ accept:
   - blocker_visible == true
   - rto_to_slo_s <= 60                # document check 6: back to normal within 60 s of the queue clearing
   - server_crash_restarts == 0
+  - writer_max_stall_s <= 5           # document v2 check 10 (standing rule 7): longest gap between the write prober's successful writes; NEEDS SIGN-OFF
   - rpo_txn == 0
   - corruption_count == 0
   - structural_integrity_errors == 0

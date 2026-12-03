@@ -334,13 +334,17 @@ class SessionFaultSupport:
         return {}
 
     async def start_lock_pileup(self, *, blocker: str, ddl: str, ddl_lock_timeout_s: float,
-                                ddl_after_s: float, table: str = "contended_table") -> dict[str, Any]:
+                                ddl_after_s: float, table: str = "contended_table",
+                                blocker_wait_s: float = 600.0) -> dict[str, Any]:
         """Start a lock pile-up on `table` (the catalog's lock_pileup.table: "contended_table"
         or "tpcc_stock") and return at once, the pile-up in
         progress: with `blocker` "long_read" a tagged session holds a read open and the
         schema change `ddl` follows `ddl_after_s` later on a second tagged session, whose lock
         timeout is `ddl_lock_timeout_s` (0: none); with "none" the schema change starts at
-        once. {"supported": True, "t0_mono_ns", ...} once the engine itself shows it running.
+        once; with "anti_wraparound_autovacuum" the table's own storage parameters make the
+        engine start an anti-wraparound vacuum on it (waited for up to `blocker_wait_s`), and
+        the schema change follows `ddl_after_s` after the vacuum was seen.
+        {"supported": True, "t0_mono_ns", ...} once the engine itself shows it running.
         An engine that does not implement it refuses: the fault is then not applied."""
         raise NotImplementedError(f"{type(self).__name__} cannot pile up locks behind a schema change")
 
@@ -360,13 +364,17 @@ class SessionFaultSupport:
 
     async def revert_lock_pileup(self) -> dict[str, Any]:
         """End every session the pile-up tagged, wherever it came from (a fresh adapter: the
-        kill switch after a crash), and remove what its schema change added to the contended
-        table. Idempotent. An engine that cannot pile up locks has nothing to revert: {}."""
+        kill switch after a crash), remove what its schema change added to the contended
+        table, and -- where the pile-up set a table's storage parameters for an
+        anti-wraparound vacuum -- stop that vacuum and reset the parameters. Idempotent. An
+        engine that cannot pile up locks has nothing to revert: {}."""
         return {}
 
     async def lock_pileup_leftovers(self) -> dict[str, Any]:
         """Read only: {"sessions": tagged pile-up sessions still open, "probe_columns": probe
-        columns still on a pile-up table}. An engine that cannot tell refuses."""
+        columns still on a pile-up table, "table_options": storage parameters the pile-up set
+        still on a pile-up table, "blocker_vacuums": anti-wraparound vacuums still running on a
+        pile-up table}. An engine that cannot tell refuses."""
         raise NotImplementedError(f"{type(self).__name__} cannot report what a lock pile-up left behind")
 
     async def observe_idle_transaction_settings(self) -> dict[str, str]:

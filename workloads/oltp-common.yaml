@@ -33,7 +33,7 @@ workload:
   latency_from: intended_start        # latency counted from when a transaction was due (stalls show)
   # on every clerk connection: no server default may cancel a waiting transaction (scenario 3's
   # queue behind a schema change is part of what is measured)
-  session: {lock_timeout: "0", statement_timeout: "0", transaction_timeout: "0"}
+  session: {lock_timeout: "0", statement_timeout: "0", transaction_timeout: "0", idle_in_transaction_session_timeout: "0"}
   tpcc:
     warehouses: by_cache              # calculated from the target's memory cache at the start
     order_line_cache_multiple: 8      # order_line about 8 x shared_buffers: data larger than memory

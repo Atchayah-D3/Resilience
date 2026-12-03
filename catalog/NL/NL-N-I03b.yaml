@@ -13,7 +13,10 @@
 # blocker does -- here until fault.duration ends and the harness commits the read (the schema
 # change arrives at minute 1, the read ends at minute 2: a ~60 s freeze). A finding: how long the
 # table users wait, what the others lose through the shared connections, and whether the write
-# prober stalls -- reported, not judged. Gated (Scenario 3 document, run 3b): the fault landed,
+# prober stalls -- reported, not judged; the return to normal after the queue clears is judged
+# (rto_to_slo_s <= 60), and so is the database's own behaviour during the freeze: no crash, the
+# blocker visible, an independent writer keeps writing, and the freeze ends with its cause
+# (freeze_end_lag_s <= 2) -- the team's additions, NEEDS SIGN-OFF. Gated (Scenario 3 document, run 3b): the fault landed,
 # the schema change completed once the read ended, check 7 (probe_column_absent, no harness
 # session left) and check 8 (rpo_txn, corruption_count, structural_integrity_errors -- Framework
 # §16.3 -- and TPC-C's partial_commits and consistency rules), plus the settings cleanup check
@@ -49,6 +52,7 @@ workload:
     lock_timeout: "0"            #   queued query waits in the lock queue instead of giving up on its own,
     statement_timeout: "0"       #   and the freeze is measured the same way whatever the server's
     transaction_timeout: "0"     #   defaults are (session settings only; nothing on the server changes)
+    idle_in_transaction_session_timeout: "0"   # document v2 standing rule 1: every session sets it itself
   tpcc:
     warehouses: 64              # must equal the loaded data (standard size: 5 per clerk)
 
@@ -100,6 +104,7 @@ measure:
   - longest_table_wait_s
   - other_tables_tps_lost_pct
   - writer_max_stall_s
+  - freeze_end_lag_s             # how long after the read ended the table users commit again
   - server_crash_restarts
   - lock_waits_logged            # reported: the server's lock-wait log lines (log_lock_waits on)
   - probe_column_absent          # document check 7 / table 20: the probe column is gone after the run
@@ -112,6 +117,14 @@ measure:
 accept:
   - fault_confirmed == true
   - ddl_completed == true        # the document: the schema change completes once the read ends
+  - rto_to_slo_s <= 60           # back to normal within 60 s after the queue cleared (T1). The freeze's
+                                 # length is set by the test (the read is held), so it is not judged; the
+                                 # return after it ends is the database's own behaviour. NEEDS SIGN-OFF
+  # The database's own behaviour during an unprotected freeze (the team's additions, NEEDS SIGN-OFF):
+  - server_crash_restarts == 0        # no crash or restart (document v2 check 9)
+  - blocker_visible == true           # the server names the schema change and the read it waits for (check 5)
+  - writer_max_stall_s <= 5           # an independent writer keeps writing (document v2 rule 7 records it only in findings)
+  - freeze_end_lag_s <= 2             # the freeze ends with its cause: table users commit within 2 s after the read ended
   - rpo_txn == 0
   - corruption_count == 0
   - structural_integrity_errors == 0

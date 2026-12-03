@@ -8,8 +8,8 @@ budget: a 10% loss over a minute is a 6 s pause, and the shortened run observes 
 only a few seconds after the schema change, so its budget is scaled to the window it can observe.
 
 Runs 3a and 3b are catalogued on the TPC-C workload and its stock table. The fake engine has no
-TPC-C, so here they run on the marker workload and the harness's contended table (run 3c's
-workload), with their own rules -- less the two that only TPC-C produces (partial commits and
+TPC-C, so here they run on the marker workload and the harness's contended table (the form
+run 3c had before it moved to TPC-C, tests/lock_contended.py), with their own rules -- less the two that only TPC-C produces (partial commits and
 its consistency rules), which the TPC-C tests cover. Latency is still timed from the intended
 start, as the catalog says.
 """
@@ -32,6 +32,7 @@ from resilience_tests.control.orchestrator import RunOptions, TestOrchestrator
 from resilience_tests.execution.injectors import lock_pileup as lock_driver_mod
 from resilience_tests.execution.injectors.lock_pileup import OsSshLockPileupDriver
 from resilience_tests.execution.remote import RemoteResult
+from tests.lock_contended import contended_scenario
 from tests.test_orchestrator import Engine, OutageAdapter, OutageSession, outcomes, scenario, why
 from tests.test_orchestrator import env  # noqa: F401  (env is a fixture)
 
@@ -95,7 +96,7 @@ class PileupEngine(OutageAdapter):
         return (r"terminating any other active server processes",)
 
     async def start_lock_pileup(self, *, blocker, ddl, ddl_lock_timeout_s, ddl_after_s,
-                                table="contended_table") -> dict[str, Any]:
+                                table="contended_table", blocker_wait_s=600.0) -> dict[str, Any]:
         Table.calls.append("start")
         Table.unlocked = asyncio.Event()
         Table.unlocked.set()                 # a read alone blocks no table user
@@ -194,7 +195,7 @@ def short(sid: str, **plan):
     sc = scenario(sid)
     update: dict[str, Any] = {}
     if sc.fault.lock_pileup.table == "tpcc_stock":      # see the module docstring
-        marker = scenario("NL-N-I03c").workload.model_copy(update={"latency_from": sc.workload.latency_from})
+        marker = contended_scenario().workload.model_copy(update={"latency_from": sc.workload.latency_from})
         plan = {"table": "contended_table", **plan}
         update = {"workload": marker,
                   "requires": ["contended_table" if r == "tpcc_workload" else r for r in sc.requires]}

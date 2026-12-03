@@ -298,10 +298,15 @@ class LockPileup(_Model):
     transaction open; `ddl_after_s` later the schema change is issued and must wait for it, so
     every new query on the table queues behind the schema change. `blocker: none` -- nothing
     holds the table; a rewriting schema change gets its lock at once and holds it while it
-    rewrites the table. `ddl_lock_timeout_s` is set on the schema-change session only (0: wait
-    for ever). fault.duration bounds the whole pile-up."""
+    rewrites the table. `blocker: anti_wraparound_autovacuum` -- the engine's own vacuum holds
+    the table: the harness makes the table due for an anti-wraparound vacuum (which, unlike an
+    ordinary autovacuum, does not give way to a lock request) and slows it down through the
+    table's own storage parameters -- written to the ledger first and reset at cleanup, where
+    the vacuum is also stopped -- waits up to `blocker_wait_s` for it to start, and issues the
+    schema change `ddl_after_s` after it was seen. `ddl_lock_timeout_s` is set on the
+    schema-change session only (0: wait for ever). fault.duration bounds the whole pile-up."""
 
-    blocker: Literal["long_read", "none"]
+    blocker: Literal["long_read", "none", "anti_wraparound_autovacuum"]
     ddl: Literal["add_column", "add_column_rewrite"]
     ddl_lock_timeout_s: float = Field(ge=0)
     ddl_after_s: float = Field(default=0.0, ge=0)
@@ -309,9 +314,15 @@ class LockPileup(_Model):
     # contended_share), or the TPC-C stock table (workload profile tpcc; its users are
     # New-Order and Stock-Level). The adapter maps the name to the engine's table.
     table: Literal["contended_table", "tpcc_stock"] = "contended_table"
+    # blocker anti_wraparound_autovacuum: how long to wait for the engine to start the vacuum
+    # (one autovacuum cycle, plus the time its workers need to reach the table)
+    blocker_wait_s: float = Field(default=600.0, gt=0)
 
     @model_validator(mode="after")
     def _consistent(self) -> LockPileup:
+        if self.blocker == "anti_wraparound_autovacuum" and self.ddl != "add_column":
+            raise ValueError("lock_pileup.blocker anti_wraparound_autovacuum needs ddl add_column: the "
+                             "schema change must wait for the vacuum, not rewrite the table")
         if self.blocker == "none" and self.ddl_after_s:
             raise ValueError("lock_pileup.ddl_after_s needs a blocker to wait behind (blocker: long_read)")
         if self.blocker == "long_read" and not self.ddl_after_s:

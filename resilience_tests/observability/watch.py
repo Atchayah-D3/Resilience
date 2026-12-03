@@ -7,7 +7,8 @@ scenario and never touches the target. Read only; it changes nothing and judges 
     python -m resilience_tests.observability.watch --run-dir ~/resilience-runs/<run id>   # one run (also replays a finished one)
 
 Prints each phase starting and ending, the workload every few seconds (TPS, p99, errors), the
-baseline, T0 (fault injected), the fault's own milestones, the hold, T1 (recovery measured from
+target machine's CPU and memory every few seconds (from the run's own once-a-second samples of the
+target, taken from the baseline to the end of recovery), the baseline, T0 (fault injected), the fault's own milestones, the hold, T1 (recovery measured from
 here), failed write probes (an outage), notable server log lines, and at the end the verdict,
 the report and the Grafana link.
 """
@@ -60,6 +61,9 @@ class Narrator:
         self._slow_probes = 0           # single failed probes since the last summary
         self._outage = False
         self._lock_wait_lines = 0       # "still waiting" log lines since the last summary
+        self._host: list[dict[str, Any]] = []      # the target's 1 s CPU/memory samples since the last line
+        self._host_start: float | None = None
+        self._host_unavailable = False             # a "not sampled" notice was printed and no sample came since
 
     def line(self, e: dict[str, Any]) -> list[str]:
         src, kind, d, t = e["source"], e["kind"], e.get("data") or {}, e["t_wall"]
@@ -67,6 +71,14 @@ class Narrator:
         out: list[str] = []
         if src == "workload" and kind == "sample":
             return self._sample(t, d)
+        if src == "host_stats" and kind == "sample":
+            self._host_unavailable = False
+            return self._host_sample(t, d)
+        if src == "host_stats" and kind == "unavailable":
+            if self._host_unavailable:           # printed once until the target can be sampled again
+                return []
+            self._host_unavailable = True
+            return [f"{at}  !! the target's CPU and memory are not being sampled: {d.get('error')}"]
         if src == "write_prober" and kind == "write_probe":
             if not d.get("ok"):
                 self._probe_failures += 1
@@ -156,6 +168,25 @@ class Narrator:
             extra += f"   lock-wait log lines {self._lock_wait_lines}"
         self._slow_probes = self._lock_wait_lines = 0
         return [f"{_clock(t)}     workload: {tps:6.1f} TPS   p99 {p99:7.0f} ms   errors {errors}   unknown {unknown}{extra}"]
+
+
+    def _host_sample(self, t: float, d: dict[str, Any]) -> list[str]:
+        """The target machine's CPU and memory, summarised every `every_s` (vmstat: CPU in %, memory
+        in KiB). CPU busy is user + system; memory is shown as free + buffers + page cache, which is
+        what the processes on the target can still get, and swap in use."""
+        if self._host_start is None:
+            self._host_start = t
+        self._host.append(d)
+        if t - self._host_start < self.every_s:
+            return []
+        w, self._host, self._host_start = self._host, [], None
+        busy = [(x.get("us") or 0) + (x.get("sy") or 0) for x in w]
+        iowait = sum(x.get("wa") or 0 for x in w) / len(w)
+        last = w[-1]
+        free_gib = ((last.get("free") or 0) + (last.get("buff") or 0) + (last.get("cache") or 0)) / 1024 ** 2
+        swap_gib = (last.get("swpd") or 0) / 1024 ** 2
+        return [f"{_clock(t)}     target:   CPU {sum(busy) / len(busy):5.1f} % (max {max(busy):3.0f} %)"
+                f"   iowait {iowait:4.1f} %   memory free+cache {free_gib:5.1f} GiB   swap used {swap_gib:4.1f} GiB"]
 
 
 def verdict(run_dir: Path, wait_s: float = 120.0) -> list[str]:
