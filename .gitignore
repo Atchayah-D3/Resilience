@@ -20,3 +20,11 @@ vendor/elle/elle-cli.jar
 docs/
 # Windows "downloaded from the internet" side files
 *:Zone.Identifier
+
+# videos, recordings and other large media: kept locally in media/, never in git
+# (GitHub refuses files over 100 MB; a 2.7 GB recording once blocked a push)
+media/
+*.mp4
+*.mov
+*.mkv
+*.webm
