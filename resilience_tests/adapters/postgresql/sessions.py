@@ -98,6 +98,25 @@ LOCK_SAMPLE_S = 1.0          # the per-second evidence of the chain and the tabl
 LOCK_SAMPLES_MAX = 900       # 15 min of samples: longer than any catalogued hold
 LOCK_PROBE_COLUMNS_SQL = ("SELECT column_name FROM information_schema.columns "
                           "WHERE table_schema = $1 AND table_name = $2 AND column_name = ANY($3::text[])")
+# Run 3d (blocker anti_wraparound_autovacuum): the table's own storage parameters that make the
+# engine start an anti-wraparound vacuum on it within one autovacuum cycle, and slow that vacuum
+# so it holds the table for minutes (Scenario 3 document v2, run 3d). Set only on a table that
+# has none of them of its own; reset at revert, where the vacuum they started is also cancelled.
+LOCK_AUTOVAC_OPTIONS = {"autovacuum_freeze_max_age": "100000", "autovacuum_vacuum_cost_delay": "20",
+                        "autovacuum_vacuum_cost_limit": "10"}
+LOCK_RELOPTIONS_SQL = "SELECT reloptions FROM pg_class WHERE oid = to_regclass($1)"
+# An autovacuum worker's query reads "autovacuum: VACUUM [ANALYZE ]<schema>.<table> (to prevent
+# wraparound)"; this kind of vacuum does not give way to a lock request, unlike an ordinary one.
+LOCK_WRAPAROUND_PIDS_SQL = ("SELECT pid FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' "
+                            "AND query LIKE '%' || $1 || ' (to prevent wraparound)%'")
+LOCK_AUTOVAC_POLL_S = 1.0
+LOCK_AUTOVAC_RESET_ATTEMPTS = 6
+LOCK_AUTOVAC_RESET_PAUSE_S = 1.0
+
+
+def _reloptions(value: Any) -> dict[str, str]:
+    """pg_class.reloptions ("name=value" items) as a dict; none: {}."""
+    return dict(str(item).split("=", 1) for item in (value or []) if "=" in str(item))
 
 
 def parse_pg_interval_s(val: str | None) -> float:
@@ -541,11 +560,16 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
             await conn.close()
 
     async def start_lock_pileup(self, *, blocker: str, ddl: str, ddl_lock_timeout_s: float,
-                                ddl_after_s: float, table: str = "contended_table") -> dict[str, Any]:
+                                ddl_after_s: float, table: str = "contended_table",
+                                blocker_wait_s: float = 600.0) -> dict[str, Any]:
         """NL-N-I03: a read holds the contended table open (blocker "long_read"), and the
         schema change follows `ddl_after_s` later on its own session -- or, with blocker
-        "none", the schema change starts at once. Returns as soon as the pile-up is running,
-        confirmed from the server: the read's lock granted, or the schema change issued.
+        "none", the schema change starts at once -- or, with blocker "anti_wraparound_autovacuum",
+        the engine's own anti-wraparound vacuum holds the table (started through the table's
+        storage parameters, see LOCK_AUTOVAC_OPTIONS) and the schema change follows
+        `ddl_after_s` after the vacuum was seen. Returns as soon as the pile-up is running,
+        confirmed from the server: the read's lock granted, the vacuum holding the table, or
+        the schema change issued.
 
         Session settings only, on the pile-up's own sessions: the read may not be ended by any
         timeout, and the schema change waits exactly `ddl_lock_timeout_s` (0: for ever). The
@@ -558,7 +582,8 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
         await self.end_lock_pileup()   # a previous pile-up of this adapter is never left behind
         state: dict[str, Any] = {
             "blocker": blocker, "ddl": ddl, "ddl_lock_timeout_s": ddl_lock_timeout_s, "ddl_after_s": ddl_after_s,
-            "table": relation, "reader_pid": None, "ddl_pid": None, "ddl_issued_mono_ns": None, "ddl_ended_mono_ns": None,
+            "table": relation, "reader_pid": None, "blocker_pid": None, "blocker_released_mono_ns": None, "ddl_pid": None,
+            "ddl_issued_mono_ns": None, "ddl_ended_mono_ns": None,
             "ddl_outcome": None, "ddl_sqlstate": None, "ddl_error": None,
             "chain_confirmed": None, "chain": None, "queue_max": 0, "longest_wait_s": 0.0,
             "samples": [],
@@ -587,8 +612,17 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
                 return {"supported": False, "error": f"session {state['reader_pid']} was not seen holding "
                                                      f"AccessShareLock on {relation}"}
             self._lock_reader = reader
+            state["blocker_pid"] = state["reader_pid"]
             t0_mono_ns = time.monotonic_ns()
             self._lock_hold_task = asyncio.create_task(self._hold_read(reader), name="lock-pileup-read")
+        if blocker == "anti_wraparound_autovacuum":
+            seen = await self._start_wraparound_blocker(relation, blocker_wait_s)
+            state["autovacuum"] = seen
+            if not seen.get("pid"):
+                state["autovacuum"]["reset"] = await self._reset_autovac_options(relation)   # leave it as found
+                return {"supported": False, "error": seen.get("error")}
+            state["blocker_pid"] = seen["pid"]
+            t0_mono_ns = time.monotonic_ns()
         self._lock_ddl_task = asyncio.create_task(self._run_ddl(), name="lock-pileup-ddl")
         if blocker == "none":
             deadline = time.monotonic() + LOCK_CONFIRM_TIMEOUT_S
@@ -601,8 +635,45 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
             t0_mono_ns = state["ddl_issued_mono_ns"]
         return {"supported": True, "t0_mono_ns": t0_mono_ns, "table": relation, "blocker": blocker,
                 "ddl": ddl, "ddl_lock_timeout_s": ddl_lock_timeout_s, "ddl_after_s": ddl_after_s,
-                "reader_pid": state["reader_pid"],
+                "reader_pid": state["reader_pid"], "blocker_pid": state["blocker_pid"],
+                "autovacuum": state.get("autovacuum"),
                 "application_names": list(LOCK_PILEUP_APPLICATION_NAMES)}
+
+    async def _start_wraparound_blocker(self, relation: str, wait_s: float) -> dict[str, Any]:
+        """Run 3d: make the engine's own anti-wraparound vacuum the blocker. The table's
+        storage parameters (LOCK_AUTOVAC_OPTIONS) make it due at once and slow; then the vacuum
+        is waited for until a worker shows "(to prevent wraparound)" on the table and holds its
+        lock. A table with any of these parameters of its own is refused, never overwritten.
+        {"pid", "waited_s", ...} or {"error"}."""
+        conn = await self._connect(timeout_s=10.0, command_timeout=60.0)
+        try:
+            own = {k: v for k, v in _reloptions(await conn.fetchval(LOCK_RELOPTIONS_SQL, relation)).items()
+                   if k in LOCK_AUTOVAC_OPTIONS}
+            if own:
+                return {"error": f"{relation} already has storage parameters {own}: refused (a crashed run's "
+                                 "are removed by the kill switch)"}
+            settings = {r["name"]: r["setting"] for r in await conn.fetch(
+                "SELECT name, setting FROM pg_settings WHERE name = ANY($1::text[])",
+                ["autovacuum", "autovacuum_naptime", "autovacuum_max_workers", "autovacuum_freeze_max_age"])}
+            age = await conn.fetchval("SELECT age(relfrozenxid) FROM pg_class WHERE oid = to_regclass($1)", relation)
+            sets = ", ".join(f"{k} = {v}" for k, v in LOCK_AUTOVAC_OPTIONS.items())
+            try:
+                await conn.execute("SET lock_timeout = '5s'")
+                await conn.execute(f"ALTER TABLE {relation} SET ({sets})")
+            except asyncpg.PostgresError as exc:
+                return {"error": f"the storage parameters could not be set: {type(exc).__name__}: {exc}"}
+            started = time.monotonic()
+            while time.monotonic() - started < wait_s:
+                for r in await conn.fetch(LOCK_WRAPAROUND_PIDS_SQL, relation):
+                    if await self._lock_held(int(r["pid"]), "ShareUpdateExclusiveLock"):   # it has the table
+                        return {"pid": int(r["pid"]), "waited_s": round(time.monotonic() - started, 1),
+                                "relfrozenxid_age": int(age or 0), "settings": settings,
+                                "table_options": dict(LOCK_AUTOVAC_OPTIONS)}
+                await asyncio.sleep(LOCK_AUTOVAC_POLL_S)
+            return {"error": f"no anti-wraparound vacuum held {relation} within {wait_s:g} s "
+                             f"(server settings {settings}, relfrozenxid age {age})"}
+        finally:
+            await conn.close()
 
     @staticmethod
     async def _no_transaction_timeout(conn: asyncpg.Connection) -> None:
@@ -678,7 +749,7 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
         AND at least one other session blocked by the schema change."""
         state = self._lock_state
         assert state is not None
-        ddl_pid, reader_pid = state["ddl_pid"], state["reader_pid"]
+        ddl_pid, blocker_pid = state["ddl_pid"], state["blocker_pid"]
         issued = time.monotonic()
         next_sample = issued
         conn = await self._connect(timeout_s=5.0)
@@ -704,8 +775,8 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
                                                   max(float(r["waiting_s"] or 0.0) for r in queue))
                 if state["chain_confirmed"] is None:
                     ddl_row = next((r for r in rows if r["pid"] == ddl_pid), None)
-                    if reader_pid is not None:
-                        ddl_held_up = ddl_row is not None and reader_pid in (ddl_row["blocked_by"] or [])
+                    if blocker_pid is not None:
+                        ddl_held_up = ddl_row is not None and blocker_pid in (ddl_row["blocked_by"] or [])
                     else:
                         ddl_held_up = await self._lock_held(ddl_pid, "AccessExclusiveLock")
                     if ddl_held_up and queue:
@@ -713,8 +784,10 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
                         state["chain"] = {
                             "ddl": {"pid": ddl_pid, "application_name": LOCK_DDL_APPLICATION_NAME,
                                     "blocked_by": None if ddl_row is None else list(ddl_row["blocked_by"] or [])},
-                            "blocker": None if reader_pid is None else
-                            {"pid": reader_pid, "application_name": LOCK_READER_APPLICATION_NAME},
+                            "blocker": None if blocker_pid is None else
+                            {"pid": blocker_pid, "kind": state["blocker"],
+                             "application_name": LOCK_READER_APPLICATION_NAME if state["blocker"] == "long_read"
+                             else None},
                             "queued_sessions": len(queue),
                             "seen_after_s": round(time.monotonic() - issued, 3),
                         }
@@ -750,6 +823,7 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
             try:
                 if not reader.is_closed():
                     await reader.execute("COMMIT")
+                    state["blocker_released_mono_ns"] = time.monotonic_ns()   # the waiting schema change may go now
                 detail["read_committed"] = True
             except Exception as exc:  # noqa: BLE001 -- the server side is terminated by revert
                 detail["read_commit_error"] = f"{type(exc).__name__}: {exc}"
@@ -801,7 +875,49 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
         detail["probe_columns_remaining"] = len(columns_left)
         if columns_left:
             raise RuntimeError(f"probe column(s) {columns_left} still on a pile-up table")
-        return {"action": "lock pile-up sessions ended, probe columns removed", **detail}
+        detail["table_options"] = [await self._reset_autovac_options(r) for r in dict.fromkeys(LOCK_TABLES.values())]
+        left = [f"{d['relation']}: {d['left']}" for d in detail["table_options"] if d.get("left")]
+        if left:
+            raise RuntimeError(f"storage parameters of the pile-up still set: {left}")
+        return {"action": "lock pile-up sessions ended, probe columns removed, table parameters reset", **detail}
+
+    async def _reset_autovac_options(self, relation: str) -> dict[str, Any]:
+        """Run 3d's cleanup on one table: where the pile-up's storage parameters are set, stop
+        the anti-wraparound vacuum they started (as the cluster's superuser: that vacuum gives
+        way to nothing else) and reset them -- retried, since the engine starts the vacuum again
+        while they are set -- then stop a vacuum started with them before the reset. A table
+        without them is left alone: a vacuum the engine started on its own is never touched."""
+        out: dict[str, Any] = {"relation": relation, "reset": [], "vacuums_cancelled": 0, "left": []}
+        conn = await self._connect(timeout_s=10.0, command_timeout=60.0)
+        try:
+            ours = [k for k, v in _reloptions(await conn.fetchval(LOCK_RELOPTIONS_SQL, relation)).items()
+                    if LOCK_AUTOVAC_OPTIONS.get(k) == v]
+            if not ours:
+                return out
+            await conn.execute("SET lock_timeout = '5s'")
+            for _ in range(LOCK_AUTOVAC_RESET_ATTEMPTS):
+                out["vacuums_cancelled"] += await self._cancel_wraparound_vacuums(relation)
+                try:
+                    await conn.execute(f"ALTER TABLE {relation} RESET ({', '.join(ours)})")
+                    out["reset"] = ours
+                    break
+                except asyncpg.LockNotAvailableError:
+                    await asyncio.sleep(LOCK_AUTOVAC_RESET_PAUSE_S)
+            out["vacuums_cancelled"] += await self._cancel_wraparound_vacuums(relation)
+            out["left"] = [k for k, v in _reloptions(await conn.fetchval(LOCK_RELOPTIONS_SQL, relation)).items()
+                           if LOCK_AUTOVAC_OPTIONS.get(k) == v]
+            return out
+        finally:
+            await conn.close()
+
+    async def _cancel_wraparound_vacuums(self, relation: str) -> int:
+        """Cancel the anti-wraparound vacuums on `relation`, as the cluster's superuser (no
+        other role may signal an autovacuum worker before PostgreSQL 18)."""
+        sql = ("SELECT count(pg_cancel_backend(pid)) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' "
+               f"AND query LIKE '%{relation} (to prevent wraparound)%'")
+        async with RemoteHost(self.node.ssh) as host:
+            r = await host.run(self._psql_as_os_user(sql), timeout_s=15.0)
+        return int(r.stdout.strip() or 0)
 
     async def _drop_probe_columns(self) -> tuple[list[str], list[str]]:
         """Drop the pile-up's probe columns from every table a pile-up can form on (a fresh
@@ -842,10 +958,17 @@ class SessionsMixin(SessionFaultSupport, PostgreSQLCore):
             sessions = int(await conn.fetchval(
                 "SELECT count(*) FROM pg_stat_activity WHERE application_name = ANY($1::text[])", names))
             columns: list[str] = []
+            options: list[str] = []
+            vacuums = 0
             for relation in dict.fromkeys(LOCK_TABLES.values()):
                 schema, relname = relation.split(".", 1)
                 columns += [f"{relation}.{r['column_name']}" for r in await conn.fetch(
                     LOCK_PROBE_COLUMNS_SQL, schema, relname, list(LOCK_PROBE_COLUMNS))]
-            return {"sessions": sessions, "probe_columns": columns}
+                options += [f"{relation}: {k}={v}" for k, v in
+                            _reloptions(await conn.fetchval(LOCK_RELOPTIONS_SQL, relation)).items()
+                            if LOCK_AUTOVAC_OPTIONS.get(k) == v]
+                vacuums += len(await conn.fetch(LOCK_WRAPAROUND_PIDS_SQL, relation))
+            return {"sessions": sessions, "probe_columns": columns, "table_options": options,
+                    "blocker_vacuums": vacuums}
         finally:
             await conn.close()

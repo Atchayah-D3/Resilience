@@ -1,0 +1,141 @@
+# NL-N-I03d -- Lock pile-up behind a schema change, run 3d: blocked by an anti-wraparound autovacuum (judged) (internal NL-N scenario; not a row of
+# Framework §10.6, which lists 8 NL-N rows and no lock pile-up).
+#
+# Scenario 3 document v2, run 3d: the same schema change as 3a (ADD COLUMN with lock_timeout 5 s),
+# but the blocker is the engine's own autovacuum running "to prevent wraparound". An ordinary
+# autovacuum that blocks a lock request cancels itself after deadlock_timeout; an anti-wraparound
+# one does not, because it protects the database against transaction-ID wraparound -- so the
+# schema change, and every query on the table behind it, waits for it.
+#
+# How the blocker is made (document v2, section 4): the harness writes the fault to the ledger,
+# then sets stock's own storage parameters autovacuum_freeze_max_age = 100000 (the table is due
+# at once), autovacuum_vacuum_cost_delay = 20 and autovacuum_vacuum_cost_limit = 10 (the vacuum
+# runs for minutes). A table that already has any of them is refused, never overwritten. When a
+# worker shows "(to prevent wraparound)" on stock and holds its lock, the schema change follows
+# 10 s later. The vacuum is not cancelled during the fault; at cleanup (and by the kill switch) it
+# is cancelled as the cluster's superuser and the parameters are reset.
+#
+# Judged like 3a (document v2: checks 2 to 8, with check 1 seeing the vacuum as the blocker), plus
+# checks 9 and 10, and cleanup: the table's parameters reset and no blocker vacuum left -- all
+# NEEDS SIGN-OFF (open point in the document: changing a table's storage parameters on the target).
+id: NL-N-I03d
+name: Lock pile-up behind a schema change -- blocked by an anti-wraparound autovacuum
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+steady_state:
+  tps_min: 900                   # ~75% of rate_tps, as in 3a
+  p99_latency_ms_max: 3000       # as in 3a; NEEDS SIGN-OFF
+  duration_s: 120                # 2 minutes of undisturbed baseline, as in 3a
+  warmup_s: 300                  # 5 minutes of warm-up, not measured (the common workload's own)
+
+workload:
+  profile: tpcc                  # the common TPC-C-like workload, as in 3a and 3b
+  concurrency: 64
+  transaction_markers: true
+  rate_tps: 1200                 # as in 3a; NEEDS SIGN-OFF
+  latency_from: intended_start
+  session:                       # as in 3a: every workload session sets its own timeouts
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: 283              # the data loaded on e2-u22-3
+
+fault:
+  type: lock_pileup
+  driver: os_ssh
+  target: primary
+  duration: 120.0                # upper bound on the hold; it ends as soon as the queue clears (~15 s)
+  lock_pileup:
+    blocker: anti_wraparound_autovacuum
+    ddl: add_column
+    ddl_lock_timeout_s: 5.0      # as in 3a
+    ddl_after_s: 10.0            # after the vacuum was seen holding the table
+    blocker_wait_s: 600.0        # one autovacuum cycle (60 s on e2-u22-3) plus the workers' time
+    table: tpcc_stock
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+abort_if:
+  - replication_lag_s > 300
+  - secondary_node_unhealthy
+
+requires:
+  - transactional_markers
+  - structural_integrity_check
+  - tpcc_workload
+
+server_settings:                 # as in 3a: recorded, applied, restored
+  log_lock_waits: "on"
+  deadlock_timeout: 1s
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - starts_unattended
+  - fault_confirmed
+  - oltp_tps_ratio
+  - oltp_p99_ratio
+  - ddl_lock_timeout_fired
+  - ddl_completed
+  - queue_freeze_s
+  - queue_max_sessions
+  - blocker_visible
+  - longest_table_wait_s
+  - other_tables_tps_lost_pct
+  - writer_max_stall_s
+  - server_crash_restarts
+  - lock_waits_logged
+  - probe_column_absent
+  - harness_sessions_left
+  - settings_unchanged
+  - table_settings_restored      # the table's storage parameters reset after the run
+  - blocker_vacuum_left          # no anti-wraparound vacuum left running on the table
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true           # check 1 for 3d: the ALTER blocked by the vacuum, a query blocked by the ALTER, within 3 s
+  - ddl_lock_timeout_fired == true    # check 2
+  - queue_freeze_s <= 6.0
+  - longest_table_wait_s <= 6.0       # check 3
+  - other_tables_tps_lost_pct <= 10   # check 4
+  - blocker_visible == true           # check 5: the server names the ALTER and the vacuum it waits for
+  - rto_to_slo_s <= 60                # check 6
+  - server_crash_restarts == 0        # check 9
+  - writer_max_stall_s <= 5           # check 10
+  - rpo_txn == 0                      # check 8
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+  - probe_column_absent == true       # check 7
+  - harness_sessions_left == 0
+  - settings_unchanged == true
+  - table_settings_restored == true   # document v2, 3d cleanup: the storage parameters reset
+  - blocker_vacuum_left == 0          # document v2, 3d cleanup: the vacuum finished or stopped
+
+priority: P0                     # judged like 3a
+
+description: >
+  The engine's own anti-wraparound autovacuum holds TPC-C's stock table, and a schema change with a
+  5 s lock timeout queues behind it, freezing every table user behind the schema change. As in 3a,
+  the schema change must give up when its timeout fires, table users must wait at most 6 s, the
+  other work must lose at most 10%, service must be back to normal within 60 s, and nothing may be
+  lost or damaged; afterwards the table's storage parameters are reset and the vacuum stopped.
+  Internal scenario of category NL-N (Framework §10.6).

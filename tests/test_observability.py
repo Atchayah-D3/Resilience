@@ -327,6 +327,33 @@ def test_the_watcher_narrates_a_run_in_plain_words(tmp_path):
     assert "STATUS: PASSED" in text and "Grafana: http://grafana:3000/d/resilience-run" in text
 
 
+def test_the_watcher_shows_the_targets_cpu_and_memory_every_few_seconds(tmp_path):
+    from resilience_tests.observability import watch
+    narrator = watch.Narrator(every_s=10.0)
+    def host(t, us, sy, wa, free_kb, buff_kb, cache_kb, swpd_kb):
+        return {"source": "host_stats", "kind": "sample", "t_wall": t, "t_mono_ns": int(t * 1e9),
+                "data": {"us": us, "sy": sy, "wa": wa, "free": free_kb, "buff": buff_kb, "cache": cache_kb, "swpd": swpd_kb}}
+    lines = []
+    for i, (us, sy) in enumerate(((15, 5), (25, 9), (10, 2))):        # 20 %, 34 %, 12 % busy
+        lines += narrator.line(host(1000.0 + 5 * i, us, sy, 12, 300 * 1024, 100 * 1024, 14 * 1024 ** 2, 512 * 1024))
+    assert len(lines) == 1                                              # one line per 10 s, not one per sample
+    assert "target:   CPU  22.0 % (max  34 %)" in lines[0]
+    assert "iowait 12.0 %" in lines[0]
+    assert "memory free+cache  14.4 GiB" in lines[0] and "swap used  0.5 GiB" in lines[0]
+
+
+def test_the_watcher_says_once_when_the_target_cannot_be_sampled(tmp_path):
+    from resilience_tests.observability import watch
+    narrator = watch.Narrator(every_s=0.0)
+    gone = {"source": "host_stats", "kind": "unavailable", "t_wall": 1000.0, "t_mono_ns": 1, "data": {"error": "TimeoutError"}}
+    first = narrator.line(gone)
+    assert len(first) == 1 and "not being sampled: TimeoutError" in first[0]
+    assert narrator.line({**gone, "t_wall": 1005.0}) == []             # not repeated every few seconds
+    back = {"source": "host_stats", "kind": "sample", "t_wall": 1010.0, "t_mono_ns": 2,
+            "data": {"us": 1, "sy": 1, "wa": 0, "free": 0, "buff": 0, "cache": 0, "swpd": 0}}
+    assert narrator.line(back) and narrator.line({**gone, "t_wall": 1015.0})    # a new outage is reported again
+
+
 def test_the_watcher_prints_a_moment_when_it_happened_not_when_it_was_announced():
     from resilience_tests.observability.watch import happened_at
     e = {"t_mono_ns": 100 * 10**9, "t_wall": 5_000.0, "source": "orchestrator", "kind": "t1",

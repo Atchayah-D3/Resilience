@@ -1,21 +1,29 @@
 # NL-N-I03c -- Lock pile-up behind a schema change, run 3c: a schema change that rewrites the table (finding) (internal NL-N scenario; not a row of
 # Framework §10.6, which lists 8 NL-N rows and no lock pile-up).
 #
-# A schema change needs the strongest lock on its table. While it waits for that lock -- or holds
-# it while it rewrites the table -- every new query on the table queues behind it. Half the
-# marker workload reads and updates a row of the harness's contended table (the table users);
-# the other half never touches it (the others). The contended table stands in for an
-# application table until the TPC-C workload exists.
+# Scenario 3 document v2, run 3c (statement 3c-2): nothing blocks the schema change, but it
+# rewrites every row of TPC-C's stock (ADD COLUMN with a volatile default, clock_timestamp()),
+# holding the table's strongest lock for the whole rewrite. Its 5 s lock timeout cannot help: it
+# is granted the lock at once, so the timeout never fires. Every query on stock waits for the
+# whole rewrite (New-Order, Stock-Level -- the table users), and through the 64 shared
+# connections the others pause too. The workload is the common TPC-C workload, as in 3a and 3b.
 #
-# Run 3c: nothing blocks the schema change, but it rewrites every row (ADD COLUMN with a volatile
-# default), holding the exclusive lock throughout. Its 5 s lock timeout cannot help: it is
-# granted the lock at once, so the timeout never fires. A finding: the freeze lasts as long as
-# the rewrite of the harness table. Gated only on the fault having landed and the standing
-# safety gates (Framework §16.3) -- NEEDS SIGN-OFF.
+# A finding: the freeze length, how far it spread and the rewrite time are recorded, not judged.
+# Judged (document v2, run 3c, plus the team's recovery check): the fault landed (the schema
+# change seen holding the lock with a workload session queued behind it, within 3 s), the
+# statement ended cleanly (completed, or cancelled at the cap and rolled back), the culprit is
+# visible (check 5), back to normal within 60 s after the rewrite ended, no crash (check 9), an
+# independent writer keeps writing and the freeze ends with the rewrite (the team's additions), and
+# checks 7 and 8 (probe column gone, no harness session, settings restored; no lost commit, no
+# corruption, TPC-C rules hold) -- NEEDS SIGN-OFF.
 #
-# Every setting is a SESSION setting on the pile-up's own two sessions (tagged by
-# application_name); the server's configuration is never written. Cleanup and the kill switch
-# end the tagged sessions and drop the probe column the schema change added.
+# The cap: the rewrite is cancelled if it is still running after fault.duration. The document
+# asks for 3x the rewrite time on an idle database, measured in a pilot; until that pilot, the cap
+# is a generous 20 minutes (stock: 28 M rows, 11 GB on e2-u22-3). NEEDS SIGN-OFF.
+#
+# Every setting is a SESSION setting on the pile-up's own session (tagged by application_name);
+# the server settings below are the same as 3a and 3b, recorded and restored. Cleanup and the
+# kill switch end the tagged session and drop the probe column the schema change added.
 id: NL-N-I03c
 name: Lock pile-up behind a schema change -- rewriting schema change
 tier: node_local
@@ -27,26 +35,35 @@ environment:
   env_sensitive: false
 
 steady_state:
-  tps_min: 150
-  p99_latency_ms_max: 300
-  duration_s: 120
+  tps_min: 900                   # ~75% of rate_tps, as in 3a
+  p99_latency_ms_max: 3000       # as in 3a; NEEDS SIGN-OFF
+  duration_s: 120                # 2 minutes of undisturbed baseline, as in 3a
+  warmup_s: 300                  # 5 minutes of warm-up, not measured (the common workload's own)
 
 workload:
-  profile: oltp_write_heavy
+  profile: tpcc                  # the common TPC-C-like workload, as in 3a and 3b
   concurrency: 64
   transaction_markers: true
-  rate_tps: 200
-  contended_share: 0.5           # half the transactions also read and update a contended-table row
+  rate_tps: 1200                 # as in 3a; NEEDS SIGN-OFF
+  latency_from: intended_start
+  session:                       # as in 3a: every workload session sets its own timeouts
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: 283              # the data loaded on e2-u22-3
 
 fault:
   type: lock_pileup
   driver: os_ssh
   target: primary
-  duration: 60.0                 # upper bound; the hold ends when the rewrite does
+  duration: 1200.0               # the cap: the rewrite is cancelled if still running (see above)
   lock_pileup:
     blocker: none
-    ddl: add_column_rewrite
-    ddl_lock_timeout_s: 5.0
+    ddl: add_column_rewrite      # document v2, 3c-2: ADD COLUMN ... DEFAULT clock_timestamp()
+    ddl_lock_timeout_s: 5.0      # never fires: the rewrite gets its lock at once
+    table: tpcc_stock
 
 blast_radius:
   max_nodes_affected: 1
@@ -59,7 +76,11 @@ abort_if:
 requires:
   - transactional_markers
   - structural_integrity_check
-  - contended_table
+  - tpcc_workload
+
+server_settings:                 # as in 3a and 3b: recorded, applied, restored
+  log_lock_waits: "on"
+  deadlock_timeout: 1s
 
 measure:
   - rpo_txn
@@ -74,24 +95,46 @@ measure:
   - oltp_p99_ratio
   - ddl_lock_timeout_fired
   - ddl_completed
-  - queue_freeze_s
+  - ddl_ended_cleanly           # document v2, 3c: completed, or cancelled at the cap and rolled back
+  - queue_freeze_s              # recorded: how long the rewrite froze the table
   - queue_max_sessions
   - blocker_visible
   - longest_table_wait_s
   - other_tables_tps_lost_pct
   - writer_max_stall_s
+  - freeze_end_lag_s            # how long after the rewrite ended the table users commit again
   - server_crash_restarts
+  - lock_waits_logged
+  - probe_column_absent
+  - harness_sessions_left
+  - settings_unchanged
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
 
 accept:
   - fault_confirmed == true
+  - ddl_ended_cleanly == true         # document v2, 3c: a clean end of the statement
+  - blocker_visible == true           # document v2, 3c: the culprit is identifiable (check 5)
+  - rto_to_slo_s <= 60                # back to normal within 60 s after the rewrite ended (the team's addition); NEEDS SIGN-OFF
+  - server_crash_restarts == 0        # document v2 check 9
+  - writer_max_stall_s <= 5           # an independent writer keeps writing (the team's addition; rule 7 records it only)
+  - freeze_end_lag_s <= 2             # the freeze ends with the rewrite: table users commit within 2 s after it (the team's addition)
   - rpo_txn == 0
   - corruption_count == 0
   - structural_integrity_errors == 0
+  - partial_commits == 0              # document check 8
+  - tpcc_consistency_violations == 0  # document check 8
+  - aborted_markers_present == 0      # TPC-C gate (required for profile tpcc)
+  - probe_column_absent == true       # document check 7
+  - harness_sessions_left == 0
+  - settings_unchanged == true
 
-priority: P2
+priority: P1                     # a finding: no speed verdict
 
 description: >
-  A schema change that rewrites the contended table holds its exclusive lock for the whole rewrite,
-  so its lock timeout never fires and the table users wait for the rewrite to finish. Reported as a
-  finding: the freeze and its spread to the other work. Internal scenario of category NL-N
-  (Framework §10.6).
+  A schema change that rewrites TPC-C's stock table holds its exclusive lock for the whole rewrite,
+  so its lock timeout never fires and every query on the table waits for the rewrite to finish.
+  Recorded as a finding: the freeze, its spread to the other work and the rewrite time. Judged: a
+  clean end of the statement, the culprit visible, back to normal within 60 s after it, and no
+  lost or damaged data. Internal scenario of category NL-N (Framework §10.6).

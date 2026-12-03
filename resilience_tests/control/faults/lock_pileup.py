@@ -7,6 +7,9 @@ and through the workload's shared connections other work pauses too. The schema-
 session's own lock timeout is the protection under test: with it, the schema change gives up
 and the queue clears within seconds; without it, the freeze lasts as long as the blocker does.
 
+The blocker is a long read (runs 3a, 3b), the engine's own anti-wraparound autovacuum (run 3d), or
+none, when the schema change rewrites the table and holds the lock itself (run 3c).
+
 The hold ends when the queue clears -- the schema change gave up, or finished once its blocker
 was released -- or when fault.duration runs out, whichever comes first. T1 is the moment the
 queue cleared, so the return to normal service is measured from there. The pile-up is released
@@ -39,6 +42,9 @@ QUEUE_DRAIN_S = 1.0
 OTHERS_WINDOW_S = 60.0
 # A table user's wait ends when the queue clears; its transaction completes a moment later.
 WAIT_SLACK_S = 10.0
+# How long after the freeze's cause ended the table users are looked for (freeze_end_lag_s): a
+# lag longer than this is not measured, which fails its rule.
+FREEZE_END_WATCH_S = 30.0
 # Write probes on each side of the freeze, so a stall that spans its edges is measured whole.
 PROBE_EDGE_S = 2.0
 # "Back to normal" for this scenario (Scenario 3 document, section 2 working definition): TPS at
@@ -76,6 +82,10 @@ class LockPileupFault(HeldFault):
         return rto_decomposer.SLO_SUSTAIN_S      # read at call time: the window IS the sustain period
 
     def phase_extension_s(self, phase: str) -> float:
+        plan = self.ctx.scenario.fault.lock_pileup
+        if phase == "fault_inject" and plan is not None and plan.blocker == "anti_wraparound_autovacuum":
+            # the inject waits for the engine to start the vacuum before the hold begins
+            return super().phase_extension_s(phase) + plan.blocker_wait_s
         if phase != "recovery":
             return super().phase_extension_s(phase)
         needed = RECOVERY_LIMIT_S + rto_decomposer.SLO_SUSTAIN_S + RECOVERY_WATCH_SLACK_S
@@ -96,6 +106,20 @@ class LockPileupFault(HeldFault):
                 f"The contended table is the harness's own ({detail.get('table')}), read and updated by a "
                 f"{ctx.scenario.workload.contended_share:.0%} share of the marker workload; it stands in for an "
                 "application table until the TPC-C workload exists.")
+        plan = ctx.scenario.fault.lock_pileup
+        if plan is not None and plan.blocker == "anti_wraparound_autovacuum":
+            av = detail.get("autovacuum") or {}
+            ctx.disclosures.append(
+                "The blocker is the engine's own anti-wraparound autovacuum (Scenario 3 document v2, run 3d): the "
+                f"harness set the table's storage parameters {av.get('table_options')} -- written to the ledger first "
+                "-- so the table was due at once and its vacuum slow; the vacuum started "
+                f"{av.get('waited_s')} s later (relfrozenxid age {av.get('relfrozenxid_age')}). At cleanup the vacuum is "
+                "cancelled as the cluster's superuser and the parameters are reset.")
+        if plan is not None and plan.blocker == "none" and plan.ddl == "add_column_rewrite":
+            ctx.disclosures.append(
+                f"The rewriting schema change is cancelled if it is still running after fault.duration "
+                f"({ctx.scenario.fault.duration} s; NEEDS SIGN-OFF: the document asks for 3x the rewrite time on an idle "
+                "database, measured in a pilot); a cancelled rewrite is rolled back.")
         ctx.disclosures.append(
             "Table users' transactions clear their own lock and statement timeouts, so a wait is measured "
             "as latency; the workload driver still abandons a transaction after its own 10 s bound "
@@ -162,8 +186,9 @@ class LockPileupFault(HeldFault):
         if self._issued_marked or not isinstance(issued, int):
             return
         self._issued_marked = True
-        what = ("it waits for the table's lock, and new queries queue behind it" if state.get("blocker") == "long_read"
-                else "it holds the table's lock while it rewrites the table")
+        what = {"long_read": "it waits for the table's lock, and new queries queue behind it",
+                "anti_wraparound_autovacuum": "it waits for the anti-wraparound vacuum, and new queries queue behind it",
+                }.get(state.get("blocker"), "it holds the table's lock while it rewrites the table")
         self.ctx.milestone(f"schema change issued: {what}", at_mono_ns=issued)
 
     async def measure(self, events: list[Any]) -> dict[str, Any]:
@@ -175,13 +200,16 @@ class LockPileupFault(HeldFault):
         never = "the schema change was never issued, so the pile-up never formed"
 
         if issued is None:
-            for name in ("ddl_lock_timeout_fired", "ddl_completed", "queue_freeze_s", "queue_max_sessions",
-                         "blocker_visible"):
+            for name in ("ddl_lock_timeout_fired", "ddl_completed", "ddl_ended_cleanly", "queue_freeze_s",
+                         "queue_max_sessions", "blocker_visible", "freeze_end_lag_s"):
                 m[name] = NOT_MEASURED
                 ctx.not_measured[name] = never
         else:
             m["ddl_lock_timeout_fired"] = outcome == "lock_timeout"
             m["ddl_completed"] = outcome == "completed"
+            # a rewrite ends cleanly when it finishes, or is cancelled at the cap and rolled back
+            # (Scenario 3 document v2, run 3c); a timeout or an error is not a clean end of it
+            m["ddl_ended_cleanly"] = outcome in ("completed", "cancelled")
             m["queue_max_sessions"] = int(state.get("queue_max") or 0)
             if isinstance(ended, int):
                 m["queue_freeze_s"] = round((ended - issued) / 1e9, 3)
@@ -193,11 +221,14 @@ class LockPileupFault(HeldFault):
                 m["blocker_visible"] = NOT_MEASURED
                 ctx.not_measured["blocker_visible"] = "the blocking chain was not evaluated"
             else:
-                # visible: the server named the schema change, and what held it up, by pid
+                # visible: the server named the schema change, and what held it up, by pid -- the
+                # read (3a, 3b) or the anti-wraparound vacuum (3d); a rewrite (3c) holds the lock itself
                 ddl = chain.get("ddl") or {}
-                held_up = state.get("reader_pid") is None or state.get("reader_pid") in (ddl.get("blocked_by") or [])
+                blocker = state.get("blocker_pid", state.get("reader_pid"))
+                held_up = blocker is None or blocker in (ddl.get("blocked_by") or [])
                 m["blocker_visible"] = bool(chain) and ddl.get("pid") is not None and held_up
 
+        m.update(self._freeze_end_lag(events, state))
         m.update(self._table_user_wait(events, issued, ended))
         m.update(self._others_tps_lost(events, issued))
         m.update(self._writer_stall(events, issued, ended))
@@ -213,7 +244,7 @@ class LockPileupFault(HeldFault):
         cleanup's revert then finds nothing left and closes the ledger entry -- and what is left
         is read back from the server."""
         ctx = self.ctx
-        names = ("probe_column_absent", "harness_sessions_left")
+        names = ("probe_column_absent", "harness_sessions_left", "table_settings_restored", "blocker_vacuum_left")
         try:
             ctx.facts["lock_pileup_revert"] = await ctx.adapter.revert_lock_pileup()
         except Exception as exc:  # noqa: BLE001 -- what is left is read back below either way
@@ -226,7 +257,10 @@ class LockPileupFault(HeldFault):
             return {name: NOT_MEASURED for name in names}
         ctx.facts["lock_pileup_leftovers"] = left
         return {"probe_column_absent": not left.get("probe_columns"),
-                "harness_sessions_left": int(left.get("sessions") or 0)}
+                "harness_sessions_left": int(left.get("sessions") or 0),
+                # run 3d: the table's storage parameters reset, the vacuum they started stopped
+                "table_settings_restored": not left.get("table_options"),
+                "blocker_vacuum_left": int(left.get("blocker_vacuums") or 0)}
 
     # --- measures from the run's own evidence ------------------------------------------------
 
@@ -252,6 +286,29 @@ class LockPileupFault(HeldFault):
                 "commits": sum(int(p.get("commits") or 0) for p in parts),
                 "max_ms": max(peaks) if peaks else None}))
         return out
+
+    def _freeze_end_lag(self, events: list[Any], state: dict[str, Any]) -> dict[str, Any]:
+        """The freeze ends with its cause: how long after the cause went away the table users
+        commit again -- the read released (3b; the waiting schema change then completes), or
+        the schema change itself ended (3c: the rewrite finished; 3a, 3d: it gave up). Judged in
+        the runs whose freeze length the test sets (3b, 3c): the engine must not prolong it.
+        From the per-second samples, so it reads at most one sample interval long."""
+        name = "freeze_end_lag_s"
+        ended = state.get("ddl_ended_mono_ns")
+        released = state.get("blocker_released_mono_ns")
+        if not isinstance(ended, int):
+            self.ctx.not_measured[name] = "the schema change had not ended when measurement stopped"
+            return {name: NOT_MEASURED}
+        cause_end = released if isinstance(released, int) and released < ended else ended
+        self.ctx.facts["freeze_cause_end"] = {"by": "blocker released" if cause_end != ended else "schema change ended",
+                                              "schema_change_after_s": round((ended - cause_end) / 1e9, 3)}
+        later = sorted(e.t_mono_ns for e in self._group_samples(events, CONTENDED_GROUP)
+                       if e.t_mono_ns > cause_end and int(e.data.get("commits") or 0) > 0)
+        if not later or later[0] - cause_end > int(FREEZE_END_WATCH_S * 1e9):
+            self.ctx.not_measured[name] = (f"the table users did not commit within {FREEZE_END_WATCH_S:g} s after "
+                                           "the freeze's cause ended")
+            return {name: NOT_MEASURED}
+        return {name: round((later[0] - cause_end) / 1e9, 3)}
 
     def _table_user_wait(self, events: list[Any], issued: int | None, ended: int | None) -> dict[str, Any]:
         """The longest a table user's transaction took while the table was frozen: the largest
