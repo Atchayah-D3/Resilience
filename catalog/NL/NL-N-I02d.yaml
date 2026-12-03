@@ -1,0 +1,132 @@
+# NL-N-I02d -- Connection-slot leak by one module, 2b control run (internal NL-N scenario, not a
+# Framework row). Spec 010. Run once per environment and layout, before NL-N-I02b.
+#
+# The same five leaked open transactions as NL-N-I02b, on the district rows of a warehouse no clerk
+# uses (the first one past the active warehouses): an open transaction costs nothing unless it holds
+# rows others need, so no clerk may be blocked. The database must still end the five sessions with
+# its idle-in-transaction timeout and undo them. The clerks' New-Order + Payment rate per warehouse
+# while the leaked transactions were open is stored beside the injection ledger
+# (connection-leak-control.json) for NL-N-I02b to compare with.
+#
+# Invalid (stopped, never a pass): as NL-N-I02a, plus no warehouse outside the active ones, or no
+# district rights for the login. Every threshold is NEEDS SIGN-OFF except
+# structural_integrity_errors == 0 (Framework §16.3).
+id: NL-N-I02d
+name: Connection-slot leak by one module (2b control run, leaked transactions on a warehouse no clerk uses)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, connection_leak]
+needs_infra: [leak_login]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as NL-N-I01
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: connection_leak
+  section: os_ssh
+  target: primary
+  duration: 180                  # as NL-N-I02b: the harness's cap (NEEDS SIGN-OFF)
+  connection_leak:
+    mode: open_transactions
+    sessions: 5
+    warehouse: unused            # a warehouse no clerk uses
+    wait_grace_s: 5
+    free_slots_min: 5
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed                 # within 10 s: every leaked session idle in a transaction holding rows
+  - leaked_ended_by_db
+  - leaked_end_max_s                # reported
+  - leaked_rolled_back
+  - clerks_blocked_max              # no clerk may wait on a leaked session
+  - control_rate_recorded           # the per-warehouse rate stored for NL-N-I02b
+  - customer_timeouts               # reported
+  - leak_sessions_max               # reported
+  - leak_over_limit                 # reported
+  - culprit_visible
+  - probe_refusals
+  - probe_connect_max_s
+  - probe_connect_p99_ratio
+  - free_slots_min
+  - oltp_tps_ratio                  # reported
+  - oltp_p99_ratio                  # reported
+  - writer_max_gap_s
+  - server_crash_restarts
+  - role_settings_unchanged
+  - leak_sessions_left
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - leaked_ended_by_db == true
+  - leaked_rolled_back == true
+  - clerks_blocked_max == 0
+  - control_rate_recorded == true
+  - culprit_visible == true
+  - probe_refusals == 0
+  - probe_connect_max_s <= 1.0
+  - probe_connect_p99_ratio <= 2.0
+  - free_slots_min >= 1
+  - rto_to_slo_s <= 60
+  - writer_max_gap_s <= 5
+  - server_crash_restarts == 0
+  - role_settings_unchanged == true
+  - leak_sessions_left == 0
+  - settings_unchanged == true
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P1
+
+see_also: [NL-N-I02b]
+
+description: >
+  The control run for NL-N-I02b: the same five leaked open transactions on a warehouse no customer
+  uses. Nobody may be blocked, the database must still end and undo them, and the customers'
+  per-warehouse rate is stored for NL-N-I02b's comparison. Internal scenario of category NL-N;
+  every threshold NEEDS SIGN-OFF.

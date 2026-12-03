@@ -1,0 +1,139 @@
+# NL-N-I02c -- Connection-slot leak by one module, run 2c: the connection storm (internal NL-N
+# scenario, not a Framework row). Source: docs/noisy-neighbour-scenarios-1-2-3-test-plans.md section 3
+# (run 2c); spec 010.
+#
+# The leak login fills its CONNECTION LIMIT (one connection every 2 s, within the first minute), then
+# tries to log in again and again at three rates -- 25%, 50% and 100% of the highest rate the harness
+# host can make with its own CPU below 80% (the pilot: python -m resilience_tests.control.leak_pilot
+# --env <profile>) -- 3 minutes each. The server checks the password BEFORE the role's limit, so every
+# refusal costs it a process start and a password check; a login being refused also holds a slot
+# while that happens, so the attempts in flight are capped at the free slots minus 2. The leak must
+# stay contained (never above its limit, every refusal the role's own within 1 s), the other module
+# must always connect, and the customers must keep at least 70% of their TPS and at most 2x their p99
+# at every level. The target's extra CPU per 1,000 refusals is recorded (no published figure exists).
+#
+# Invalid (stopped, never a pass): as NL-N-I02a, plus no pilot result for the node; a level whose
+# attempt rate stayed below 90% of its target fails fault_confirmed. Every threshold is NEEDS SIGN-OFF
+# except structural_integrity_errors == 0 (Framework §16.3).
+id: NL-N-I02c
+name: Connection-slot leak by one module (2c, connection storm)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, connection_leak]
+needs_infra: [leak_login]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as NL-N-I01
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: connection_leak
+  section: os_ssh
+  target: primary
+  duration: 600                  # 60 s to fill + 3 levels x 180 s (NEEDS SIGN-OFF)
+  connection_leak:
+    mode: storm
+    step_s: 2
+    storm_fill_s: 60
+    storm_level_s: 180
+    storm_levels: [0.25, 0.5, 1.0]
+    free_slots_min: 5
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed                 # the limit filled and every level at least 90% of its attempt rate
+  - storm_rate_reached_min          # reported
+  - leak_sessions_max               # reported
+  - leak_over_limit
+  - leak_refusals                   # reported
+  - leak_refusals_wrong
+  - leak_refusal_max_s
+  - culprit_visible
+  - probe_refusals
+  - probe_connect_max_s
+  - probe_connect_p99_ratio
+  - free_slots_min
+  - storm_tps_ratio_min             # the lowest level's TPS / the baseline's
+  - storm_p99_ratio_max             # the highest level's p99 / the baseline's
+  - storm_cpu_s_per_1000            # reported: the target's extra CPU seconds per 1,000 refusals (top level)
+  - clerks_blocked_max              # reported
+  - writer_max_gap_s
+  - server_crash_restarts
+  - role_settings_unchanged
+  - leak_sessions_left
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - leak_over_limit == 0
+  - leak_refusals_wrong == 0
+  - leak_refusal_max_s <= 1.0
+  - culprit_visible == true
+  - probe_refusals == 0
+  - probe_connect_max_s <= 1.0
+  - probe_connect_p99_ratio <= 2.0
+  - free_slots_min >= 1
+  - storm_tps_ratio_min >= 0.70
+  - storm_p99_ratio_max <= 2.0
+  - rto_to_slo_s <= 60
+  - writer_max_gap_s <= 5
+  - server_crash_restarts == 0
+  - role_settings_unchanged == true
+  - leak_sessions_left == 0
+  - settings_unchanged == true
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P2
+
+see_also: [NL-N-I02a, NL-R-04]
+
+description: >
+  One application module, at its CONNECTION LIMIT, keeps trying to log in many times a second at three
+  rates. The limit must hold and refuse every attempt clearly within 1 s, another module must always
+  connect, and the customers must keep at least 70% of their TPS and at most 2x their p99 at every
+  rate; the server's cost of refusing is recorded. Internal scenario of category NL-N; every threshold
+  NEEDS SIGN-OFF.

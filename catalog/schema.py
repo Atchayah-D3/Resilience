@@ -49,6 +49,8 @@ Capability = Literal[
                                     # has users to block (workload.contended_share)
     "analytics_sessions",           # report sessions of a separate, limited login run big reads
                                     # on the TPC-C tables next to the workload (fault.analytics_load)
+    "connection_leak",              # sessions of a separate login with a connection limit leak
+                                    # connections or open transactions (fault.connection_leak)
 ]
 
 # Infrastructure a scenario cannot be run to specification without (docs/infra-requirements.md).
@@ -59,6 +61,8 @@ InfraFeature = Literal[
     "analytics_login",              # a login for report sessions, created by the operator with its
                                     # own limits (connection limit, helpers, work_mem,
                                     # temp_file_limit, statement_timeout); the node names it
+    "leak_login",                   # a login playing a leaking application module, created by the
+                                    # operator with CONNECTION LIMIT (NL-N-I02); the node names it
 ]
 
 # Framework §9 -- the 21 categories.
@@ -83,7 +87,7 @@ FaultType = Literal[
     "process_kill", "service_restart", "config_reload", "connection_exhaustion", "idle_in_transaction", "resource_limit", "resource_stress", "network_delay", "network_loss",
     "network_rate", "network_partition", "proxy_fault", "storage_write_loss", "storage_latency",
     "filesystem_full", "host_power_loss", "clock_skew", "data_corruption", "counter_preseed",
-    "lock_pileup", "analytics_load",
+    "lock_pileup", "analytics_load", "connection_leak",
 ]
 # Env-profile section that resolves each fault type to a driver (Arch §3.1: power_control,
 # noisy_neighbour, storage_fault; the OS/SSH driver serves the rest, Arch §5).
@@ -401,6 +405,52 @@ class AnalyticsLoad(_Model):
         return self
 
 
+TPCC_DISTRICTS = 10        # districts per warehouse (TPC-C); 2b's sessions share them out
+
+
+class ConnectionLeak(_Model):
+    """A leaking application module (fault type connection_leak, NL-N-I02): sessions of the
+    environment's leak login (node.leak), whose CONNECTION LIMIT the operator set, each tagged so
+    cleanup and the kill switch end exactly them. Every number is NEEDS SIGN-OFF (not a Framework row).
+
+    `idle` (2a): one new connection every `step_s`, left idle; after the role's limit it tries
+    `extra_attempts` more, one every `step_s`, then holds what it has until fault.duration ends.
+    `open_transactions` (2b, 2d): `sessions` sessions each start a transaction, update their own share
+    of the district rows of one warehouse (`active`: one the clerks use; `unused`: one no clerk uses,
+    the control run) and send nothing more; the database's idle-in-transaction timeout should end
+    them; fault.duration is the harness's cap. `storm` (2c): the limit filled over `storm_fill_s`, then
+    login attempts at each of `storm_levels` x the pilot's maximum rate, `storm_level_s` each.
+
+    `free_slots_min`: free connection slots required before the fault once the leak's limit and the
+    probe are counted (fewer: the run is invalid). `wait_grace_s`: allowed beyond the timeout for the
+    database to end a leaked transaction and the clerks to resume. `blocked_share_max`: most clerks of
+    one warehouse (which 2b blocks) as a share of max_connections."""
+
+    mode: Literal["idle", "open_transactions", "storm"]
+    step_s: float = Field(default=2.0, gt=0)
+    extra_attempts: int = Field(default=10, ge=1)
+    sessions: int = Field(default=5, ge=1)
+    warehouse: Literal["active", "unused"] = "active"
+    storm_fill_s: float = Field(default=60.0, gt=0)
+    storm_level_s: float = Field(default=180.0, gt=0)
+    storm_levels: tuple[Annotated[float, Field(gt=0, le=1.0)], ...] = (0.25, 0.5, 1.0)
+    free_slots_min: int = Field(default=5, ge=1)
+    wait_grace_s: float = Field(default=5.0, ge=0)
+    blocked_share_max: float = Field(default=0.20, gt=0, le=1.0)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> ConnectionLeak:
+        if self.mode == "open_transactions" and TPCC_DISTRICTS % self.sessions:
+            raise ValueError(f"connection_leak.sessions must divide the {TPCC_DISTRICTS} districts of a warehouse "
+                             "evenly: each session locks its own districts, so all of them hold rows at once")
+        if self.mode == "storm" and (not self.storm_levels or list(self.storm_levels) != sorted(self.storm_levels)):
+            raise ValueError("connection_leak.storm_levels must be a rising list of shares of the pilot's maximum")
+        return self
+
+    def storm_duration_s(self) -> float:
+        return self.storm_fill_s + self.storm_level_s * len(self.storm_levels)
+
+
 class Fault(_Model):
     type: FaultType
     # The env-profile section that serves this fault type (os_ssh, power_control, ...); the
@@ -413,6 +463,7 @@ class Fault(_Model):
     relation_kind: CorruptionRelationKind | None = None
     lock_pileup: LockPileup | None = None
     analytics_load: AnalyticsLoad | None = None
+    connection_leak: ConnectionLeak | None = None
 
     @model_validator(mode="after")
     def _driver_section(self) -> Fault:
@@ -434,6 +485,15 @@ class Fault(_Model):
             raise ValueError("fault.analytics_load is required for, and only defined for, analytics_load")
         if self.analytics_load is not None and self.duration == "permanent":
             raise ValueError("analytics_load is held and released by the harness: fault.duration must be seconds")
+        leak = self.connection_leak
+        if (leak is not None) != (self.type == "connection_leak"):
+            raise ValueError("fault.connection_leak is required for, and only defined for, connection_leak")
+        if leak is not None:
+            if self.duration == "permanent":
+                raise ValueError("connection_leak is held and released by the harness: fault.duration must be seconds")
+            if leak.mode == "storm" and abs(float(self.duration) - leak.storm_duration_s()) > 1e-6:
+                raise ValueError(f"connection_leak storm: fault.duration must be storm_fill_s + storm_level_s x levels "
+                                 f"= {leak.storm_duration_s():g} s")
         return self
 
 
@@ -585,6 +645,19 @@ class Scenario(_Model):
             if reports.index_sessions and (self.workload.tpcc is None or self.workload.tpcc.active_warehouses is None):
                 raise ValueError("analytics_load.index_sessions read the warehouses the workload does not use, so "
                                  "workload.tpcc.active_warehouses must be set")
+        leak = self.fault.connection_leak
+        if leak is not None:
+            # the leaker logs in as its own login with a connection limit; 2b locks rows the clerks use
+            if "connection_leak" not in self.requires:
+                raise ValueError("connection_leak needs requires: [connection_leak]")
+            if "leak_login" not in self.needs_infra:
+                raise ValueError("connection_leak needs needs_infra: [leak_login] (the operator's leaking login)")
+            if leak.mode == "open_transactions" and self.workload.profile != "tpcc":
+                raise ValueError("connection_leak open_transactions needs workload.profile tpcc: it locks district rows")
+            if (leak.mode == "open_transactions" and leak.warehouse == "unused"
+                    and (self.workload.tpcc is None or self.workload.tpcc.active_warehouses is None)):
+                raise ValueError("connection_leak warehouse: unused needs workload.tpcc.active_warehouses, so some "
+                                 "warehouses are left to the leak alone")
         if self.internal and self.environment.env_sensitive:
             raise ValueError("an internal scenario is not a Framework §7.3 environment-sensitive row")
 

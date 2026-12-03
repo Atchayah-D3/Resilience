@@ -1,0 +1,146 @@
+# NL-N-I02b -- Connection-slot leak by one module, run 2b: leaked open transactions (internal NL-N
+# scenario, not a Framework row). Source: docs/Resilience_Noisy_Neighbour_Scenario_Briefing.pdf, card
+# I2 ("... and the database cleans up leaked transactions"); spec 010.
+#
+# Five sessions of the leak login each start a transaction, update their own two districts of one
+# warehouse the clerks use (together all ten: the highest active warehouse) and send nothing more.
+# The 16 clerks whose home warehouse it is wait on those rows (New-Order and Payment update their home
+# district; Payment holds its warehouse row while it waits); the other clerks carry on. The database
+# must end the five sessions itself -- the leak login's idle_in_transaction_session_timeout (60 s,
+# set by the operator on the role) -- with SQLSTATE 25P03 within the timeout + 5 s, undo their
+# updates (every transaction id 'aborted'), and the locked warehouse's clerks must resume. The
+# clerks abandon a transaction after 10 s, so they see time-outs until then (reported).
+# fault.duration is the harness's cap: what the database has not ended by then, the harness ends,
+# and that session does not count as ended by the database. With no timeout in force the run is a
+# finding (leaked_ended_by_db NOT_APPLICABLE, never a pass).
+#
+# The other warehouses' New-Order + Payment rate is compared with the control run NL-N-I02d (the
+# same leak on a warehouse no clerk uses), run first on the same layout and rate.
+#
+# Invalid (stopped, never a pass): as NL-N-I02a, plus fewer than 2 active warehouses, or more clerks
+# on one warehouse than 20% of max_connections (NEEDS SIGN-OFF), or no district rights for the login.
+# Every threshold is NEEDS SIGN-OFF except structural_integrity_errors == 0 (Framework §16.3).
+id: NL-N-I02b
+name: Connection-slot leak by one module (2b, leaked open transactions)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, connection_leak]
+needs_infra: [leak_login]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as NL-N-I01
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: connection_leak
+  section: os_ssh
+  target: primary
+  duration: 180                  # the harness's cap: 3 minutes (NEEDS SIGN-OFF)
+  connection_leak:
+    mode: open_transactions
+    sessions: 5                  # each locks its own 2 of the 10 districts, so all five hold rows at once
+    warehouse: active            # the highest warehouse the clerks use
+    wait_grace_s: 5              # NEEDS SIGN-OFF
+    blocked_share_max: 0.20      # NEEDS SIGN-OFF
+    free_slots_min: 5            # NEEDS SIGN-OFF
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed                 # within 10 s: every leaked session idle in a transaction holding rows, a clerk blocked
+  - leaked_ended_by_db              # ended by the database (25P03) within the timeout + 5 s
+  - leaked_end_max_s                # reported
+  - leaked_rolled_back              # every leaked transaction id 'aborted'
+  - w_clerks_resumed                # the locked warehouse's clerks committed again within the timeout + 5 s
+  - w_clerks_resumed_s              # reported
+  - other_clerks_rate_vs_control    # the other warehouses' New-Order + Payment rate / the control run's
+  - clerks_blocked_max              # reported
+  - customer_timeouts               # reported: clerk transactions abandoned after 10 s
+  - leak_sessions_max               # reported
+  - leak_over_limit                 # reported
+  - culprit_visible                 # a leaked session named as a clerk's blocker
+  - probe_refusals
+  - probe_connect_max_s
+  - probe_connect_p99_ratio
+  - free_slots_min
+  - oltp_tps_ratio                  # reported
+  - oltp_p99_ratio                  # reported
+  - writer_max_gap_s
+  - server_crash_restarts
+  - role_settings_unchanged
+  - leak_sessions_left
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - leaked_ended_by_db == true
+  - leaked_rolled_back == true
+  - w_clerks_resumed == true
+  - other_clerks_rate_vs_control >= 0.95
+  - culprit_visible == true
+  - probe_refusals == 0
+  - probe_connect_max_s <= 1.0
+  - probe_connect_p99_ratio <= 2.0
+  - free_slots_min >= 1
+  - rto_to_slo_s <= 60
+  - writer_max_gap_s <= 5
+  - server_crash_restarts == 0
+  - role_settings_unchanged == true
+  - leak_sessions_left == 0
+  - settings_unchanged == true
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P1
+
+see_also: [NL-N-I02d, NL-N-I02a, NL-M-05]
+
+description: >
+  One application module leaks open transactions: five sessions lock the district rows of a warehouse
+  the customers use and go silent. The database must end them with its idle-in-transaction timeout and
+  undo their changes, the blocked customers must resume within the timeout + 5 s, the other customers
+  must keep their rate (against the control run), another module must always connect, and the leaker
+  must be named as the blocker in the database's own views; nothing lost or left. Internal scenario of
+  category NL-N (connections and sessions); every threshold NEEDS SIGN-OFF.

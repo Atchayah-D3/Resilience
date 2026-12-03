@@ -1,0 +1,137 @@
+# NL-N-I02a -- Connection-slot leak by one module, run 2a: the idle leak (internal NL-N scenario, not a
+# Framework row). Source: docs/Resilience_Noisy_Neighbour_Scenario_Briefing.pdf, card I2 ("One
+# application module leaks connections ... We check that a per-role connection limit contains the
+# leaker, other modules can still connect"); docs/noisy-neighbour-scenarios-1-2-3-test-plans.md
+# section 3. Spec Kit feature specs/010-nl-n-i02-connection-leak.
+#
+# The leaking module is the operator's leak login (node.leak, CONNECTION LIMIT 20). It opens one
+# connection every 2 s and leaves it idle; past its limit it tries 10 more times, one every 2 s, and
+# every attempt must be refused by the ROLE's limit (SQLSTATE 53300 "too many connections for role",
+# never "too many clients already") within 1 s. It holds its connections until the 10 minutes end. A
+# probe plays the other modules: a NEW connection every second as another login (the customers keep
+# theirs), which must never be refused. The harness never writes the role or a setting.
+#
+# Invalid (stopped, never a pass): the leak login missing, unable to log in, without a limit or a
+# superuser; the probe's login a superuser; fewer than 5 slots free once the leak's limit and the
+# probe are counted; the baseline missed the planned rate.
+#
+# Every threshold is NEEDS SIGN-OFF (not a Framework row) except structural_integrity_errors == 0
+# (Framework §16.3): 1 s refusal and probe bound, probe p99 at most 2x, customers within 5% of their
+# baseline TPS (idle connections should cost them nothing), back to normal within 60 s, writer gap 5 s.
+id: NL-N-I02a
+name: Connection-slot leak by one module (2a, idle leak)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, connection_leak]
+needs_infra: [leak_login]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as NL-N-I01
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: connection_leak
+  section: os_ssh
+  target: primary
+  duration: 600                  # 10 minutes (NEEDS SIGN-OFF)
+  connection_leak:
+    mode: idle
+    step_s: 2                    # one new connection every 2 s: the limit of 20 is reached at about 40 s
+    extra_attempts: 10           # then 10 more logins, each to be refused
+    free_slots_min: 5            # NEEDS SIGN-OFF
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed                 # the limit reached and every further attempt made
+  - leak_sessions_max               # reported
+  - leak_over_limit                 # 1-second samples with more leak sessions than the limit
+  - leak_refusals                   # reported
+  - leak_refusals_wrong             # refusals not by the role's limit, or no answer
+  - leak_refusal_max_s
+  - culprit_visible                 # the leak named by role, tag and state in the database's own view
+  - probe_refusals                  # the other module refused
+  - probe_connect_max_s
+  - probe_connect_p99_ratio
+  - free_slots_min                  # 0: the server was full at some moment
+  - clerks_blocked_max              # reported
+  - oltp_tps_ratio
+  - oltp_p99_ratio                  # reported
+  - writer_max_gap_s
+  - server_crash_restarts
+  - role_settings_unchanged
+  - leak_sessions_left
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - leak_over_limit == 0
+  - leak_refusals_wrong == 0
+  - leak_refusal_max_s <= 1.0
+  - culprit_visible == true
+  - probe_refusals == 0
+  - probe_connect_max_s <= 1.0
+  - probe_connect_p99_ratio <= 2.0
+  - free_slots_min >= 1
+  - oltp_tps_ratio >= 0.95
+  - rto_to_slo_s <= 60
+  - writer_max_gap_s <= 5
+  - server_crash_restarts == 0
+  - role_settings_unchanged == true
+  - leak_sessions_left == 0
+  - settings_unchanged == true
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P1
+
+see_also: [NL-N-I02b, NL-N-I02c, NL-N-I02d, NL-R-04]
+
+description: >
+  One application module leaks idle connections: its login opens one every 2 s and keeps trying past
+  its CONNECTION LIMIT. The limit must hold exactly and refuse every further login clearly within 1 s,
+  another module must always get a new connection within 1 s, the customers must keep their throughput,
+  and the leaker must be identifiable from the database's own activity view; nothing lost or left.
+  Internal scenario of category NL-N (connections and sessions); every threshold NEEDS SIGN-OFF.
