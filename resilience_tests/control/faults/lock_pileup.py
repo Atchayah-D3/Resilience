@@ -31,7 +31,8 @@ from resilience_tests.analysis import rto_decomposer
 from resilience_tests.analysis.predicates import NOT_MEASURED
 from resilience_tests.control.faults.base import HeldFault, register_fault
 from resilience_tests.execution.workload import contract
-from resilience_tests.execution.workload.driver import CONTENDED_GROUP, OTHER_GROUP
+from resilience_tests.execution.workload.driver import (CONTENDED_GROUP, OTHER_GROUP, TPCC_TXN_TIMEOUT_S,
+                                                       TXN_TIMEOUT_S)
 
 STATE_POLL_S = 0.5
 # After the release, the transactions queued behind the schema change still have to finish; the
@@ -120,10 +121,11 @@ class LockPileupFault(HeldFault):
                 f"The rewriting schema change is cancelled if it is still running after fault.duration "
                 f"({ctx.scenario.fault.duration} s; NEEDS SIGN-OFF: the document asks for 3x the rewrite time on an idle "
                 "database, measured in a pilot); a cancelled rewrite is rolled back.")
+        bound_s = TPCC_TXN_TIMEOUT_S if self._on_tpcc() else TXN_TIMEOUT_S
         ctx.disclosures.append(
             "Table users' transactions clear their own lock and statement timeouts, so a wait is measured "
-            "as latency; the workload driver still abandons a transaction after its own 10 s bound "
-            "(counted as indeterminate, never as lost).")
+            f"as latency; the workload driver still abandons a transaction after its own {bound_s:g} s bound "
+            "(counted as indeterminate, never as lost), so a longer wait is cut at that bound.")
         ctx.disclosures.append(
             f"Back to normal (rto_to_slo_s) uses this scenario's definition: over a "
             f"{rto_decomposer.SLO_SUSTAIN_S:g} s window, TPS >= {NORMAL_TPS_FRACTION:.0%} of the baseline and p99 <= "

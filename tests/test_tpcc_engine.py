@@ -426,3 +426,75 @@ def test_a_freeze_shows_in_the_corrected_p99_and_as_missed_starts(monkeypatch):
     # freeze -- exactly the coordinated-omission problem -- the corrected p99 does. Judged on p95: on a
     # busy machine fewer than 400 transactions complete, and 4 frozen calls are then above 1% (p99)
     assert window.p99_corrected_ms > 500 > window.p95_ms
+
+
+class HangAdapter(OutageAdapter):
+    """Every 40th call gets no answer (a clerk stuck behind a lock); records how every session
+    that ends with an unknown outcome is let go: abandon (cancel first) or close."""
+
+    def __init__(self, node, hang_s=30.0):
+        super().__init__(node, down_at=99, down_s=0)
+        self.hang_s = hang_s
+        self.calls = 0
+        self.hung = 0
+        self.abandoned: list = []          # (wait_s, what the session went through)
+        self.closed: list = []
+
+    async def session(self, endpoint=None, timeout_s=5.0, **kwargs):
+        adapter = self
+
+        class S(ScriptedSession):
+            what = None
+
+            async def tpcc_execute(self, txn_type, inputs, marker):
+                adapter.calls += 1
+                if adapter.calls % 40 == 0:
+                    adapter.hung += 1
+                    self.what = "hung"
+                    await asyncio.sleep(adapter.hang_s)
+                result = await super().tpcc_execute(txn_type, inputs, marker)
+                if result[0] == "unknown":
+                    self.what = "connection_lost"
+                return result
+
+            async def abandon(self, wait_s):
+                adapter.abandoned.append((wait_s, self.what))
+                self._closed = True
+
+            async def close(self):
+                adapter.closed.append(self.what)
+                self._closed = True
+        return S()
+
+
+def test_a_clerk_that_gives_up_asks_the_server_to_stop_before_closing(monkeypatch):
+    """Was (NL-N-I02b, NL-N-I03b): on its time-out the clerk only closed its side; the server
+    process kept waiting for the lock with its connection slot, so slots filled up. A time-out
+    now goes through session.abandon (cancel, then close); a broken connection is closed as before."""
+    monkeypatch.setattr(engine_mod, "TPCC_TXN_TIMEOUT_S", 0.15)
+    adapter = HangAdapter(NODE)
+    _window, samples = _run_with(adapter, monkeypatch, seconds=1.5)
+    assert adapter.hung, "no call hung: the test did not exercise the time-out path"
+    assert "hung" not in adapter.closed, "a timed-out session was only closed, its server process left waiting"
+    assert adapter.abandoned
+    assert all(w == engine_mod.CANCEL_WAIT_S and what == "hung" for w, what in adapter.abandoned)
+    assert "connection_lost" in adapter.closed             # a broken one still is (kill scenarios)
+    timeouts = sum(s["error_kinds"].get("timeout", 0) for s in samples)
+    assert timeouts <= len(adapter.abandoned)              # every counted time-out was abandoned
+
+
+def test_an_engine_without_a_cancel_just_closes_on_abandon():
+    s = ScriptedSession()
+    asyncio.run(s.abandon(2.0))
+    assert s.is_closed
+
+
+def test_the_tpcc_clerks_use_their_own_bound_not_the_custom_workloads(monkeypatch):
+    """The TPC-C clerks wait TPCC_TXN_TIMEOUT_S (120 s) so a scenario's designed wait is measured;
+    the custom marker workload's 10 s (TXN_TIMEOUT_S, other owners' scenarios) does not apply to them."""
+    assert driver_mod.TXN_TIMEOUT_S == 10.0                                # the custom workload: unchanged
+    assert driver_mod.TPCC_TXN_TIMEOUT_S > driver_mod.TXN_TIMEOUT_S
+    monkeypatch.setattr(driver_mod, "TXN_TIMEOUT_S", 0.15)                  # would cut a 0.5 s wait
+    adapter = HangAdapter(NODE, hang_s=0.5)
+    _run_with(adapter, monkeypatch, seconds=1.5)
+    assert adapter.hung and not adapter.abandoned                          # waited it out: no time-out

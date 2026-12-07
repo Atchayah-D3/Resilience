@@ -28,10 +28,11 @@ then fill the server, which is NL-R-04's question, not this one); the baseline m
 rate; 2b's layout blocks too many clerks; 2c has no pilot. During the fault, a moment with no free
 slot fails `free_slots_min >= 1`.
 
-The clerks abandon a transaction after 10 s (the workload's TXN_TIMEOUT_S), so in 2b no clerk waits
-the whole timeout: the warehouse's clerks see repeated 10 s time-outs until the database ends the
-leak. The wait is therefore judged as when they resume: the first New-Order or Payment of that
-warehouse started after the leak began commits within the timeout + wait_grace_s of its start.
+The clerks abandon a transaction only after the TPC-C workload's TPCC_TXN_TIMEOUT_S (120 s), longer
+than the leak's 60 s timeout, so in 2b the warehouse's clerks wait until the database ends the leak
+(with a shorter bound they would give up and retry until then). The wait is judged as when they
+resume: the first New-Order or Payment of that warehouse started after the leak began commits
+within the timeout + wait_grace_s of its start.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from resilience_tests.control.faults.base import HeldFault, PhaseAbort, Sampler,
 from resilience_tests.execution.injectors.connection_leak import (as_int, choose_warehouse, confirm_leak,
                                                                  free_after_leak)
 from resilience_tests.execution.workload import contract
+from resilience_tests.execution.workload.driver import TPCC_TXN_TIMEOUT_S
 from resilience_tests.execution.workload.markers import (ACKED_JOURNAL, MARKER_JOURNAL, journal_paths,
                                                          read_journal)
 
@@ -459,8 +461,9 @@ class ConnectionLeakFault(HeldFault):
                      f"{self.ctx.scenario.fault.duration} s.")
             d.append("Per-warehouse figures come from the workload's journals: New-Order and Payment (the transactions "
                      "that update district rows); Delivery and the read-only types are not split by warehouse there.")
-            d.append("The clerks abandon a transaction after 10 s, so the locked warehouse's clerks see time-outs until "
-                     "the leak ends; their wait is judged by when they resume (w_clerks_resumed).")
+            d.append(f"The clerks abandon a transaction after {TPCC_TXN_TIMEOUT_S:g} s (asking the server to stop it "
+                     "first), so a locked warehouse's clerk that waits longer sees a time-out; their wait is judged by "
+                     "when they resume (w_clerks_resumed).")
         if plan.mode == "storm":
             pilot = self._pilot or {}
             d.append(f"Storm: levels {list(plan.storm_levels)} of the pilot's {pilot.get('max_rate_per_s')} logins/s "

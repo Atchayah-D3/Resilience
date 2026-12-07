@@ -389,6 +389,19 @@ class PostgreSQLSession(DatabaseSession):
         except Exception:  # noqa: BLE001 -- the connection is already known to be broken
             pass
 
+    async def abandon(self, wait_s: float) -> None:
+        """When the caller's time-out stopped a query, asyncpg starts a cancel request in the
+        background (a separate short connection with this session's pid and secret key; it takes
+        no connection slot). terminate() would cancel that background task before it is sent
+        (asyncpg Connection._clean_tasks), leaving the server process waiting with its slot.
+        A graceful close() first waits for the pending cancel to be sent and acknowledged, then
+        says goodbye (Terminate), so the server ends the statement and the process. Bounded by
+        wait_s: a server that does not answer (frozen, network gone) is cut off as before."""
+        try:
+            await self._conn.close(timeout=wait_s)
+        except Exception:  # noqa: BLE001 -- no answer in time, or the connection broke: cut it
+            await self.close()
+
     @property
     def is_closed(self) -> bool:
         return self._conn.is_closed()

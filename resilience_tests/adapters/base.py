@@ -130,6 +130,15 @@ class DatabaseSession(ABC):
     @abstractmethod
     async def close(self) -> None: ...
 
+    async def abandon(self, wait_s: float) -> None:
+        """Give up on the statement this session's caller stopped waiting for (the workload's
+        TXN_TIMEOUT_S): ask the server to stop it, then close, waiting at most `wait_s`; cut the
+        connection if the server does not answer in time. Closing alone ends only the client's
+        side: a server process waiting for a lock does not notice, keeps its connection slot and
+        its place in the lock queue, and may still commit the statement when the lock is granted.
+        Default (an engine with no cancel): close()."""
+        await self.close()
+
     @property
     @abstractmethod
     def is_closed(self) -> bool: ...

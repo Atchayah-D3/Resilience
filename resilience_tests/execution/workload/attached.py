@@ -38,7 +38,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from resilience_tests.execution.workload.driver import MeasuredWindow
+from resilience_tests.execution.workload.driver import TPCC_TXN_TIMEOUT_S, TXN_TIMEOUT_S, MeasuredWindow
 from resilience_tests.execution.workload.markers import (
     ABORTED_JOURNAL,
     ACKED_JOURNAL,
@@ -60,21 +60,28 @@ STATUS_STALE_S = 20.0         # status.json is rewritten every few seconds; olde
 HEALTH_WINDOW_S = 30.0        # the recent stretch the "real work" check looks at
 MIN_RATE_SHARE = 0.75         # ...at least this share of the workload's rate
 MAX_ERROR_SHARE = 0.01        # ...and at most this share of failed transactions (business rollbacks are not errors)
-JOURNAL_SETTLE_S = 10.0       # after the validate snapshot: acknowledgements of earlier commits reach the journal
+# After the validate snapshot: acknowledgements of commits made BEFORE it reach the journal. The
+# answer of a commit arrives at once; this covers the network and the journal's write (slow fsync
+# on the harness VM: up to ~0.6 s). It does not depend on how long a transaction may run.
+JOURNAL_SETTLE_S = 10.0
+# The longest a clerk of either workload waits for one transaction before abandoning it; the margins
+# below must stay longer than it, or a long wait is mislabelled (an acknowledgement copied without
+# its marker line counts as a harness defect; a Payment's history row is not read).
+LONGEST_TXN_S = max(TXN_TIMEOUT_S, TPCC_TXN_TIMEOUT_S)
 # A transaction in flight at the init snapshot wrote its marker line before it and commits after it:
 # this scenario's marker lines start this long before the init snapshot (longer than any transaction
-# runs -- the clerks abandon one after 10 s).
-SPAN_MARGIN_S = 60.0
+# runs); the rest is room for a busy harness.
+SPAN_MARGIN_S = LONGEST_TXN_S + 30.0
 # The per-payment check reads the history rows written from this long before the init snapshot (the
 # database's own clock, as H_DATE is): a Payment acknowledged after the snapshot was sent at most
-# 10 s before its answer (the clerks abandon a transaction after 10 s); the rest is room for a busy
-# harness. Not from the workload's start: that history grows with every hour and every scenario.
-PAYMENT_SINCE_MARGIN_S = 60.0
+# LONGEST_TXN_S before its answer; the rest is room for a busy harness. Not from the workload's
+# start: that history grows with every hour and every scenario.
+PAYMENT_SINCE_MARGIN_S = LONGEST_TXN_S + 30.0
 DESTROYED_LIST_MAX = 100     # destroyed markers named in the facts (the count is exact)
-SETTLED_S = 10.0
+SETTLED_S = 10.0             # before the baseline: this many clean seconds in a row (no drops, reconnects, unknowns)
 # A transaction whose marker line is this close before the validate cut-off may still have been
-# running at it (the clerks abandon a transaction after 10 s): its answer may come after the cut-off.
-INFLIGHT_S = 15.0              # before the baseline: this many clean seconds in a row (no drops, reconnects, unknowns)
+# running at it (it can run up to LONGEST_TXN_S): its answer may come after the cut-off.
+INFLIGHT_S = LONGEST_TXN_S + 5.0
 TAIL_BYTES = 512 * 1024       # the end of metrics-1s.jsonl read for the recent stretch
 RECOVERY_TAIL_BYTES = 4 * 1024 * 1024  # ...and for the last 60 s of the back-to-normal check (samples ~4-6 KB each)
 # what is copied from the workload's events.jsonl into the run's stream

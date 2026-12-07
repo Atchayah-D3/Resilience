@@ -416,14 +416,14 @@ def test_the_payment_check_reads_the_history_from_just_before_the_init_snapshot_
     from datetime import datetime, timedelta, timezone
     start = datetime(2026, 11, 24, 9, 0, 0)
     clock = datetime(2026, 11, 24, 11, 0, 0)                       # the database's clock at the init snapshot
-    assert payment_check_since(start, clock) == clock - timedelta(seconds=60)
+    assert payment_check_since(start, clock) == clock - timedelta(seconds=att.PAYMENT_SINCE_MARGIN_S)
     assert payment_check_since(start, start + timedelta(seconds=30)) == start      # never before the workload's start
     assert payment_check_since(start, None) == start                # clock not read: as before
     assert payment_check_since(None, clock) is None                 # start not recorded: the check says so
     assert payment_check_since(start, clock.replace(tzinfo=timezone.utc)) == start  # not comparable: as before
     aware = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
     hooks = AttachedWorkload(folder_with(tmp_path), None).tpcc_hooks(aware)
-    assert hooks.history_since == aware - timedelta(seconds=60)
+    assert hooks.history_since == aware - timedelta(seconds=att.PAYMENT_SINCE_MARGIN_S)
 
 
 # --- against the real service, while it keeps writing ---------------------------------------------------
