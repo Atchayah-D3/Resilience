@@ -33,6 +33,7 @@ class Capability(str, Enum):
     TPCC_WORKLOAD = "tpcc_workload"
     CONTENDED_TABLE = "contended_table"
     ANALYTICS_SESSIONS = "analytics_sessions"
+    CONNECTION_LEAK = "connection_leak"
 
 
 class TransactionOutcome(str, Enum):
@@ -128,6 +129,15 @@ class DatabaseSession(ABC):
 
     @abstractmethod
     async def close(self) -> None: ...
+
+    async def abandon(self, wait_s: float) -> None:
+        """Give up on the statement this session's caller stopped waiting for (the workload's
+        TXN_TIMEOUT_S): ask the server to stop it, then close, waiting at most `wait_s`; cut the
+        connection if the server does not answer in time. Closing alone ends only the client's
+        side: a server process waiting for a lock does not notice, keeps its connection slot and
+        its place in the lock queue, and may still commit the statement when the lock is granted.
+        Default (an engine with no cancel): close()."""
+        await self.close()
 
     @property
     @abstractmethod
@@ -757,6 +767,84 @@ class AnalyticsSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run noisy-analytics reports")
 
 
+class ConnectionLeakSupport:
+    """NL-N-I02, a leaking application module (fault type connection_leak): sessions of the
+    environment's leak login (node.leak), tagged, leak idle connections, open transactions, or a
+    storm of logins past the login's CONNECTION LIMIT. An engine declares Capability.CONNECTION_LEAK
+    only when it implements all of it; the defaults refuse, so a scenario never runs without it."""
+
+    async def observe_leak_settings(self) -> dict[str, str | None]:
+        """Read only, stable values (compared again after the run): max_connections,
+        superuser_reserved_connections, reserved_connections, idle_in_transaction_session_timeout,
+        idle_session_timeout, log_lock_waits, deadlock_timeout; leak_login, role_exists,
+        role_can_login, role_superuser, role_connection_limit, role_<setting> for the role's own
+        idle_in_transaction_session_timeout / idle_session_timeout / statement_timeout / lock_timeout
+        (None: not set); probe_login, probe_superuser; district_usage, district_select,
+        district_update (the leak login's rights for open transactions); cpu_cores."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def leak_slots(self) -> dict[str, int]:
+        """Now: {client_backends: client connections open, usable: max_connections minus the
+        reserved slots} -- the connection budget."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def start_leak(self, *, mode: str, limit: int, step_s: float, extra_attempts: int, sessions: int,
+                         warehouse: int | None, in_flight_cap: int) -> dict[str, Any]:
+        """Start the leak as the leak login, every connection tagged: `idle` opens one connection every
+        `step_s` until limit + extra_attempts attempts were made and holds what opened; `open_transactions`
+        opens `sessions` sessions, each updating its share of `warehouse`'s district rows inside a
+        transaction left open (returns once all hold their rows); `storm` fills the limit, then
+        waits for set_storm_rate. {supported: True, t0_mono_ns, ...} or {supported: False, error}."""
+        return {"supported": False, "error": f"{type(self).__name__} cannot run a connection leak"}
+
+    async def set_storm_rate(self, rate_per_s: float, level: int) -> None:
+        """Storm: from now on, login attempts at this rate (never more in flight than the cap),
+        counted under `level`; 0 stops the attempts."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def leak_sample(self) -> dict[str, Any]:
+        """One read-only sample: client_backends, usable, free; the tagged sessions (pid, role, state,
+        has a transaction id, holds rows); sessions blocked by a tagged one; t_mono_ns."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def leak_state(self) -> dict[str, Any]:
+        """The leak so far: every attempt (outcome, SQLSTATE, message, seconds), the leaked
+        transactions (pid, districts, transaction id, when it went idle, when it was gone and who
+        ended it), the storm's levels, the samples taken while it ran."""
+        return {"started": False}
+
+    async def stop_leak(self) -> dict[str, Any]:
+        """End this adapter's leak: attempts stopped, every leak connection closed (an open
+        transaction is rolled back)."""
+        return {"stopped": False}
+
+    async def revert_leak(self) -> dict[str, Any]:
+        """Idempotent, also from a fresh adapter (the kill switch): stop_leak, then end every tagged
+        session on the server; raises if any is left."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def leak_leftovers(self) -> dict[str, Any]:
+        """{sessions: tagged sessions still open}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def leaked_xact_status(self, xids: Sequence[str]) -> dict[str, str | None]:
+        """Each transaction id's final status as the database reports it (committed / aborted /
+        in progress; None: unknown)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def probe_connect(self) -> dict[str, Any]:
+        """One new connection as the probe login (the other module): {ok, connect_s} or {ok: False,
+        connect_s, sqlstate, error, refusal} (no key named `kind`: the result is recorded as an event's data)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    async def storm_pilot(self, *, limit: int, in_flight: Sequence[int], step_s: float,
+                          cpu_busy: Any) -> list[dict[str, Any]]:
+        """Pilot of the storm: fill the limit, then for each in-flight count make attempts as fast as
+        allowed for `step_s`, recording {in_flight, attempts, rate_per_s, cpu_busy_pct, wrong}; close
+        everything. `cpu_busy()` returns the harness host's CPU busy % since its previous call."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+
 class ConfigurationSupport:
     """Cluster-level settings a scenario runs under (catalog server_settings): recorded,
     written to the server's configuration file, applied by a restart, verified -- and restored
@@ -787,7 +875,7 @@ class ServerSettingsRefused(RuntimeError):
 
 
 class BaseDatabaseAdapter(CoreAdapter, SessionFaultSupport, OperationSupport, CorruptionSupport, TpccSupport,
-                          AnalyticsSupport, ConfigurationSupport):
+                          AnalyticsSupport, ConnectionLeakSupport, ConfigurationSupport):
     """Per-engine implementation: the core plus every fault-support interface, which is what
     the harness types against. Registered by engine name; selected by the env profile. An
     engine overrides what it supports; everything else keeps the interfaces' defaults, which

@@ -41,7 +41,17 @@ CHURN_REPLACE_EVERY = 10
 
 CONNECT_TIMEOUT_S = 2.0
 RECONNECT_PAUSE_S = 0.2
+# The custom marker workload (this driver) abandons a transaction after this long.
 TXN_TIMEOUT_S = 10.0
+# The TPC-C workload's clerks (tpcc/engine.py, the common workload) abandon a transaction after
+# this long: clearly longer than the longest wait a scenario is designed to cause, so the wait is
+# measured, not cut off (NL-N-I03b's lock queue lasts ~60 s; NL-N-I02b's leaked locks 60 s). A
+# longer wait (NL-N-I03c's rewrite may run up to its 1200 s cap) is still cut at this bound.
+# NEEDS SIGN-OFF. The journal margins in attached.py are derived from it.
+TPCC_TXN_TIMEOUT_S = 120.0
+# After its time-out, how long a TPC-C clerk waits for the server to confirm it stopped the
+# abandoned statement (session.abandon) before cutting the connection.
+CANCEL_WAIT_S = 2.0
 # Elle list-append keys (Arch §10.3). Transactions draw from a window of ELLE_KEYS keys that
 # moves on every ELLE_TXNS_PER_WINDOW transactions: few enough keys that concurrent
 # transactions genuinely contend (no contention, no dependency edges, nothing to check), and

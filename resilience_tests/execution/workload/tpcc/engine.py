@@ -8,7 +8,7 @@ so the orchestrator, the phases and the analysis use it unchanged. Per clerk and
     1. wait for the start slot from the shared rate limiter (the scenario's rate_tps)
     2. the profile picks the next transaction and its values (tpcc/inputs.py)
     3. write transactions: the marker line goes to the driver host's disk BEFORE the call
-    4. one call through the adapter (adapters/postgresql/tpcc.py), bounded by TXN_TIMEOUT_S
+    4. one call through the adapter (adapters/postgresql/tpcc.py), bounded by TPCC_TXN_TIMEOUT_S
     5. by outcome:
          committed           "committed" line (New-Order: with its order number and lines)
          business_rollback   "rolled back" line, marked as the expected TPC-C 1% -- not an error
@@ -35,9 +35,10 @@ from catalog.schema import Workload
 from resilience_tests.adapters.base import BaseDatabaseAdapter, DatabaseSession
 from resilience_tests.execution.workload import contract
 from resilience_tests.execution.workload.driver import (
+    CANCEL_WAIT_S,
     CONNECT_TIMEOUT_S,
     RECONNECT_PAUSE_S,
-    TXN_TIMEOUT_S,
+    TPCC_TXN_TIMEOUT_S,
     MeasuredWindow,
     _Window,
     percentile,
@@ -269,7 +270,7 @@ class TpccWorkloadDriver:
         t0 = time.monotonic()
         unknown_kind = contract.ERROR_KIND_CONNECTION_LOST     # an unknown outcome the profile reported
         try:
-            async with asyncio.timeout(TXN_TIMEOUT_S):
+            async with asyncio.timeout(TPCC_TXN_TIMEOUT_S):
                 result = await self.profile.execute(session, req, marker)
             outcome, journal, sqlstate = result.outcome, dict(result.journal), result.sqlstate
         except TimeoutError:
@@ -314,7 +315,12 @@ class TpccWorkloadDriver:
         self._error_kinds[unknown_kind] += 1
         self._count(terminal, req.txn_type, indeterminate=1, drops=1, latency_ms=latency_ms)
         try:
-            await session.close()
+            if unknown_kind == contract.ERROR_KIND_TIMEOUT:
+                # the server may still be running it (waiting for a lock): ask it to stop before
+                # closing, or its process keeps a connection slot and its place in the lock queue
+                await session.abandon(CANCEL_WAIT_S)
+            else:
+                await session.close()
         except Exception:  # noqa: BLE001
             pass
         return None

@@ -52,6 +52,7 @@ from resilience_tests.adapters.postgresql.sessions import (  # noqa: F401  (re-e
 )
 from resilience_tests.adapters.postgresql.tpcc import TpccMixin, call_tpcc  # TPC-C SQL (build steps 4, 6)
 from resilience_tests.adapters.postgresql.analytics import AnalyticsMixin  # NL-N-I01 report sessions
+from resilience_tests.adapters.postgresql.leak import LeakMixin  # NL-N-I02 leaking module
 from resilience_tests.adapters.postgresql.configuration import ConfigurationMixin  # catalog server_settings
 from resilience_tests.control.profile import DbEndpoint, Node
 from resilience_tests.execution.workload.contract import TPCC_TABLES
@@ -388,19 +389,33 @@ class PostgreSQLSession(DatabaseSession):
         except Exception:  # noqa: BLE001 -- the connection is already known to be broken
             pass
 
+    async def abandon(self, wait_s: float) -> None:
+        """When the caller's time-out stopped a query, asyncpg starts a cancel request in the
+        background (a separate short connection with this session's pid and secret key; it takes
+        no connection slot). terminate() would cancel that background task before it is sent
+        (asyncpg Connection._clean_tasks), leaving the server process waiting with its slot.
+        A graceful close() first waits for the pending cancel to be sent and acknowledged, then
+        says goodbye (Terminate), so the server ends the statement and the process. Bounded by
+        wait_s: a server that does not answer (frozen, network gone) is cut off as before."""
+        try:
+            await self._conn.close(timeout=wait_s)
+        except Exception:  # noqa: BLE001 -- no answer in time, or the connection broke: cut it
+            await self.close()
+
     @property
     def is_closed(self) -> bool:
         return self._conn.is_closed()
 
 
 @register_adapter
-class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMixin, AnalyticsMixin, ConfigurationMixin,
-                        BaseDatabaseAdapter):
+class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMixin, AnalyticsMixin, LeakMixin,
+                        ConfigurationMixin, BaseDatabaseAdapter):
     engine = "postgresql"
     capabilities = frozenset({
         Capability.TPCC_WORKLOAD,          # tables, loader, the five functions, consistency (TPC-C steps 4, 6)
         Capability.CONTENDED_TABLE,        # NL-N-I03: the harness-owned contended table
         Capability.ANALYTICS_SESSIONS,     # NL-N-I01: report sessions of the analytics login (analytics.py)
+        Capability.CONNECTION_LEAK,        # NL-N-I02: the leak login's leaking sessions (leak.py)
         Capability.TRANSACTIONAL_MARKERS,
         Capability.WORKLOAD_CHURN,
         Capability.STRUCTURAL_INTEGRITY_CHECK,

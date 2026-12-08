@@ -1,0 +1,559 @@
+"""NL-N-I02, a connection-slot leak by one module (spec 010): the catalog rules, the refusal and slot
+arithmetic, the fault's confirmation per run, the validity rules, and every judged measure with a
+case that fails for the reason under test."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from catalog.schema import ConnectionLeak, Scenario, load_scenario
+from resilience_tests.adapters.postgresql.leak import districts_of, refusal_kind
+from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
+from resilience_tests.control.faults.base import PhaseAbort
+from resilience_tests.control.faults.connection_leak import (CONTROL_FILE, PILOT_FILE, ConnectionLeakFault,
+                                                             culprit_visible, journal_index, leak_timeout_s,
+                                                             pilot_rate, refusals, resumed_after_s, slot_figures,
+                                                             storm_refusals, warehouse_rates)
+from resilience_tests.execution.injectors.connection_leak import (choose_warehouse, confirm_leak, free_after_leak,
+                                                                 storm_cap)
+
+CATALOG = Path(__file__).resolve().parents[1] / "catalog" / "NL"
+S = int(1e9)
+
+SETTINGS: dict[str, Any] = {
+    "leak_login": "leaky_role", "probe_login": "harness", "max_connections": "100",
+    "superuser_reserved_connections": "3", "reserved_connections": "0", "idle_in_transaction_session_timeout": "0",
+    "idle_session_timeout": "0", "log_lock_waits": "off", "deadlock_timeout": "1s", "role_exists": "true",
+    "role_can_login": "true", "role_superuser": "false", "role_connection_limit": "20",
+    "role_idle_in_transaction_session_timeout": "60s", "role_idle_session_timeout": None,
+    "role_statement_timeout": None, "role_lock_timeout": None, "probe_superuser": "false",
+    "district_usage": "true", "district_select": "true", "district_update": "true", "cpu_cores": "8"}
+LAYOUT = {"warehouses": 283, "active_warehouses": 4, "extra_warehouses": (5, 283)}
+
+
+# --- the catalog -------------------------------------------------------------------------------------
+
+def test_the_four_runs_are_catalogued_with_their_modes():
+    modes = {x: load_scenario(CATALOG / f"NL-N-I02{x}.yaml").fault.connection_leak for x in "abcd"}
+    assert modes["a"].mode == "idle" and modes["c"].mode == "storm"
+    assert modes["b"].mode == modes["d"].mode == "open_transactions"
+    assert modes["b"].warehouse == "active" and modes["d"].warehouse == "unused"
+    accept = load_scenario(CATALOG / "NL-N-I02b.yaml").accept
+    assert "other_clerks_rate_vs_control >= 0.95" in accept and "free_slots_min >= 1" in accept
+
+
+def test_sessions_must_share_the_ten_districts_evenly():
+    with pytest.raises(ValidationError, match="divide the 10 districts"):
+        ConnectionLeak(mode="open_transactions", sessions=3)
+    ConnectionLeak(mode="idle", sessions=3)                # only open transactions lock districts
+
+
+def scenario_with(**fault: Any) -> dict[str, Any]:
+    raw = load_scenario(CATALOG / "NL-N-I02c.yaml").model_dump(by_alias=True)
+    raw["fault"].update(fault)
+    return raw
+
+
+def test_a_storm_must_last_exactly_its_fill_and_levels():
+    with pytest.raises(ValidationError, match="must be storm_fill_s"):
+        Scenario.model_validate(scenario_with(duration=300))
+
+
+def test_the_leak_needs_its_capability_and_login():
+    raw = scenario_with()
+    raw["needs_infra"] = []
+    with pytest.raises(ValidationError, match=r"needs_infra: \[leak_login\]"):
+        Scenario.model_validate(raw)
+
+
+# --- the engine's arithmetic ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sqlstate, message, kind", [
+    ("53300", 'too many connections for role "leaky_role"', "role_limit"),
+    ("53300", "sorry, too many clients already", "server_full"),
+    ("53300", "remaining connection slots are reserved for roles with the SUPERUSER attribute", "reserved"),
+    ("28P01", "password authentication failed", "other"),
+])
+def test_the_message_tells_the_role_limit_from_a_full_server(sqlstate, message, kind):
+    assert refusal_kind(sqlstate, message) == kind
+
+
+def test_five_sessions_lock_two_districts_each_and_all_ten_together():
+    shares = [districts_of(i, 5) for i in range(1, 6)]
+    assert shares[0] == [1, 2] and shares[4] == [9, 10]
+    assert sorted(d for s in shares for d in s) == list(range(1, 11))
+
+
+def test_the_free_slots_count_the_whole_limit_and_the_probe():
+    assert free_after_leak({"usable": 97, "client_backends": 70}, 20) == 6
+    assert storm_cap(6) == 4 and storm_cap(2) == 1
+
+
+def test_the_locked_warehouse_is_the_highest_active_one_and_the_control_the_first_unused():
+    assert choose_warehouse(ConnectionLeak(mode="open_transactions"), LAYOUT) == 4
+    assert choose_warehouse(ConnectionLeak(mode="open_transactions", warehouse="unused"), LAYOUT) == 5
+    assert choose_warehouse(ConnectionLeak(mode="open_transactions", warehouse="unused"),
+                            {"warehouses": 4, "active_warehouses": 4, "extra_warehouses": None}) is None
+
+
+@pytest.mark.parametrize("timeout, server, expected", [("60s", "0", 60.0), (None, "30s", 30.0), ("0", "30s", None),
+                                                       (None, "0", None)])
+def test_the_leak_logins_own_timeout_wins_over_the_servers(timeout, server, expected):
+    settings = {"role_idle_in_transaction_session_timeout": timeout, "idle_in_transaction_session_timeout": server}
+    assert leak_timeout_s(settings) == expected
+
+
+# --- the fault's confirmation -------------------------------------------------------------------------
+
+def idle_state(opened: int = 20, attempts: int = 30) -> dict[str, Any]:
+    return {"started": True, "limit": 20, "opened": opened, "attempts": [{"outcome": "x"}] * attempts}
+
+
+def test_2a_is_confirmed_when_the_limit_filled_and_every_attempt_was_made():
+    plan = ConnectionLeak(mode="idle")
+    assert confirm_leak(idle_state(), plan)["fault_confirmed"] is True
+    assert confirm_leak(idle_state(opened=19), plan)["fault_confirmed"] is False
+    assert confirm_leak(idle_state(attempts=25), plan)["fault_confirmed"] is False
+    assert confirm_leak({"started": False}, plan)["fault_confirmed"] is None
+
+
+def leak_entry(pid: int, state: str = "idle in transaction", rows: bool = True, role: str = "leaky_role") -> dict[str, Any]:
+    return {"pid": pid, "role": role, "state": state, "xid": True, "rows": rows}
+
+
+def ot_state(at_s: float = 1.0, blocked: int = 3, sessions: int = 5, rows: bool = True) -> dict[str, Any]:
+    leaked = [{"pid": 100 + i, "xid": str(900 + i), "idle_mono_ns": 0} for i in range(sessions)]
+    sample = {"t_mono_ns": int(at_s * S), "leak": [leak_entry(100 + i, rows=rows) for i in range(sessions)],
+              "blocked": blocked}
+    return {"started": True, "limit": 20, "opened": sessions, "started_mono_ns": 0, "leaked": leaked,
+            "samples": [sample]}
+
+
+def test_2b_is_confirmed_within_10_s_by_held_rows_and_a_blocked_clerk():
+    plan = ConnectionLeak(mode="open_transactions")
+    assert confirm_leak(ot_state(), plan)["fault_confirmed"] is True
+    assert confirm_leak(ot_state(blocked=0), plan)["fault_confirmed"] is False            # nobody waited
+    assert confirm_leak(ot_state(at_s=12.0), plan)["fault_confirmed"] is False           # seen too late
+    assert confirm_leak(ot_state(rows=False), plan)["fault_confirmed"] is False          # no row lock held
+    assert confirm_leak(ot_state(sessions=4), plan)["fault_confirmed"] is False
+
+
+def test_the_control_run_needs_no_blocked_clerk():
+    plan = ConnectionLeak(mode="open_transactions", warehouse="unused")
+    assert confirm_leak(ot_state(blocked=0), plan)["fault_confirmed"] is True
+
+
+def level(i: int, due: int, skipped: int = 0, seconds: float = 10.0, target: float = 10.0, **extra: Any) -> dict[str, Any]:
+    return {"level": i, "rate_target": target, "started_mono_ns": 0, "ended_mono_ns": int(seconds * S),
+            "due": due, "skipped": skipped, **extra}
+
+
+def test_2c_is_confirmed_only_when_every_level_reached_90_percent_of_its_rate():
+    plan = ConnectionLeak(mode="storm")
+    good = {"started": True, "limit": 20, "opened": 20, "storm": {"levels": [level(i, 95) for i in range(3)]}}
+    out = confirm_leak(good, plan)
+    assert out["fault_confirmed"] is True and out["rate_reached"] == [0.95, 0.95, 0.95]
+    slow = {**good, "storm": {"levels": [level(0, 95), level(1, 100, skipped=20), level(2, 95)]}}
+    assert confirm_leak(slow, plan)["fault_confirmed"] is False                       # 80 of 100 started
+    short = {**good, "storm": {"levels": [level(0, 95), level(1, 95)]}}
+    assert confirm_leak(short, plan)["fault_confirmed"] is False
+
+
+# --- the judged figures ---------------------------------------------------------------------------------
+
+def test_only_the_roles_own_refusal_is_right():
+    attempts = [{"outcome": "opened"}] * 20 + [
+        {"outcome": "refused", "kind": "role_limit", "seconds": 0.02},
+        {"outcome": "refused", "kind": "server_full", "seconds": 0.01},        # the server was full: wrong
+        {"outcome": "error", "kind": "other", "seconds": 10.0}]                  # no answer: wrong, and slow
+    assert refusals(attempts) == (2, 2, 10.0)
+    assert refusals([{"outcome": "refused", "kind": "role_limit", "seconds": 0.03}]) == (1, 0, 0.03)
+
+
+def test_the_storm_counts_an_opened_login_past_the_limit_as_wrong():
+    levels = [{"refused": {"role_limit": 100}, "errors": 0, "opened": 0, "attempts": 100, "max_s": 0.2},
+              {"refused": {"role_limit": 50, "reserved": 2}, "errors": 1, "opened": 1, "attempts": 54, "max_s": 1.4}]
+    assert storm_refusals(levels) == (152, 4, 1.4)
+
+
+def test_slots_count_samples_above_the_limit_and_the_fewest_free():
+    samples = [{"leak_sessions": 20, "free": 6, "blocked": 0}, {"leak_sessions": 21, "free": 0, "blocked": 2}]
+    assert slot_figures(samples, 20) == {"leak_sessions_max": 21, "free_slots_min": 0, "clerks_blocked_max": 2,
+                                         "leak_over_limit": 1}
+    assert slot_figures([], 20) == {}
+
+
+def test_the_culprit_must_show_its_role_and_in_2b_block_someone():
+    ok = [{"leak": [leak_entry(1, "idle"), {"pid": 2, "role": None, "state": None}], "blocked": 0}]
+    assert culprit_visible(ok, "leaky_role", needs_blocker=False) == (True, None)
+    assert culprit_visible(ok, "leaky_role", needs_blocker=True)[0] is False
+    hidden = [{"leak": [leak_entry(1, "idle", role="someone_else")], "blocked": 0}]
+    assert culprit_visible(hidden, "leaky_role", needs_blocker=False)[0] is False
+    assert culprit_visible([{"leak": [], "blocked": 0}], "leaky_role", needs_blocker=False)[0] is False
+
+
+def test_the_pilot_keeps_the_fastest_rate_below_80_percent_cpu_with_only_right_refusals():
+    steps = [{"in_flight": 1, "rate_per_s": 60, "cpu_busy_pct": 30, "wrong": 0},
+             {"in_flight": 2, "rate_per_s": 110, "cpu_busy_pct": 70, "wrong": 0},
+             {"in_flight": 3, "rate_per_s": 150, "cpu_busy_pct": 85, "wrong": 0},
+             {"in_flight": 4, "rate_per_s": 160, "cpu_busy_pct": 50, "wrong": 2}]
+    assert pilot_rate(steps)["rate_per_s"] == 110
+    assert pilot_rate([{"in_flight": 1, "rate_per_s": 10, "cpu_busy_pct": 95, "wrong": 0}]) is None
+
+
+# --- journals: the clerks per warehouse ---------------------------------------------------------------
+
+LEAK_WALL = 1_000.0
+
+
+def write_journals(run_dir: Path, rows: list[tuple[str, int, float, float]]) -> None:
+    """rows: (type, home warehouse, started, acknowledged) wall times."""
+    with (run_dir / "marker.0.jrnl").open("w") as m, (run_dir / "acked.0.jrnl").open("w") as a:
+        for i, (kind, w, t_pre, t_ack) in enumerate(rows):
+            m.write(json.dumps({"seq": i, "uuid": f"u{i}", "t_pre": t_pre, "type": kind}) + "\n")
+            a.write(json.dumps({"uuid": f"u{i}", "t_ack": t_ack, "w": w, "d": 1}) + "\n")
+        m.write(json.dumps({"seq": 9999, "uuid": "d1", "t_pre": LEAK_WALL + 1, "type": "delivery"}) + "\n")
+        a.write(json.dumps({"uuid": "d1", "t_ack": LEAK_WALL + 2}) + "\n")
+
+
+def clerk_rows(locked: int = 4, resume_at: float | None = 61.0, others_per_s: int = 10, seconds: int = 60) -> list[Any]:
+    rows = []
+    for t in range(seconds):
+        for w in range(1, 5):
+            if w == locked:
+                continue
+            rows += [("new_order", w, LEAK_WALL + t, LEAK_WALL + t + 0.01)] * (others_per_s // 2)
+            rows += [("payment", w, LEAK_WALL + t, LEAK_WALL + t + 0.01)] * (others_per_s // 2)
+    rows.append(("payment", locked, LEAK_WALL - 0.5, LEAK_WALL - 0.4))        # before the leak: not a resume
+    if resume_at is not None:
+        rows.append(("new_order", locked, LEAK_WALL + 5.0, LEAK_WALL + resume_at))
+    return rows
+
+
+def test_the_journals_give_each_warehouses_rate_and_when_the_locked_one_resumed(tmp_path):
+    write_journals(tmp_path, clerk_rows())
+    started, acked = journal_index(tmp_path, LEAK_WALL - 30)
+    assert "d1" not in started                                                 # Delivery is not split by warehouse
+    rates = warehouse_rates(acked, LEAK_WALL, LEAK_WALL + 60)
+    assert rates[1] == rates[2] == rates[3] == 10.0 and 4 not in rates
+    assert resumed_after_s(started, acked, 4, LEAK_WALL) == 61.0
+    assert resumed_after_s(started, acked, 7, LEAK_WALL) is None
+
+
+# --- the behaviour --------------------------------------------------------------------------------------
+
+class Stream:
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    def emit(self, source: str, kind: str, **data: Any) -> None:
+        self.events.append((source, kind, data))
+
+
+class Adapter:
+    def __init__(self, settings: dict[str, Any] | None = None, slots: dict[str, int] | None = None,
+                 layout: dict[str, Any] | None = None, status: dict[str, str | None] | None = None,
+                 state: dict[str, Any] | None = None) -> None:
+        self.settings = dict(settings or SETTINGS)
+        self.slots = slots or {"usable": 97, "client_backends": 70}
+        self.layout = LAYOUT if layout is None else layout
+        self.status = status
+        self.state = state or {"started": False}
+
+    async def observe_leak_settings(self) -> dict[str, Any]:
+        return dict(self.settings)
+
+    async def leak_slots(self) -> dict[str, int]:
+        return dict(self.slots)
+
+    def tpcc_layout(self) -> dict[str, Any]:
+        return dict(self.layout)
+
+    async def leaked_xact_status(self, xids):
+        return {x: (self.status or {}).get(x, "aborted") for x in xids}
+
+    def idle_timeout_log_patterns(self):
+        return (r"terminating connection due to idle-in-transaction timeout",)
+
+    def crash_restart_log_patterns(self):
+        return (r"server process \(PID \d+\) was terminated by signal",)
+
+    async def leak_state(self) -> dict[str, Any]:
+        return dict(self.state)
+
+    async def revert_leak(self) -> dict[str, Any]:
+        return {"sessions_remaining": 0}
+
+    async def leak_leftovers(self) -> dict[str, Any]:
+        return {"sessions": 0}
+
+
+def ctx(tmp_path: Path, mode: str = "idle", adapter: Adapter | None = None, **plan: Any) -> Any:
+    leak = ConnectionLeak(mode=mode, **plan)
+    duration = leak.storm_duration_s() if mode == "storm" else (180.0 if mode == "open_transactions" else 600.0)
+    fault = SimpleNamespace(connection_leak=leak, duration=duration, type="connection_leak")
+    scenario = SimpleNamespace(fault=fault, workload=SimpleNamespace(rate_tps=1500.0, concurrency=64), repeat=None,
+                               measure=[])
+    run_dir = tmp_path / "run-1"
+    run_dir.mkdir(exist_ok=True)
+    return SimpleNamespace(scenario=scenario, facts={}, not_measured={}, disclosures=[], run_dir=run_dir,
+                           baseline=SimpleNamespace(tps=1490.0, p99_ms=10.0), adapter=adapter or Adapter(),
+                           phase_timeout_s=lambda phase: 300.0, attached_rate_tps=1500.0, t0_ns=100 * S,
+                           node=SimpleNamespace(name="shaktidb-standalone"), stream=Stream())
+
+
+def behaviour(tmp_path: Path, mode: str = "idle", adapter: Adapter | None = None, **plan: Any) -> ConnectionLeakFault:
+    f = ConnectionLeakFault(ctx(tmp_path, mode, adapter, **plan))
+    asyncio.run(f.observe_settings())
+    return f
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"role_exists": "false"}, "does not exist on the target or cannot log in"),
+    ({"role_superuser": "true"}, "a superuser ignores CONNECTION LIMIT"),
+    ({"role_connection_limit": "-1"}, "has no connection limit"),
+    ({"probe_superuser": "true"}, "could use the slots kept for superusers"),
+    ({"probe_superuser": None}, "could use the slots kept for superusers"),
+])
+def test_a_target_where_the_test_cannot_be_valid_is_refused_at_init(tmp_path, change, message):
+    with pytest.raises(PhaseAbort, match=message):
+        behaviour(tmp_path, adapter=Adapter({**SETTINGS, **change}))
+
+
+def test_open_transactions_need_the_district_rights(tmp_path):
+    with pytest.raises(PhaseAbort, match="lacks UPDATE on resilience_tpcc.district"):
+        behaviour(tmp_path, "open_transactions", Adapter({**SETTINGS, "district_update": "false"}))
+    behaviour(tmp_path, "idle", Adapter({**SETTINGS, "district_update": "false"}))      # 2a touches no rows
+
+
+def test_no_timeout_for_the_leak_login_makes_2b_a_finding(tmp_path):
+    f = behaviour(tmp_path, "open_transactions", Adapter({**SETTINGS, "role_idle_in_transaction_session_timeout": "0"}))
+    assert "recorded as a finding" in f.ctx.facts["leak_timeout_off"]
+
+
+def test_too_few_free_slots_make_the_run_invalid_before_the_fault(tmp_path):
+    f = behaviour(tmp_path, adapter=Adapter(slots={"usable": 97, "client_backends": 72}))      # 97 - 72 - 20 - 1 = 4
+    with pytest.raises(PhaseAbort, match="leaves 4 free, fewer than 5"):
+        asyncio.run(f.before_inject())
+    f = behaviour(tmp_path, adapter=Adapter(slots={"usable": 97, "client_backends": 71}))
+    asyncio.run(f.before_inject())
+    assert f.ctx.facts["leak_budget"]["free_after_leak"] == 5
+
+
+def test_a_baseline_below_the_planned_rate_makes_the_run_invalid(tmp_path):
+    f = behaviour(tmp_path)
+    f.ctx.baseline = SimpleNamespace(tps=1400.0, p99_ms=10.0)
+    with pytest.raises(PhaseAbort, match="below 95% of the planned 1500"):
+        asyncio.run(f.before_inject())
+
+
+@pytest.mark.parametrize("layout, message", [
+    ({"warehouses": 283, "active_warehouses": 1, "extra_warehouses": (2, 283)}, "fewer than 2 no clerks"),
+    ({"warehouses": 283, "active_warehouses": 3, "extra_warehouses": (4, 283)}, "more than 20% of max_connections"),
+])
+def test_2b_needs_other_clerks_and_few_enough_on_the_locked_warehouse(tmp_path, layout, message):
+    f = behaviour(tmp_path, "open_transactions", Adapter(layout=layout))
+    with pytest.raises(PhaseAbort, match=message):
+        asyncio.run(f.before_inject())
+
+
+def test_the_control_run_needs_a_warehouse_no_clerk_uses(tmp_path):
+    f = behaviour(tmp_path, "open_transactions", Adapter(layout={"warehouses": 4, "active_warehouses": 4}),
+                  warehouse="unused")
+    with pytest.raises(PhaseAbort, match="no unused warehouse"):
+        asyncio.run(f.before_inject())
+
+
+def test_the_storm_needs_its_pilot(tmp_path):
+    f = behaviour(tmp_path, "storm")
+    with pytest.raises(PhaseAbort, match="no storm pilot"):
+        asyncio.run(f.before_inject())
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {"max_rate_per_s": 120}}))
+    asyncio.run(f.before_inject())
+    assert f._pilot["max_rate_per_s"] == 120
+
+
+def ev(source: str, kind: str, t_s: float, **data: Any) -> Any:
+    return SimpleNamespace(source=source, kind=kind, t_mono_ns=int(t_s * S), t_wall=t_s, data=data)
+
+
+def probe_events(baseline: int = 30, after: int = 30, slow_s: float = 0.02, refused: int = 0) -> list[Any]:
+    out = [ev("connection_leak", "probe", 10 + i, ok=True, connect_s=0.01) for i in range(baseline)]
+    out += [ev("connection_leak", "probe", 100 + i, ok=True, connect_s=slow_s) for i in range(after)]
+    out += [ev("connection_leak", "probe", 140 + i, ok=False, connect_s=0.004, sqlstate="53300",
+               error="sorry, too many clients already") for i in range(refused)]
+    return out
+
+
+def prepared(f: ConnectionLeakFault) -> ConnectionLeakFault:
+    f._baseline_ns = {"start": 0, "end": 60 * S}
+    f.ctx.facts["hold"] = {"start_mono_ns": 100 * S, "end_mono_ns": 700 * S, "start_wall_s": LEAK_WALL,
+                           "end_wall_s": LEAK_WALL + 600}
+    return f
+
+
+def test_the_other_module_is_never_refused_never_slow_and_its_p99_is_compared(tmp_path):
+    f = prepared(behaviour(tmp_path))
+    out = f._probe(probe_events())
+    assert out == {"probe_refusals": 0, "probe_connect_max_s": 0.02, "probe_connect_p99_ratio": 2.0}
+    out = f._probe(probe_events(slow_s=1.5, refused=1))
+    assert out["probe_refusals"] == 1 and out["probe_connect_max_s"] == 1.5 and out["probe_connect_p99_ratio"] == 150.0
+    out = f._probe(probe_events(baseline=5))
+    assert out["probe_connect_p99_ratio"] is NOT_MEASURED and "fewer than 10" in f.ctx.not_measured["probe_connect_p99_ratio"]
+
+
+def leaked(ended_by: str = "server", end_s: float = 61.0, n: int = 5) -> list[dict[str, Any]]:
+    return [{"session": i, "pid": 100 + i, "xid": str(900 + i), "idle_mono_ns": 100 * S,
+             "gone_mono_ns": int((100 + end_s) * S), "ended_by": ended_by} for i in range(n)]
+
+
+def timeout_lines(n: int = 5) -> list[Any]:
+    return [ev("log_tailer", "log_line", 161, line="FATAL:  terminating connection due to idle-in-transaction timeout")] * n
+
+
+def test_the_database_must_end_every_leaked_transaction_itself_in_time(tmp_path):
+    f = prepared(behaviour(tmp_path, "open_transactions"))
+    run = lambda state, events: asyncio.run(f._leaked(state, events))     # noqa: E731
+    out = run({"leaked": leaked()}, timeout_lines())
+    assert out["leaked_ended_by_db"] is True and out["leaked_rolled_back"] is True and out["leaked_end_max_s"] == 61.0
+    assert run({"leaked": leaked(end_s=66.0)}, timeout_lines())["leaked_ended_by_db"] is False         # too late
+    assert run({"leaked": leaked(ended_by="harness")}, timeout_lines())["leaked_ended_by_db"] is False  # the cap ended them
+    assert run({"leaked": leaked()}, timeout_lines(4))["leaked_ended_by_db"] is False                 # a 25P03 missing
+    no_log = run({"leaked": leaked()}, [])
+    assert no_log["leaked_ended_by_db"] is NOT_MEASURED and "log did not reach" in f.ctx.not_measured["leaked_ended_by_db"]
+
+
+def test_a_leaked_update_that_was_not_undone_fails(tmp_path):
+    f = prepared(behaviour(tmp_path, "open_transactions", Adapter(status={"901": "committed"})))
+    assert asyncio.run(f._leaked({"leaked": leaked()}, timeout_lines()))["leaked_rolled_back"] is False
+    f = prepared(behaviour(tmp_path, "open_transactions", Adapter(status={"901": None})))
+    assert asyncio.run(f._leaked({"leaked": leaked()}, timeout_lines()))["leaked_rolled_back"] is NOT_MEASURED
+
+
+def test_without_a_timeout_the_database_cannot_end_them_so_it_is_not_applicable(tmp_path):
+    f = prepared(behaviour(tmp_path, "open_transactions", Adapter({**SETTINGS, "role_idle_in_transaction_session_timeout": "0"})))
+    out = asyncio.run(f._leaked({"leaked": leaked(ended_by="harness", end_s=180.0)}, timeout_lines()))
+    assert out["leaked_ended_by_db"] is NOT_APPLICABLE
+
+
+def clerks_fault(tmp_path: Path, warehouse: str = "active", resume_at: float | None = 61.0, **rows: Any) -> ConnectionLeakFault:
+    f = prepared(behaviour(tmp_path, "open_transactions", warehouse=warehouse))
+    f.ctx.t0_ns = 100 * S                                       # the leak started at the hold's start
+    asyncio.run(f.before_inject())
+    write_journals(f.ctx.run_dir, clerk_rows(resume_at=resume_at, **rows))
+    return f
+
+
+def test_the_control_run_stores_the_other_warehouses_rate(tmp_path):
+    f = clerks_fault(tmp_path, warehouse="unused", locked=99)
+    out = f._clerks({"warehouse": 5})
+    assert out["control_rate_recorded"] is True
+    stored = json.loads((tmp_path / CONTROL_FILE).read_text())["shaktidb-standalone"]
+    assert stored["rate_per_warehouse"] == 10.0 and stored["active_warehouses"] == 4 and stored["rate_tps"] == 1500.0
+
+
+def store_control(tmp_path: Path, rate: float = 10.0, active: int = 4, rate_tps: float = 1500.0) -> None:
+    (tmp_path / CONTROL_FILE).write_text(json.dumps({"shaktidb-standalone": {
+        "rate_per_warehouse": rate, "active_warehouses": active, "rate_tps": rate_tps}}))
+
+
+def test_2b_judges_the_resume_and_the_other_clerks_against_the_control(tmp_path):
+    store_control(tmp_path, rate=10.0)
+    out = clerks_fault(tmp_path)._clerks({"warehouse": 4})
+    assert out["w_clerks_resumed_s"] == 61.0 and out["w_clerks_resumed"] is True
+    assert out["other_clerks_rate_vs_control"] == 1.0
+    store_control(tmp_path, rate=12.0)                                  # the others lost a sixth of their rate
+    assert clerks_fault(tmp_path)._clerks({"warehouse": 4})["other_clerks_rate_vs_control"] == pytest.approx(0.8333, abs=1e-4)
+
+
+def test_a_late_resume_fails_and_no_resume_at_all_fails(tmp_path):
+    store_control(tmp_path)
+    assert clerks_fault(tmp_path, resume_at=70.0)._clerks({"warehouse": 4})["w_clerks_resumed"] is False   # 70 > 60 + 5
+    f = clerks_fault(tmp_path, resume_at=None)     # nothing of warehouse 4 committed after the leak began
+    out = f._clerks({"warehouse": 4})
+    assert out["w_clerks_resumed"] is False and out["w_clerks_resumed_s"] is NOT_MEASURED
+
+
+@pytest.mark.parametrize("control, why", [(None, "no control run (NL-N-I02d)"),
+                                          ({"active": 5}, "another layout or rate"),
+                                          ({"rate_tps": 1200.0}, "another layout or rate")])
+def test_2b_without_a_matching_control_run_is_not_measured(tmp_path, control, why):
+    if control is not None:
+        store_control(tmp_path, **control)
+    f = clerks_fault(tmp_path)
+    assert f._clerks({"warehouse": 4})["other_clerks_rate_vs_control"] is NOT_MEASURED
+    assert why in f.ctx.not_measured["other_clerks_rate_vs_control"]
+
+
+def test_unreadable_journals_leave_the_clerk_figures_unmeasured(tmp_path):
+    f = prepared(behaviour(tmp_path, "open_transactions"))
+    asyncio.run(f.before_inject())
+    out = f._clerks({"warehouse": 4})
+    assert out["w_clerks_resumed"] is NOT_MEASURED and out["other_clerks_rate_vs_control"] is NOT_MEASURED
+
+
+def sample(t_s: float, n: int = 20, free: int = 6, blocked: int = 0, state: str = "idle") -> Any:
+    return ev("connection_leak", "sample", t_s, leak=[leak_entry(i, state) for i in range(n)], leak_sessions=n,
+              free=free, blocked=blocked)
+
+
+def test_2a_measures_from_the_samples_attempts_and_probe(tmp_path):
+    attempts = ([{"outcome": "opened", "seconds": 0.02}] * 20
+                + [{"outcome": "refused", "kind": "role_limit", "seconds": 0.03}] * 10)
+    f = prepared(behaviour(tmp_path, adapter=Adapter(state={"started": True, "mode": "idle", "limit": 20, "opened": 20,
+                                                            "attempts": attempts})))
+    events = [sample(150 + i) for i in range(5)] + probe_events() + [
+        ev("write_prober", "write_probe", 100 + i, ok=True) for i in range(5)] + [
+        ev("log_tailer", "log_line", 120, line="LOG:  checkpoint starting")]
+    m = asyncio.run(f.measure(events))
+    assert m["leak_refusals"] == 10 and m["leak_refusals_wrong"] == 0 and m["leak_refusal_max_s"] == 0.03
+    assert m["leak_over_limit"] == 0 and m["free_slots_min"] == 6 and m["culprit_visible"] is True
+    assert m["probe_refusals"] == 0 and m["server_crash_restarts"] == 0 and m["writer_max_gap_s"] == 1.0
+    assert m["role_settings_unchanged"] is True and m["leak_sessions_left"] == 0
+    lines = "\n".join(ConnectionLeakFault.summary_lines({"facts": f.ctx.facts, "measured": m,
+                                                         "scenario": {"id": "NL-N-I02a"}}))
+    assert "connection leak (NL-N-I02a, mode idle)" in lines and "refusals: 10, wrong" in lines
+
+
+def test_a_moment_without_a_free_slot_and_a_session_over_the_limit_are_caught(tmp_path):
+    f = prepared(behaviour(tmp_path, adapter=Adapter(state={"started": True, "mode": "idle", "limit": 20,
+                                                            "opened": 21, "attempts": []})))
+    events = [sample(150), sample(151, n=21, free=0)] + probe_events()
+    m = asyncio.run(f.measure(events))
+    assert m["free_slots_min"] == 0 and m["leak_over_limit"] == 1
+
+
+def test_a_role_changed_during_the_run_fails_the_role_check(tmp_path):
+    adapter = Adapter()
+    f = behaviour(tmp_path, adapter=adapter)
+    adapter.settings["role_connection_limit"] = "30"
+    assert asyncio.run(f._role_unchanged()) == {"role_settings_unchanged": False}
+    assert f.ctx.facts["role_settings_changed"]["role_connection_limit"] == {"before": "20", "after": "30"}
+
+
+def test_a_refused_probe_is_recorded_as_an_event_not_lost():
+    """Was: the refusal's own `kind` field clashed with the event's kind, so every refused probe was
+    dropped as 'unavailable' and the probe check could never fail, only go unmeasured."""
+    from resilience_tests.control.faults.connection_leak import ProbeSampler
+
+    class Probe:
+        async def probe_connect(self):
+            return {"ok": False, "connect_s": 0.003, "sqlstate": "53300", "error": "sorry, too many clients already",
+                    "refusal": "server_full"}
+
+    async def go(stream: Stream) -> None:
+        sampler = ProbeSampler(Probe(), stream)
+        sampler.start()
+        await asyncio.sleep(0.05)
+        await sampler.stop()
+    stream = Stream()
+    asyncio.run(go(stream))
+    assert stream.events and stream.events[0][:2] == ("connection_leak", "probe")
+    assert stream.events[0][2]["refusal"] == "server_full"

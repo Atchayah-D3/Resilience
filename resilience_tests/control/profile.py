@@ -90,6 +90,10 @@ class Node(_Model):
     # created with its own limits. Its password comes from ~/.pgpass, never from the profile.
     # Required when the profile lists the infrastructure feature `analytics_login`.
     analytics: DbEndpoint | None = None
+    # The login that plays a leaking application module (NL-N-I02, fault type connection_leak): a
+    # role the operator created with a CONNECTION LIMIT. Its password comes from ~/.pgpass. Required
+    # when the profile lists the infrastructure feature `leak_login`.
+    leak: DbEndpoint | None = None
 
 
 class DriverHost(_Model):
@@ -243,6 +247,8 @@ class EnvProfile(_Model):
             raise ValueError("driver_host must not be a node under test (Arch §6.2)")
         if "analytics_login" in self.infra and any(n.analytics is None for n in self.nodes):
             raise ValueError("infra analytics_login needs every node's `analytics` endpoint (the report login)")
+        if "leak_login" in self.infra and any(n.leak is None for n in self.nodes):
+            raise ValueError("infra leak_login needs every node's `leak` endpoint (the leaking module's login)")
         return self
 
     def node(self, name: str) -> Node:

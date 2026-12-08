@@ -58,6 +58,10 @@ nodes:
     # (CONNECTION LIMIT 4; max_parallel_workers_per_gather 2, work_mem 16MB, temp_file_limit 4GB,
     # statement_timeout 2min) and read access to resilience_tpcc; password in ~/.pgpass
     analytics: {host: 10.11.21.14, port: 5434, dbname: resilience, user: analytics_role}
+    # NL-N-I02's leaking module, created by the operator on 3 December 2026: CONNECTION LIMIT 20,
+    # USAGE on resilience_tpcc, SELECT and UPDATE on resilience_tpcc.district, role setting
+    # idle_in_transaction_session_timeout = 60s; pg_hba.conf line from the harness host; password in ~/.pgpass
+    leak: {host: 10.11.21.14, port: 5434, dbname: resilience, user: leaky_role}
 
 observability:                   # L4 (Arch §9): context only, never pass/fail -- infra/monitoring/README.md
   prometheus_url: http://localhost:9090
@@ -76,6 +80,7 @@ safety:                          # Arch §15: default deny, plus an operator-cre
 # Infrastructure this environment provides (docs/infra-requirements.md)
 infra:
   - analytics_login              # node.analytics: the operator's report login for NL-N-I01
+  - leak_login                   # node.leak: the operator's leaking-module login for NL-N-I02
 
 phase_timeouts_s:                # every phase is bounded; an unbounded wait is a defect (Arch §15)
   reset: 600
