@@ -85,9 +85,8 @@ class FakeConn:
     async def fetch(self, *_):
         if self.fail:
             self.fail = False
-            import asyncpg
-            raise asyncpg.InterfaceError("connection is closed")
-        return [{"pid": 101, "app": "resilience-lock-reader", "backend_type": "client backend", "state": "active", "wait": ""}]
+            raise ConnectionError("InterfaceError: connection is closed")    # as the adapter reports a lost connection
+        return [{"pid": 101, "app": "resilience-lock-reader", "type": "client backend", "state": "active", "wait": ""}]
 
     async def close(self):
         self.log.append("db closed")
@@ -109,7 +108,7 @@ def test_the_sampler_reconnects_after_the_server_restarts_and_writes_the_gap(tmp
     log, conns = [], iter([True, False, False, False])
     monkeypatch.setattr(ps, "RECONNECT_PAUSE_S", 0.0)
 
-    async def connect_db(node):
+    async def connect_db(node, engine):
         log.append("db connect")
         return FakeConn(log, next(conns))
 
@@ -125,3 +124,27 @@ def test_the_sampler_reconnects_after_the_server_restarts_and_writes_the_gap(tmp
     assert kinds[0] == "start" and "gap" in kinds and kinds.count("sample") >= 2
     assert kinds.index("gap") < max(i for i, k in enumerate(kinds) if k == "sample")   # samples go on after the gap
     assert log.count("db connect") == 2
+
+
+def test_the_sampler_reads_sessions_only_through_the_adapter():
+    """Only the adapter may know the engine (tests/test_adapter_seam.py): the sampler asks it for
+    the sessions, and a lost connection comes back as ConnectionError, which the sampler treats as
+    a gap."""
+    import asyncio
+    from resilience_tests.observability import proc_sampler as ps
+
+    class Adapter:
+        closed = 0
+
+        async def watched_sessions(self, apps, types, application_name):
+            assert application_name == ps.APPLICATION_NAME and "resilience-lock-reader" in apps
+            assert "checkpointer" in types
+            return [{"pid": 7, "app": "resilience-lock-reader", "type": "client backend", "state": "active", "wait": ""}]
+
+        async def close_watched_sessions(self):
+            Adapter.closed += 1
+
+    watch = ps.SessionWatch(Adapter())
+    assert asyncio.run(watch.fetch())[0]["pid"] == 7
+    asyncio.run(watch.close())
+    assert Adapter.closed == 1 and ConnectionError in ps.LOST

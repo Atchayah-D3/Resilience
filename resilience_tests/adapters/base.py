@@ -321,6 +321,25 @@ class CoreAdapter(ABC):
     async def close_activity(self) -> None:
         """Close whatever activity_snapshot() keeps open. Nothing by default."""
 
+    async def state_fingerprint(self) -> dict[str, Any]:
+        """Read only: what a calibration of normal depends on in the database itself
+        (calibration.py): {"engine": version text, "settings": {name: value} of every setting the
+        operator configured (configuration files, command line), "database_bytes": the database's
+        size, "dead_share": dead rows / all rows of the user tables}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot describe its state for a calibration")
+
+    async def watched_sessions(self, apps: Sequence[str], backend_types: Sequence[str],
+                               application_name: str) -> list[dict[str, Any]]:
+        """Read only: the server's sessions whose application name is one of `apps` and its
+        processes of one of `backend_types`, each as {"pid", "app", "type", "state", "wait"}, for
+        a sampler that follows them by process id. One connection (named `application_name`) is
+        kept for the purpose; a lost one is dropped and raised as ConnectionError, and the next
+        call connects again (the server may be restarting)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot list sessions")
+
+    async def close_watched_sessions(self) -> None:
+        """Close whatever watched_sessions() keeps open. Nothing by default."""
+
     def crash_restart_log_patterns(self) -> tuple[str, ...]:
         """Regexes matching the lines this engine logs when a server process crashes and every
         session is ended and restarted although the main process keeps running -- a restart
@@ -853,19 +872,23 @@ class ConfigurationSupport:
 
     async def plan_server_settings(self, wanted: Mapping[str, str]) -> dict[str, Any]:
         """Read only: compare `wanted` with what the server runs now. Returns {"config_file",
-        "changes": {name: {"from", "to"}}, "unchanged": {name: value}}. Raises
+        "changes": {name: {"from", "to"}}, "unchanged": {name: value}, "apply": "reload" or
+        "restart" (how the changes would take effect)}. Raises
         ServerSettingsRefused for anything it cannot honestly change (an unknown setting, one
         the file cannot override, a configuration file other than the profile's)."""
         raise NotImplementedError(f"{type(self).__name__} cannot change server settings")
 
     async def apply_server_settings(self, plan: Mapping[str, Any], tag: str) -> dict[str, Any]:
         """Write the plan's changes to the configuration file as one block marked with `tag`,
-        restart, and verify every change is in effect. Restores and raises if one is not."""
+        make them take effect (a reload when every change allows one, else a restart; the detail
+        says which as "applied_by"), and verify every change is in effect. Restores and raises if
+        one is not."""
         raise NotImplementedError(f"{type(self).__name__} cannot change server settings")
 
     async def restore_server_settings(self, detail: Mapping[str, Any]) -> dict[str, Any]:
         """Remove the block `apply_server_settings` wrote (from its ledger detail; idempotent),
-        restart if it was there, and verify every setting is back to its recorded value. Raises
+        reload or restart by the same rule if it was there, and verify every setting is back to
+        its recorded value. Raises
         if one is not, so the ledger keeps the change outstanding for the kill switch."""
         raise NotImplementedError(f"{type(self).__name__} cannot restore server settings")
 

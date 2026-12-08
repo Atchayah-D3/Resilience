@@ -77,10 +77,14 @@ Behaviour comes only from catalog fields:
 # every scenario attached to it in the order given, 60 s cooldown + health check between them,
 # the workload stopped once at the end (also on failure or Ctrl-C); reports/<time>/index.html
 # shows every scenario and the workload's own end verdict
-.venv/bin/pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/attach-check.yaml \
+.venv/bin/pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \
     --scenario NL-N-I03a --scenario NL-N-I03b -q -rA
 #   --attach-workload instead: use a workload already running (and leave it running)
 # follow it in another terminal: .venv/bin/python -m resilience_tests.observability.watch --keep
+
+# calibrated normal (specs/011): every attached run is judged against a stored calibration of the
+# common workload (~2 h, no fault); none that fits -> refused with this command (or --calibrate-if-needed)
+.venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --config workloads/oltp-common.yaml
 
 # undo anything a crashed run left applied
 .venv/bin/python -m resilience_tests.control.killswitch --env e2-dedicated-vm
@@ -149,6 +153,10 @@ Principles I-VII. Feature creation does not create git branches; it writes `spec
   title in the same command.
 - NL-M-03 keeps `resilience.avac_target` (1M rows, ~40 MB) between runs, seeded once; a run
   takes ~15-20 min at a 60 s `autovacuum_naptime` (worker wait per cycle up to 2 x naptime + 30 s).
+- **Calibrated normal** (specs/011): attached runs need a usable calibration in
+  `<driver_host.run_dir>/calibrations/`; a changed base setting, engine, VM size or clerk behaviour
+  (e.g. the give-up limit) means a new one. Server settings are applied by a reload when
+  `pg_settings.context` allows it, a restart only when required.
 - Engine settings a fault depends on are read by its behaviour's `observe_settings()` through a
   named adapter method (`observe_idle_transaction_settings`, `observe_autovacuum_settings`); the
   adapter never chooses by fault type.

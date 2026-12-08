@@ -310,6 +310,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(orch, "LogTailer", NoTail)
     monkeypatch.setattr(orch, "DiskUsageProber", NoTail)
     monkeypatch.setattr(orch, "HostStatsSampler", NoTail)    # no SSH to a real target from a unit test
+    monkeypatch.setattr(orch, "ServiceLoadSampler", NoTail)  # ... nor for the database service's own CPU
     monkeypatch.setattr(orch, "WORKLOAD_RAMP_S", 0.3)
     monkeypatch.setattr(orch, "resolve", lambda fault, prof: FakeFault(prof, fault.type))
     monkeypatch.setattr(killswitch, "resolve_by_name", lambda section, driver, prof, fault_type="": FakeFault(prof, fault_type))

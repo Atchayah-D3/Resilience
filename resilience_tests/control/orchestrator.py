@@ -54,6 +54,7 @@ from resilience_tests.execution import injectors  # noqa: F401  (registers drive
 from resilience_tests.execution.injectors.base import FaultInjector, FaultNotLanded, resolve
 from resilience_tests.execution.injectors.server_settings import SERVER_SETTINGS, OsSshServerSettingsDriver
 from resilience_tests.analysis import activity as activity_mod
+from resilience_tests.execution.probes.service_load import ServiceLoadSampler
 from resilience_tests.execution.probes.activity import DbActivitySampler, HostStatsSampler
 from resilience_tests.execution.probes.probers import (
     DiskUsageProber,
@@ -74,7 +75,7 @@ from resilience_tests.execution.workload.attached import (
     compare_snapshots,
     find_folder,
 )
-from resilience_tests.execution.workload import recovered
+from resilience_tests.execution.workload import calibration, recovered
 from resilience_tests.execution.workload.markers import DB_MARKERS_FILE
 from resilience_tests.execution.workload.service import endchecks
 from resilience_tests.execution.workload.contract import WorkloadDriverContract
@@ -103,8 +104,14 @@ ELLE_DIR = "elle"
 WORKLOAD_RAMP_S = 1.0  # one sample period after every worker has connected (see _p_baseline)
 RECOVERY_POLL_S = 1.0
 # init's extra time when a scenario's server_settings need a restart (the adapter's own restart
-# and readiness bounds, configuration.py RESTART_TIMEOUT_S + READY_TIMEOUT_S, plus margin)
+# and readiness bounds, configuration.py RESTART_TIMEOUT_S + READY_TIMEOUT_S, plus margin); a
+# configuration reload needs none
 SERVER_SETTINGS_EXTENSION_S = 400.0
+# Attached, before the baseline: how long to wait for the common workload to be back to normal
+# (Framework §6.2, recovered.py), as long as the health check between scenarios waits
+# (common_workload.HEALTH_WAIT_S), and how often to look
+BACK_TO_NORMAL_WAIT_S = 600.0
+BACK_TO_NORMAL_POLL_S = 5.0
 ABORT_POLL_S = 1.0
 RECOVERY_EXIT_MARGIN_S = 5.0  # leave the recovery loop before its phase timeout fires
 # A kill attempt that changed nothing (the targeted process ended first) is retried this many
@@ -168,6 +175,8 @@ class TestOrchestrator:
         self.attached: AttachedWorkload | None = None
         self._init_snapshot: CutOff | None = None   # the database's markers at init, when attached
         self._init_db_clock: Any = None              # the database's clock just before it (TPC-C payment check)
+        self._restart_wall: float | None = None      # when init's restart for server settings ended (none: no restart)
+        self.calibration: dict[str, Any] | None = None   # the calibrated normal an attached run is judged against
         self.write_prober: WriteProber | None = None
         self.log_tailer: LogTailer | None = None
         self.disk_prober: DiskUsageProber | None = None
@@ -530,6 +539,8 @@ class TestOrchestrator:
                 f"Configuration deviation in postgresql.auto.conf: "
                 f"{', '.join(f'{k}={v}' for k, v in sorted(deviations.items()))}"
             )
+        # before anything is changed on the target: the calibrated normal this run is judged against
+        await self._load_calibration()
         # after the deployment's settings were recorded above, before the workload's data and the
         # baseline: the run is measured under the settings it declares
         await self._apply_server_settings()
@@ -714,19 +725,41 @@ class TestOrchestrator:
                              **({"took_s": round(now - since, 1)} if since is not None else {}))
         return now
 
-    def _check_back_to_normal(self) -> None:
+    async def _await_back_to_normal(self, wait_s: float = BACK_TO_NORMAL_WAIT_S,
+                                    poll_s: float = BACK_TO_NORMAL_POLL_S) -> None:
         """Attached: the baseline is taken only on a workload back to normal after any earlier fault
-        on it (recovered.py, Framework §6.2), recorded either way; a baseline that cannot be shown to
-        be normal is not measured (the run stops, never judged). Then the baseline mark: from here on
-        this run's start-up is over."""
+        on it (recovered.py, Framework §6.2). Waited for, bounded like the health check between
+        scenarios, never judged from one look: right after init the last 60 s may still hold the
+        previous scenario's tail or, after a restart in init (server settings), the restart's
+        reconnects -- so after a restart one whole window first passes without it. Recorded either
+        way; a baseline that cannot be shown to be normal within the bound is not measured (the run
+        stops, never judged). Then the baseline mark: from here on this run's start-up is over."""
         assert self.attached is not None and self.stream is not None
-        result = self.attached.recovery()
+        t = time.monotonic()
+        if self._restart_wall is not None:
+            pause = self._restart_wall + recovered.WINDOW_S - time.time()
+            if pause > 0:
+                self._extend_phase(pause, "one whole back-to-normal window after the restart in init")
+                await asyncio.sleep(pause)
+        deadline = time.monotonic() + wait_s
+        extended = False
+        while True:
+            result = self.attached.recovery()
+            normal = result.get("needed") is False or (not result.get("error") and bool(result.get("ok")))
+            if normal or time.monotonic() >= deadline:
+                break
+            if not extended:
+                self._extend_phase(wait_s, "waiting until the workload is back to normal before the baseline")
+                extended = True
+            await asyncio.sleep(poll_s)
+        waited = round(time.monotonic() - t, 1)
+        result = {**result, "waited_s": waited}
         self.facts["back_to_normal_before_baseline"] = result
         self.stream.emit("orchestrator", "back_to_normal_check", **result)
-        self.disclosures.append(recovered.describe(result))
-        if result.get("needed") is not False and (result.get("error") or not result.get("ok")):
+        self.disclosures.append(recovered.describe(result) + (f" (waited {waited:.0f} s)" if waited >= 1 else ""))
+        if not normal:
             why = result.get("error") or "; ".join(result.get("problems") or [])
-            raise PhaseAbort(f"the baseline would not be normal: {why}")
+            raise PhaseAbort(f"the baseline would not be normal after waiting {waited:.0f} s: {why}")
         self.attached.mark("baseline", run_id=self.run_id, scenario=self.scenario.id)
 
     def _mark_on_event(self, event: Event) -> None:
@@ -742,7 +775,8 @@ class TestOrchestrator:
         self.read_prober.start()
         self.log_tailer = LogTailer(self.node, self.stream)
         self.log_tailer.start()
-        self.activity_samplers = [DbActivitySampler(self.adapter, self.stream), HostStatsSampler(self.node, self.stream)]
+        self.activity_samplers = [DbActivitySampler(self.adapter, self.stream), HostStatsSampler(self.node, self.stream),
+                                  ServiceLoadSampler(self.node, self.stream)]
         for sampler in self.activity_samplers:
             sampler.start()
         if self.safety.standing_aborts():
@@ -776,7 +810,14 @@ class TestOrchestrator:
             await asyncio.sleep(warmup_s)
             self.facts["warmup_s"] = warmup_s
         if self.attached is not None:
-            self._check_back_to_normal()
+            await self._await_back_to_normal()
+        return await self._measure_baseline()
+
+    async def _measure_baseline(self) -> dict[str, Any]:
+        """The baseline window itself, and what is derived from it (its own SLO check, and the
+        background flags against the calibration). Measured once more by pre_fault when the first
+        one was not normal against the calibration."""
+        assert self.stream and self.workload
         self.windows_ns["baseline_start"] = time.monotonic_ns()
         self.workload.begin_window()
         await self.fault_behaviour.baseline_started()
@@ -791,6 +832,7 @@ class TestOrchestrator:
                                    Baseline(self.baseline.tps, self.baseline.p99_ms or 0.0), tps_fraction,
                                    tps_window_s=tps_window_s)
         self.facts["baseline_slo_check"] = asdict(check) | {"compliant_fraction": check.compliant_fraction}
+        self._baseline_background()
         if not check.sustained_window_found:
             fraction = rto_decomposer.SLO_TPS_FRACTION if tps_fraction is None else tps_fraction
             self.disclosures.append(
@@ -804,10 +846,28 @@ class TestOrchestrator:
         assert self.baseline is not None
         ss = self.scenario.steady_state
         tps_min = self._tps_min()
-        checks = {
-            f"tps >= {tps_min:g}": self.baseline.tps >= tps_min,
-            f"p99_ms <= {ss.p99_latency_ms_max}": self.baseline.p99_ms is not None and self.baseline.p99_ms <= ss.p99_latency_ms_max,
-        }
+        checks: dict[str, Any] = {f"tps >= {tps_min:g}": self.baseline.tps >= tps_min}
+        cal_problems: list[str] = []
+        if self.calibration is None:
+            checks[f"p99_ms <= {ss.p99_latency_ms_max}"] = (self.baseline.p99_ms is not None
+                                                           and self.baseline.p99_ms <= ss.p99_latency_ms_max)
+        else:
+            # the calibrated normal replaces the scenario file's own p99 limit; the rate floor stays
+            result = self._calibration_check("baseline")
+            if result["outcome"] != "normal":
+                # never judged on a baseline that is not normal: wait until normal, measure once more
+                self.facts["baseline_not_normal_first"] = {"check": result, "baseline": asdict(self.baseline)}
+                self.disclosures.append("The first baseline was not normal against the calibration ("
+                                        + "; ".join(result["problems"]) + "): waited until normal and measured it again.")
+                self._extend_phase(BACK_TO_NORMAL_WAIT_S + float(ss.duration_s) + recovered.WINDOW_S,
+                                   "the baseline was not normal: wait until normal, then measure it once more")
+                await self._await_back_to_normal()
+                await self._measure_baseline()
+                checks[f"tps >= {tps_min:g}"] = self.baseline.tps >= tps_min
+                result = self._calibration_check("baseline, measured again")
+            self.facts["baseline_vs_calibration"] = result
+            cal_problems = result["problems"]
+            checks[f"baseline normal against the calibration {self.calibration['id']}"] = result["outcome"] == "normal"
         if ss.replication_lag_s_max is not None:
             if self.node.role != "standalone":
                 raise NotImplementedError("replication lag steady-state check arrives with the Tier-2 probes")
@@ -822,6 +882,7 @@ class TestOrchestrator:
                 f"steady state did not hold (tps={self.baseline.tps:.1f}, "
                 f"db p99={dp99 if dp99 is None else round(dp99, 1)} ms, "
                 f"journal p99={jp99 if jp99 is None else round(jp99, 1)} ms; slower side: {where}): {failed}"
+                + (f"; {'; '.join(cal_problems)}" if cal_problems else "")
             )
         detail: dict[str, Any] = {"steady_state": checks}
         if self.options.stop_before_fault:
@@ -999,7 +1060,7 @@ class TestOrchestrator:
         assert self.injector and self.stream and self.baseline and self.t0_ns is not None
         detail = await self.fault_behaviour.begin_recovery()
 
-        baseline = Baseline(self.baseline.tps, self.baseline.p99_ms or 0.0)
+        baseline = self._recovery_baseline()
         slo_t0 = self._slo_t0()
         self.facts["slo_t0_mono_ns"] = slo_t0
         # the fault may watch longer than the profile's bound (FaultBehaviour.phase_extension_s);
@@ -1083,7 +1144,7 @@ class TestOrchestrator:
         expect_outage = self.fault_behaviour.expects_outage
         slo_t0 = self._slo_t0()
         self.facts["slo_t0_mono_ns"] = slo_t0
-        d = decompose(events, slo_t0, Baseline(self.baseline.tps, self.baseline.p99_ms or 0.0),
+        d = decompose(events, slo_t0, self._recovery_baseline(),
                       clustered=False, detection_patterns=self.adapter.fault_detection_log_patterns(),
                       recovery_patterns=self.adapter.recovery_start_log_patterns(),
                       expect_outage=expect_outage,
@@ -1317,8 +1378,9 @@ class TestOrchestrator:
                 + ", ".join(f"{k}={v}" for k, v in sorted(plan["unchanged"].items())))
         if not plan["changes"]:
             return
-        # a restart, and the wait until the server accepts connections again
-        self._extend_phase(SERVER_SETTINGS_EXTENSION_S, "server settings: restart to apply them")
+        if plan.get("apply", "restart") == "restart":
+            # a restart, and the wait until the server accepts connections again
+            self._extend_phase(SERVER_SETTINGS_EXTENSION_S, "server settings: restart to apply them")
         entry = self.ledger.intent(run_id=self.run_id, env_profile=self.profile.name, fault_type=SERVER_SETTINGS,
                                    driver=driver.driver_name, node=self.node.name,
                                    detail={"section": DEFAULT_DRIVER_SECTION, **driver.prepare(plan, self.run_id)})
@@ -1326,10 +1388,98 @@ class TestOrchestrator:
         detail = await driver.inject(self.node)
         self.ledger.transition(entry, "applied", **{"apply": detail})
         self.facts["server_settings"]["applied"] = detail
+        restarted = detail.get("applied_by", "restart") == "restart"
+        if restarted:
+            self._restart_wall = time.time()
+        how = ("the service was restarted before the baseline, as a setting needs one" if restarted
+               else "applied by a configuration reload, without a restart")
         self.disclosures.append(
-            f"Server settings changed for this run in {plan['config_file']} (the service was restarted "
-            "before the baseline; the file and values are restored after the run): "
+            f"Server settings changed for this run in {plan['config_file']} ({how}; the file and values are "
+            "restored after the run, the same way): "
             + ", ".join(f"{k} {c['from']} -> {c['to']}" for k, c in sorted(plan["changes"].items())))
+
+    async def _load_calibration(self) -> None:
+        """Attached: the calibrated normal (execution/workload/calibration.py) every check of this run
+        compares with -- the wait before the baseline, the baseline itself and the back-to-normal
+        verdict. Refused, before anything is changed on the target, when no calibration fits this
+        database state or it does not serve this scenario's baseline length: a check is never
+        replaced by a weaker one (constitution II, III). A run driving its own workload is not
+        calibrated (calibrations describe the common workload) and says so."""
+        if self.attached is None:
+            self.disclosures.append("Not checked against a calibration of normal: this run drives its own workload "
+                                    "(calibrations describe the common workload, specs/011-calibrated-normal).")
+            return
+        run_settings = calibration.run_settings_of(self.scenario.server_settings)
+        current = await calibration.current_fingerprint(self.adapter, self.node, self.attached.used, run_settings)
+        store = calibration.CalibrationStore(self.profile.driver_host.run_dir)
+        record = store.usable(current)
+        workload_label = f"workloads/<the common workload's settings file, id {self.attached.info.get('id')!r}>"
+        if record is None:
+            latest = store.latest_for(current)
+            if latest is None:
+                why = "none was taken for this database state" + (
+                    f" with {', '.join(f'{k}={v}' for k, v in run_settings.items())}" if run_settings else "")
+            else:
+                f = calibration.fit(latest, current)
+                why = f"{latest['id']} no longer fits: " + "; ".join(f["unexpected"] + f["expected"] + f["backlog"])
+            raise PhaseAbort(calibration.missing_message(self.profile.name, workload_label, why))
+        window_s = float(self.scenario.steady_state.duration_s)
+        if calibration.normal_for(record, window_s) is None:
+            raise PhaseAbort(f"the calibration {record['id']} does not serve this scenario's {window_s:g} s baseline "
+                             f"(it serves {', '.join(sorted(record.get('normal') or {}, key=float))} s); calibrate "
+                             "for longer so it holds at least "
+                             f"{calibration.MIN_SEPARATE_WINDOWS} separate {window_s:g} s windows")
+        self.calibration = record
+        self.attached.calibration = record
+        keep = {k: v for k, v in (record.get("normal") or {}).items() if float(k) in (recovered.WINDOW_S, window_s)}
+        self.facts["calibration"] = {"id": record["id"], "status": record.get("status"), "span_wall": record.get("span_wall"),
+                                     "static_hash": (record.get("fingerprint") or {}).get("static_hash"),
+                                     "run_settings": run_settings, "normal": keep,
+                                     "current": {"database_bytes": current.get("database_bytes"),
+                                                 "dead_share": current.get("dead_share")}}
+        n = keep.get(f"{window_s:g}") or {}
+        self.disclosures.append(
+            f"Judged against the calibration {record['id']} ({record.get('status')}): normal for {window_s:g} s windows "
+            f"is p99 up to {n.get('high_normal_p99_ms')} ms (high-normal) and at least {n.get('low_normal_tps')} TPS "
+            f"(low-normal); the baseline, the wait before it and back to normal use the "
+            f"{calibration.CITATION} (NEEDS SIGN-OFF: the calibration's percentiles and lengths).")
+
+    def _calibration_check(self, what: str) -> dict[str, Any]:
+        assert self.calibration is not None and self.baseline is not None
+        return calibration.check_window(self.calibration, float(self.scenario.steady_state.duration_s),
+                                        self.baseline.p99_ms, self.baseline.tps, what)
+
+    def _recovery_baseline(self) -> Baseline:
+        """What the back-to-normal verdict is judged against: the scenario's own baseline and,
+        attached, the calibration too (calibration.effective_baseline: the higher TPS and the lower
+        p99), so recovery is never declared at a level clearly worse than real normal."""
+        assert self.baseline is not None
+        tps, p99 = self.baseline.tps, self.baseline.p99_ms or 0.0
+        if self.calibration is None:
+            return Baseline(tps, p99)
+        eff_tps, eff_p99, how = calibration.effective_baseline(tps, p99, self.calibration,
+                                                               float(self.scenario.steady_state.duration_s))
+        self.facts["recovery_judged_against"] = how
+        return Baseline(eff_tps, eff_p99)
+
+    def _baseline_background(self) -> None:
+        """Attached: the background database work (checkpoints, autovacuum) and the load from other
+        software inside the baseline window, flagged against what the calibration saw -- recorded and
+        flagged only, never a reason to refuse (the threshold for that comes later, from data)."""
+        if self.calibration is None or self.stream is None:
+            return
+        lo, hi = self.windows_ns.get("baseline_start"), self.windows_ns.get("baseline_end")
+        inside = [e for e in self.stream.events() if lo is not None and hi is not None and lo <= e.t_mono_ns <= hi]
+        activity = [{"t_wall": e.t_wall, **e.data} for e in inside if e.source == "db_activity" and e.kind == "sample"]
+        other = [float(e.data["other_pct"]) for e in inside
+                 if e.source == "service_load" and e.kind == "sample" and e.data.get("other_pct") is not None]
+        seen = calibration.window_background(activity)
+        other_p95 = round(calibration.percentile(other, 95.0), 2) if other else None
+        flags = calibration.background_flags(self.calibration, float(self.scenario.steady_state.duration_s),
+                                             seen, other_p95)
+        self.facts["baseline_background"] = {**seen, "other_load_p95_pct": other_p95, "flags": flags}
+        for flag in flags:
+            self.disclosures.append(f"Baseline flagged (not refused): {flag}.")
 
     def _settings_set_by_harness(self) -> dict[str, str]:
         """The values the harness itself set for this run (server_settings), as the server

@@ -1,9 +1,13 @@
 """PostgreSQL side of a scenario's server settings (catalog server_settings, ConfigurationSupport).
 
 The change is ONE block appended to the node's postgresql.conf (the env profile names the file),
-applied by restarting the service and verified from pg_settings. Restoring removes exactly that
-block, restarts, and verifies the recorded values are back. ALTER SYSTEM is never used: it would
-write postgresql.auto.conf, whose previous content the harness could not tell apart afterwards.
+applied and verified from pg_settings. It takes effect by a configuration reload when every
+setting in it allows one (pg_settings.context), and by restarting the service only when one does
+not: a restart empties the server's cache and drops every connection, the common workload's
+included, so the baseline that follows would open on a cold cache and on the clerks' reconnects.
+Restoring removes exactly that block, reloads or restarts by the same rule, and verifies the
+recorded values are back. ALTER SYSTEM is never used: it would write postgresql.auto.conf, whose
+previous content the harness could not tell apart afterwards.
 
     # >>> resilience-harness server_settings <tag> -- written by the harness, removed after the run
     log_lock_waits = 'on'
@@ -49,6 +53,12 @@ SSH_TIMEOUT_S = 30.0
 RESTART_TIMEOUT_S = 180.0     # the unit's own stop and start; a fast shutdown takes seconds
 READY_TIMEOUT_S = 180.0       # until the server accepts connections again
 READY_POLL_S = 1.0
+# A change takes effect for every session on a configuration reload when its context is one of
+# these (pg_settings.context). Any other context (postmaster; backend and superuser-backend, which
+# reach only sessions started after it) needs a restart, as does a change recorded without its
+# context: safe by default.
+RELOAD_CONTEXTS = frozenset({"sighup", "superuser", "user"})
+RELOAD_TIMEOUT_S = 30.0       # until every session reports the reloaded values (the server applies a reload at once)
 
 TIME_MS = {"us": 0.001, "ms": 1.0, "s": 1000.0, "min": 60_000.0, "h": 3_600_000.0, "d": 86_400_000.0}
 MEMORY_B = {"B": 1, "kB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
@@ -90,6 +100,11 @@ def normalized(value: str, vartype: str, unit: str | None) -> str:
     if vartype == "enum":
         return text.lower()
     return text
+
+
+def needs_restart(changes: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Whether these changes take effect only on a restart; False: a configuration reload is enough."""
+    return any(c.get("context") not in RELOAD_CONTEXTS for c in changes.values())
 
 
 def _conf_line(name: str, value: str) -> str:
@@ -150,7 +165,8 @@ class ConfigurationMixin(ConfigurationSupport, PostgreSQLCore):
                              "source": source}
         if problems:
             raise ServerSettingsRefused("; ".join(problems))
-        return {"config_file": config_file, "service": self.node.service, "changes": changes, "unchanged": unchanged}
+        return {"config_file": config_file, "service": self.node.service, "changes": changes, "unchanged": unchanged,
+                "apply": "restart" if needs_restart(changes) else "reload"}
 
     def _block(self, tag: str, changes: Mapping[str, Mapping[str, Any]]) -> tuple[str, str, str]:
         if not TAG_RE.match(tag):
@@ -178,6 +194,31 @@ class ConfigurationMixin(ConfigurationSupport, PostgreSQLCore):
                 await asyncio.sleep(READY_POLL_S)
         raise RuntimeError(f"{self.node.service} did not accept connections within {READY_TIMEOUT_S:.0f} s "
                            f"after the restart: {last}")
+
+    async def _reload(self, host: RemoteHost) -> float:
+        """A configuration reload of THIS cluster: pg_ctl signals the postmaster of the profile's
+        data directory (the target may run another cluster), as the cluster's OS user."""
+        t = time.monotonic()
+        await host.run(privileged(self.node.ssh, [f"{self.node.pg_bin}/pg_ctl", "reload", "-D", self.node.pgdata],
+                                  user=self.node.os_user), timeout_s=SSH_TIMEOUT_S)
+        return round(time.monotonic() - t, 3)
+
+    async def _take_effect(self, host: RemoteHost, changes: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+        """Reload when every change allows it, else restart; what was done, and how long it took."""
+        if needs_restart(changes):
+            return {"applied_by": "restart", "restart_s": await self._restart_and_wait(host)}
+        return {"applied_by": "reload", "reload_s": await self._reload(host)}
+
+    async def _settled_values(self, expected: Mapping[str, Mapping[str, Any]], key: str,
+                              applied_by: str | None) -> dict[str, Any]:
+        """_check_values once after a restart (or nothing done); after a reload, again until every
+        value is as expected or RELOAD_TIMEOUT_S passed (each session applies the reload itself)."""
+        deadline = time.monotonic() + (RELOAD_TIMEOUT_S if applied_by == "reload" else 0.0)
+        while True:
+            check = await self._check_values(expected, key)
+            if all(c["ok"] for c in check.values()) or time.monotonic() >= deadline:
+                return check
+            await asyncio.sleep(READY_POLL_S)
 
     async def _check_values(self, expected: Mapping[str, Mapping[str, Any]], key: str) -> dict[str, Any]:
         """{name: {"want", "now", "ok"}} for each setting, `key` naming the expected value."""
@@ -214,15 +255,19 @@ class ConfigurationMixin(ConfigurationSupport, PostgreSQLCore):
             out = (await host.run(as_user(self.node.os_user, script), timeout_s=SSH_TIMEOUT_S)).stdout.split()
             if out[:1] != ["PRESENT"]:
                 detail["original_sha256"], detail["applied_sha256"] = out[0], out[1]
-            detail["restart_s"] = await self._restart_and_wait(host)
-        check = await self._check_values(changes, "to")
+            detail.update(await self._take_effect(host, changes))
+        return await self._verify_applied(detail, changes)
+
+    async def _verify_applied(self, detail: dict[str, Any], changes: Mapping[str, Any]) -> dict[str, Any]:
+        """Every change in effect, or the block removed again and an error."""
+        check = await self._settled_values(changes, "to", detail.get("applied_by"))
         detail["check"] = check
         detail["after"] = {n: c.get("setting") for n, c in check.items()}
         if not all(c["ok"] for c in check.values()):
             wrong = {n: c for n, c in check.items() if not c["ok"]}
             detail["restore"] = await self.restore_server_settings(detail)
-            raise RuntimeError(f"server settings not in effect after the restart: {wrong}; the change was "
-                               "removed again")
+            raise RuntimeError(f"server settings not in effect after the {detail.get('applied_by')}: {wrong}; "
+                               "the change was removed again")
         detail["verified"] = True
         return detail
 
@@ -263,17 +308,8 @@ class ConfigurationMixin(ConfigurationSupport, PostgreSQLCore):
                                f"{self._conf_program('/usr/bin/tee', '-a', config_file)} > /dev/null",
                                timeout_s=SSH_TIMEOUT_S)
                 detail["applied_sha256"] = await self._sha(host, config_file)
-            detail["restart_s"] = await self._restart_and_wait(host)
-        check = await self._check_values(changes, "to")
-        detail["check"] = check
-        detail["after"] = {n: c.get("setting") for n, c in check.items()}
-        if not all(c["ok"] for c in check.values()):
-            wrong = {n: c for n, c in check.items() if not c["ok"]}
-            detail["restore"] = await self.restore_server_settings(detail)
-            raise RuntimeError(f"server settings not in effect after the restart: {wrong}; the change was "
-                               "removed again")
-        detail["verified"] = True
-        return detail
+            detail.update(await self._take_effect(host, changes))
+        return await self._verify_applied(detail, changes)
 
     async def _restore_without_shell(self, host: RemoteHost, config_file: str, backup: str, begin: str,
                                      end: str, applied: str) -> list[str]:
@@ -332,8 +368,9 @@ class ConfigurationMixin(ConfigurationSupport, PostgreSQLCore):
                 # someone else edited the file during the run: their edit stays, the backup is kept
                 out["backup_kept"] = backup
             if out["block"] == "REMOVED":
-                out["restart_s"] = await self._restart_and_wait(host)
-        check = await self._check_values(detail.get("changes") or {}, "from_setting")
+                # the same rule as the apply, from the ledger's copy of the changes (the kill switch has no plan)
+                out.update(await self._take_effect(host, detail.get("changes") or {}))
+        check = await self._settled_values(detail.get("changes") or {}, "from_setting", out.get("applied_by"))
         out["check"] = check
         if not all(c["ok"] for c in check.values()):
             wrong = {n: c for n, c in check.items() if not c["ok"]}

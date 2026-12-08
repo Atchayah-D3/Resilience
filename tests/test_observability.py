@@ -369,7 +369,7 @@ def test_the_watcher_prints_a_moment_when_it_happened_not_when_it_was_announced(
 
 def test_the_watcher_follows_scenario_runs_not_the_common_workloads_folder(tmp_path):
     from resilience_tests.observability import watch
-    workload = tmp_path / "workload-attach-check-1"
+    workload = tmp_path / "workload-oltp-common-1"
     scenario = tmp_path / "NL-N-I03a-run1"
     for d in (scenario, workload):                      # the workload's folder is written to last
         d.mkdir()

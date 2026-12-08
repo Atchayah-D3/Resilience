@@ -208,6 +208,11 @@ exists purely to earn the right to continue.
 - Did the baseline hold? Throughput at or above the floor, latency at or below the ceiling. The
   failure message names which side was slower — the database, or the harness’s own disk.
   → `control/orchestrator.py`
+- **Attached to the common workload, the ceiling is the calibrated normal** (see *Calibrated
+  normal* in §9), not the scenario file's own p99 limit: p99 ≤ 1.5× the calibration's high-normal
+  and TPS ≥ 80% of its low-normal for the baseline's window length (Framework §6.2 multiples), plus
+  the rate floor. A baseline that is not normal is never judged: the harness waits until normal,
+  measures it once more, and aborts if it still is not.
 - Can the tool act right now? Service running, process id file present, service set to restart
   itself. → `execution/injectors/process.py`
   [Note:  --stop-before-fault skips the injector preflight (it records "not run").]
@@ -447,6 +452,31 @@ d=$(ls -td <run_dir>/NL-C-01-* | head -1); cat "$d/summary.txt"
 # repair anything left behind
 .venv/bin/python -m resilience_tests.control.killswitch --env e2-dedicated-vm
 ```
+
+### Calibrated normal (specs/011-calibrated-normal)
+
+Every scenario attached to the common workload is judged against a **calibration**: a ~2-hour
+measurement of the common workload at its rate with no fault, stored on the harness host in
+`<driver_host.run_dir>/calibrations/` with a fingerprint of the database state (engine, base
+settings, machine, service limits, the workload's behaviour, data-size and dead-row ranges, age).
+The wait before each baseline, the baseline check, the health check between scenarios and the
+back-to-normal verdict all use it. No calibration that fits refuses the scenario before anything
+changes on the target. Design and reviews: `docs/normal-calibration-proposal.md`.
+
+```bash
+# make one (attaches to the running common workload of that file, or starts and stops it)
+.venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --config workloads/oltp-common.yaml
+.venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --list
+.venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --approve <id>   # a flagged one, after review
+
+# or let the session calibrate when none fits, and re-calibrate under guards when the data grew past its range
+.venv/bin/pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \
+    --calibrate-if-needed --scenario NL-N-I03a -q -rA
+```
+
+A calibration is `accepted` only if the workload kept ≥ 95% of its rate with no errors or gaps; one
+that drifted more than 20% from the previous is `flagged` until approved. Every value that is not
+the Framework's is a named constant marked NEEDS SIGN-OFF in `execution/workload/calibration.py`.
 
 ### Reports (Arch §10.4)
 

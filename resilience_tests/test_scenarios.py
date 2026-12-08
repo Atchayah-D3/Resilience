@@ -6,7 +6,7 @@
 With the common workload (specs/007) -- one workload for the whole session, every scenario
 attached to it, in the order given (control/common_workload.py):
 
-    pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/attach-check.yaml \
+    pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \
         --scenario NL-N-I03a --scenario NL-N-I03b -q -rA
 
 The pass/fail of each case is the mechanically evaluated verdict (Arch §10.2).
@@ -66,7 +66,9 @@ def common_workload(request: pytest.FixtureRequest):
     profile = load_profile(cfg.getoption("--env"))
     workload = CommonWorkload(profile, profile.nodes[0], config_path=settings,
                               cooldown_s=cfg.getoption("--cooldown"),
-                              health_wait_s=cfg.getoption("--workload-health-wait"))
+                              health_wait_s=cfg.getoption("--workload-health-wait"),
+                              calibrate_if_needed=cfg.getoption("--calibrate-if-needed"),
+                              calibration_minutes=cfg.getoption("--calibration-minutes"))
     cfg.stash[COMMON_WORKLOAD_KEY] = workload        # the report plugin puts its summary on index.html
     try:
         workload.start()

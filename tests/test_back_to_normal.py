@@ -7,6 +7,7 @@ between scenarios looked only at the rate and the errors.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 
@@ -161,44 +162,94 @@ def test_waiting_gives_up_with_the_reason_when_the_delay_never_comes_back(tmp_pa
 
 
 class FakeAttached:
-    def __init__(self, result):
-        self.result, self.marks = result, []
+    """recovery() answers each look with the next result (the last one repeats)."""
+
+    def __init__(self, *results):
+        self.results, self.marks, self.looks = list(results), [], 0
 
     def recovery(self):
-        return self.result
+        self.looks += 1
+        return self.results[0] if len(self.results) == 1 else self.results.pop(0)
 
     def mark(self, kind, **kw):
         self.marks.append(kind)
 
 
-def orchestrator_with(result):
-    events = []
-    return SimpleNamespace(attached=FakeAttached(result), facts={}, disclosures=[], run_id="NL-N-I01b-1",
-                           scenario=SimpleNamespace(id="NL-N-I01b"),
+def orchestrator_with(*results, restart_wall=None):
+    events, extended = [], []
+    return SimpleNamespace(attached=FakeAttached(*results), facts={}, disclosures=[], run_id="NL-N-I01b-1",
+                           scenario=SimpleNamespace(id="NL-N-I01b"), _restart_wall=restart_wall,
+                           _extend_phase=lambda seconds, why: extended.append((seconds, why)), extended=extended,
                            stream=SimpleNamespace(emit=lambda *a, **k: events.append((a, k))))
 
 
+def wait(o, wait_s=0.0, poll_s=0.0):
+    asyncio.run(TestOrchestrator._await_back_to_normal(o, wait_s=wait_s, poll_s=poll_s))
+
+
+OK = {"needed": True, "ok": True, **rec.check(run(3000, 60), REF, now=3060)}
+SLOW_RESULT = {"needed": True, **rec.check(run(3000, 60, latencies=SLOW), REF, now=3060)}
+
+
 def test_the_baseline_is_measured_only_on_a_workload_back_to_normal():
-    ok = {"needed": True, "ok": True, **rec.check(run(3000, 60), REF, now=3060)}
-    o = orchestrator_with(ok)
-    TestOrchestrator._check_back_to_normal(o)
+    o = orchestrator_with(OK)
+    wait(o)
     assert o.facts["back_to_normal_before_baseline"]["ok"] is True and o.attached.marks == ["baseline"]
     assert "back to normal." in o.disclosures[0] and "reference p99 10.0 ms" in o.disclosures[0]
+    assert o.attached.looks == 1 and o.extended == []              # normal at once: no wait, no extension
 
-    slow = {"needed": True, **rec.check(run(3000, 60, latencies=SLOW), REF, now=3060)}
-    o = orchestrator_with(slow)
-    with pytest.raises(PhaseAbort, match="the baseline would not be normal: the customers' delay is not back"):
-        TestOrchestrator._check_back_to_normal(o)
+    o = orchestrator_with(SLOW_RESULT)
+    with pytest.raises(PhaseAbort, match="the baseline would not be normal after waiting 0 s: the customers' delay"):
+        wait(o)
     assert o.facts["back_to_normal_before_baseline"]["ok"] is False and o.attached.marks == []
     assert "NOT back to normal" in o.disclosures[0]
 
     o = orchestrator_with({"needed": True, "error": "the samples carry no latency histograms"})
     with pytest.raises(PhaseAbort, match="no latency histograms"):
-        TestOrchestrator._check_back_to_normal(o)
+        wait(o)
 
     o = orchestrator_with({"needed": False, "why": "no fault has run on the common workload yet"})
-    TestOrchestrator._check_back_to_normal(o)
+    wait(o)
     assert o.attached.marks == ["baseline"] and "not checked, no fault has run" in o.disclosures[0]
+
+
+def test_the_check_before_the_baseline_waits_until_the_workload_is_back_to_normal():
+    """Right after init the last 60 s may still hold the previous scenario's tail: one look is not
+    a verdict. It looks again, within the bound, and the baseline starts once it is normal."""
+    o = orchestrator_with(SLOW_RESULT, SLOW_RESULT, OK)
+    wait(o, wait_s=5.0, poll_s=0.0)
+    assert o.attached.looks == 3 and o.attached.marks == ["baseline"]
+    assert o.facts["back_to_normal_before_baseline"]["ok"] is True and "waited_s" in o.facts["back_to_normal_before_baseline"]
+    assert len(o.extended) == 1 and "waiting until the workload is back to normal" in o.extended[0][1]
+
+
+def test_the_wait_is_bounded_and_ends_in_an_abort_never_a_baseline():
+    o = orchestrator_with(SLOW_RESULT)
+    with pytest.raises(PhaseAbort, match="after waiting"):
+        wait(o, wait_s=0.3, poll_s=0.05)
+    assert o.attached.looks > 1 and o.attached.marks == []
+
+
+def test_after_a_restart_in_init_one_whole_window_passes_before_the_first_look(monkeypatch):
+    """The restart's reconnects must not be inside the 60 s the check looks at -- for the first
+    scenario too, whose check is skipped (no fault yet) and whose baseline would otherwise open
+    on them."""
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+    monkeypatch.setattr("resilience_tests.control.orchestrator.asyncio.sleep", fake_sleep)
+    o = orchestrator_with({"needed": False, "why": "no fault has run on the common workload yet"},
+                          restart_wall=time.time() - 15.0)           # the restart ended 15 s ago
+    wait(o)
+    assert len(slept) == 1 and 44.0 <= slept[0] <= 45.5             # the rest of the 60 s window
+    assert "one whole back-to-normal window after the restart" in o.extended[0][1]
+    assert o.attached.marks == ["baseline"]
+
+    slept.clear()
+    o = orchestrator_with(OK, restart_wall=time.time() - 120.0)      # long past: nothing to wait for
+    wait(o)
+    assert slept == [] and o.attached.marks == ["baseline"]
 
 
 def test_the_baseline_mark_is_a_mark_the_workload_accepts(tmp_path):
@@ -223,3 +274,34 @@ def test_a_reference_once_read_is_kept(tmp_path, monkeypatch):
     monkeypatch.setattr(rec, "read_samples_until", lambda *a: pytest.fail("read again"))
     assert w.recovery(now)["ok"] is True
 
+
+
+# --- a calibration as the reference (specs/011-calibrated-normal) ---------------------------------------
+
+CALIBRATION = {"id": "calibration-oltp-common-1", "span_wall": [100.0, 7300.0],
+               "normal": {"60": {"window_s": 60, "high_normal_p99_ms": 10.0, "low_normal_tps": 1500.0,
+                                 "sliding_windows": 715}}}
+
+
+def test_a_reference_built_from_a_calibration_names_its_source():
+    ref = rec.reference_from_calibration(CALIBRATION)
+    assert ref.p99_ms == 10.0 and ref.tps == 1500.0 and ref.source == "the calibration calibration-oltp-common-1"
+    slow = rec.check(run(3000, 60, latencies=SLOW), ref, now=3060)
+    assert "above 1.5 x the calibration calibration-oltp-common-1 10.0 ms" in slow["problems"][0]
+    text = rec.describe({"needed": True, **slow})
+    assert "against the calibration calibration-oltp-common-1: high-normal p99 10.0 ms" in text
+    with pytest.raises(rec.NoReference, match="does not serve 120 s"):
+        rec.reference_from_calibration(CALIBRATION, 120)
+
+
+def test_with_a_calibration_the_check_is_needed_before_any_fault(tmp_path, monkeypatch):
+    """The first scenario of a session is checked like every other: no 'not needed, no fault yet'."""
+    folder, now = workload(tmp_path, run(0, 60, latencies=SLOW, commits=1480), marks=[])   # no fault yet
+    monkeypatch.setattr(att.time, "time", lambda: now)
+    assert AttachedWorkload(folder, None).recovery(now)["needed"] is False      # without a calibration
+    w = AttachedWorkload(folder, None, calibration=CALIBRATION)
+    r = w.recovery(now)
+    assert r["needed"] is True and r["ok"] is False and "the calibration" in r["problems"][0]
+    assert w.health_problems(now) and "delay is not back to normal" in " ".join(w.health_problems(now))
+    fast_folder, now = workload(tmp_path / "fast", run(0, 60, commits=1500), marks=[])
+    assert AttachedWorkload(fast_folder, None, calibration=CALIBRATION).recovery(now)["ok"] is True

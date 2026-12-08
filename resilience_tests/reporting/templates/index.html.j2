@@ -16,6 +16,14 @@
   lost commits {{ workload.end_checks.rpo_txn }}, phantoms {{ workload.end_checks.phantom }},
   partial commits {{ workload.end_checks.partial_commits }}, TPC-C rule violations {{ workload.end_checks.tpcc_consistency_violations }}
   (details: summary.txt in its folder).</p>{% endif %}
+{% if workload.calibrations %}<h3>Calibrated normal the scenarios were judged against</h3>
+<table><tr><th>Calibration</th><th>Why</th><th>Status</th><th>Normal (high-normal p99 / low-normal TPS)</th><th>Previous</th></tr>
+{% for c in workload.calibrations %}<tr><td class="mono">{{ c.id }}</td><td>{{ c.why }}</td>
+  <td><span class="badge s-{{ 'passed' if c.status in ('accepted', 'approved') else 'failed' }}">{{ c.status }}</span>
+      {% for r in c.reasons %}<div class="muted">{{ r }}</div>{% endfor %}</td>
+  <td>{% for w, n in c.normal.items() %}<div>{{ w }} s: {{ n.high_normal_p99_ms }} ms / {{ n.low_normal_tps }} TPS</div>{% endfor %}</td>
+  <td class="mono">{{ c.previous or "" }}{% if c.drift %}{% for w, d in c.drift.items() %}<div>{{ w }} s: p99 x{{ d.p99 }}, TPS x{{ d.tps }}</div>{% endfor %}{% endif %}</td></tr>
+{% endfor %}</table>{% endif %}
 {% if workload.unhealthy %}<div class="banner err">{{ workload.unhealthy }}</div>{% endif %}
 {% for p in workload.problems %}<div class="banner err">{{ p }}</div>{% endfor %}
 <h2>Scenarios</h2>

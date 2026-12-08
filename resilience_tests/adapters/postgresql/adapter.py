@@ -8,9 +8,10 @@ methods for particular faults are mixed in from corruption.py, operations.py and
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import asyncpg
@@ -290,6 +291,23 @@ ACTIVITY_CHECKPOINTS_OLD = ("(SELECT json_build_object('timed', checkpoints_time
                             "'write_time_ms', checkpoint_write_time, 'sync_time_ms', checkpoint_sync_time, "
                             "'buffers_written', buffers_checkpoint) FROM pg_stat_bgwriter)")
 ACTIVITY_TIMEOUT_S = 3.0
+# watched_sessions(): the sessions and server processes a per-process sampler follows by pid
+WATCHED_SESSIONS_SQL = """
+SELECT pid, coalesce(application_name, '') AS app, backend_type, coalesce(state, '') AS state,
+       coalesce(wait_event_type || ':' || wait_event, '') AS wait
+FROM pg_stat_activity
+WHERE application_name = ANY($1::text[]) OR backend_type = ANY($2::text[])"""
+WATCHED_SESSIONS_TIMEOUT_S = 10.0
+# state_fingerprint(): the settings an operator configured (not defaults, not a session's or a
+# client's own values, not what the server works out itself)
+CONFIGURED_SOURCES = ("configuration file", "command line", "environment variable")
+STATE_FINGERPRINT_SQL = """
+SELECT version() AS engine,
+       pg_database_size(current_database()) AS database_bytes,
+       (SELECT coalesce(sum(n_dead_tup), 0) FROM pg_stat_user_tables) AS dead,
+       (SELECT coalesce(sum(n_live_tup), 0) FROM pg_stat_user_tables) AS live,
+       (SELECT coalesce(json_object_agg(name, setting ORDER BY name), '{}'::json)::text
+          FROM pg_settings WHERE source = ANY($1::text[])) AS settings"""
 
 
 class PostgreSQLSession(DatabaseSession):
@@ -433,6 +451,8 @@ class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMix
         # activity_snapshot(): one connection kept for the sampler, and its query for this server version
         self._activity_conn: asyncpg.Connection | None = None
         self._activity_sql: str | None = None
+        # watched_sessions(): one connection kept for the per-process sampler
+        self._sessions_conn: asyncpg.Connection | None = None
 
     async def _connect(self, endpoint: DbEndpoint | None = None, timeout_s: float = 5.0,
                        command_timeout: float | None = _SAME_AS_CONNECT,
@@ -734,6 +754,40 @@ class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMix
 
     async def close_activity(self) -> None:
         conn, self._activity_conn = self._activity_conn, None
+        if conn is not None:
+            conn.terminate()
+
+    async def watched_sessions(self, apps: Sequence[str], backend_types: Sequence[str],
+                               application_name: str) -> list[dict[str, Any]]:
+        """See BaseDatabaseAdapter.watched_sessions (pg_stat_activity)."""
+        try:
+            conn = self._sessions_conn
+            if conn is None or conn.is_closed():
+                conn = await self._connect(timeout_s=WATCHED_SESSIONS_TIMEOUT_S,
+                                           server_settings={"application_name": application_name})
+                self._sessions_conn = conn
+            rows = await conn.fetch(WATCHED_SESSIONS_SQL, list(apps), list(backend_types),
+                                    timeout=WATCHED_SESSIONS_TIMEOUT_S)
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, asyncio.TimeoutError) as exc:
+            # a restarted server or a dropped network: the caller notes a gap and asks again
+            await self.close_watched_sessions()
+            raise ConnectionError(f"{type(exc).__name__}: {exc}") from exc
+        return [{"pid": r["pid"], "app": r["app"], "type": r["backend_type"], "state": r["state"], "wait": r["wait"]}
+                for r in rows]
+
+    async def state_fingerprint(self) -> dict[str, Any]:
+        """See BaseDatabaseAdapter.state_fingerprint (pg_settings, pg_database_size, pg_stat_user_tables)."""
+        conn = await self._connect(timeout_s=10.0)
+        try:
+            row = await conn.fetchrow(STATE_FINGERPRINT_SQL, list(CONFIGURED_SOURCES))
+        finally:
+            await conn.close()
+        dead, live = int(row["dead"]), int(row["live"])
+        return {"engine": row["engine"], "settings": json.loads(row["settings"]),
+                "database_bytes": int(row["database_bytes"]), "dead_share": dead / (dead + live) if dead + live else 0.0}
+
+    async def close_watched_sessions(self) -> None:
+        conn, self._sessions_conn = self._sessions_conn, None
         if conn is not None:
             conn.terminate()
 

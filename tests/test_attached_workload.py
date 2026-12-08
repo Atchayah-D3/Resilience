@@ -480,6 +480,30 @@ def test_a_scenario_attaches_to_the_running_service_and_cuts_off_while_it_keeps_
 # --- a whole scenario run, attached to the running service ---------------------------------------------
 
 
+def calibrated(env, monkeypatch, sc):
+    """A usable calibration for this fake database state (specs/011-calibrated-normal): attached runs
+    are judged against one. Generous normal values: this test is about attaching, not about them."""
+    from resilience_tests.control import orchestrator as orch
+    from resilience_tests.execution.workload import calibration as cal
+    fp = {"engine": "fake", "settings": {}, "machine": {"cpus": 8, "mem_kb": 1}, "limits": {},
+          "workload": {"used": {}}, "run_settings": {}}
+    fp["static_hash"] = cal.static_hash(fp)
+
+    async def current(adapter, node, used, run_settings=None):
+        return {**fp, "database_bytes": 1e9, "dead_share": 0.0}
+    monkeypatch.setattr(orch.calibration, "current_fingerprint", current)
+    # the check before the baseline looks at the last 60 s; this test's workload has run only seconds
+    real_check = att.rec.check
+    monkeypatch.setattr(att.rec, "check", lambda recent, ref, now, window_s=2.0: real_check(recent, ref, now, window_s))
+    window = f"{float(sc.steady_state.duration_s):g}"
+    normal = {"window_s": 1.0, "high_normal_p99_ms": 1e6, "low_normal_tps": 1.0, "sliding_windows": 100}
+    cal.CalibrationStore(env.driver_host.run_dir).save({
+        "format": cal.FORMAT, "id": "calibration-test", "created_wall": time.time(), "status": "accepted",
+        "span_wall": [time.time() - 7200, time.time()], "workload": {"file": "test.yaml"}, "fingerprint": fp,
+        "ranges": {"database_bytes": [1e9, 1e9], "dead_share": [0.0, 0.0]},
+        "normal": {"60": normal, window: normal}, "background": {}})
+
+
 def test_a_kill_scenario_runs_all_nine_phases_attached_and_the_workload_keeps_running(env, tmp_path, monkeypatch):
     """NL-C-01 (process kill, fake engine) against the real service running the scenario's marker
     workload in its own thread: attached, judged, marked -- and the workload outlives it."""
@@ -533,6 +557,7 @@ def test_a_kill_scenario_runs_all_nine_phases_attached_and_the_workload_keeps_ru
             assert time.monotonic() < deadline, st.read_status(folder)
             time.sleep(0.1)
         item = RunPlanItem(scenario=sc, env_class=env.env_class, role="standalone", node=node)
+        calibrated(env, monkeypatch, sc)
         results = asyncio.run(orch.TestOrchestrator(item, env, orch.RunOptions(attach_workload=True)).run())
         state_after = st.read_status(folder)["state"]
     finally:
@@ -546,8 +571,10 @@ def test_a_kill_scenario_runs_all_nine_phases_attached_and_the_workload_keeps_ru
     assert facts["markers"]["destroyed_older_count"] == 0
     assert results["measured"]["rpo_txn"] == 0 and results["measured"]["rto_first_write_s"] is not None
     assert [m["kind"] for m in st.read_marks(folder)] == ["run_start", "baseline", "t0", "t1", "run_end"]
-    # the first scenario on this workload: no earlier fault, so back to normal is not checked (recorded)
-    assert facts["back_to_normal_before_baseline"]["needed"] is False
+    # the first scenario on this workload is checked too: against the calibration (specs/011)
+    b2n = facts["back_to_normal_before_baseline"]
+    assert b2n["needed"] is True and b2n["ok"] is True and b2n["reference"]["source"] == "the calibration calibration-test"
+    assert facts["calibration"]["id"] == "calibration-test" and facts["baseline_vs_calibration"]["outcome"] == "normal"
     assert "settled_before_baseline_s" in facts
     run_dir = Path(results["evidence_dir"])
     copied = [json.loads(x) for x in (run_dir / "events.jsonl").read_text().splitlines()]

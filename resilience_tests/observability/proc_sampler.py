@@ -30,24 +30,21 @@ import json
 import time
 from pathlib import Path
 
-import asyncpg
 import asyncssh
 
+from resilience_tests.adapters import postgresql  # noqa: F401  (registers the adapter)
+from resilience_tests.adapters.base import adapter_for
 from resilience_tests.control.profile import load_profile
 from resilience_tests.execution.remote import RemoteHost
 
 APPLICATION_NAME = "resilience-proc-sampler"
 WATCHED_APPS = ("resilience-lock-reader", "resilience-lock-ddl", "resilience-workload")
 WATCHED_TYPES = ("checkpointer", "walwriter", "background writer", "autovacuum worker")
-SESSIONS_SQL = """
-SELECT pid, coalesce(application_name, '') AS app, backend_type, coalesce(state, '') AS state,
-       coalesce(wait_event_type || ':' || wait_event, '') AS wait
-FROM pg_stat_activity
-WHERE application_name = ANY($1::text[]) OR backend_type = ANY($2::text[])"""
 STATUS_KEYS = ("VmRSS", "RssAnon", "RssShmem")
 RECONNECT_PAUSE_S = 2.0
-# what a restarted server or a dropped network raises; anything else is a bug and stops the sampler
-LOST = (asyncpg.PostgresError, asyncpg.InterfaceError, asyncssh.Error, OSError, TimeoutError, ConnectionError)
+# what a restarted server or a dropped network raises (the adapter reports a lost database connection
+# as ConnectionError); anything else is a bug and stops the sampler
+LOST = (asyncssh.Error, OSError, TimeoutError, ConnectionError)
 
 
 def proc_command(pids: list[int]) -> str:
@@ -76,9 +73,22 @@ def parse_proc(text: str) -> dict[int, dict[str, int]]:
     return {p: v for p, v in out.items() if "ticks" in v}
 
 
-async def connect_db(node):
-    return await asyncpg.connect(host=node.db.host, port=node.db.port, database=node.db.dbname, user=node.db.user,
-                                 timeout=10, server_settings={"application_name": APPLICATION_NAME})
+class SessionWatch:
+    """The watched sessions, read through the database adapter (the only code that knows the engine);
+    it keeps one connection named APPLICATION_NAME and reconnects after a loss."""
+
+    def __init__(self, adapter) -> None:
+        self.adapter = adapter
+
+    async def fetch(self) -> list[dict]:
+        return await self.adapter.watched_sessions(WATCHED_APPS, WATCHED_TYPES, APPLICATION_NAME)
+
+    async def close(self) -> None:
+        await self.adapter.close_watched_sessions()
+
+
+async def connect_db(node, engine):
+    return SessionWatch(adapter_for(engine, node))
 
 
 async def connect_host(node):
@@ -96,8 +106,11 @@ async def _close(conn, host) -> None:
                 pass
 
 
-async def sample(env_name: str, out: Path, seconds: float | None, interval: float, node=None) -> None:
-    node = node or load_profile(env_name).nodes[0]
+async def sample(env_name: str, out: Path, seconds: float | None, interval: float, node=None,
+                 engine: str | None = None) -> None:
+    if node is None:
+        profile = load_profile(env_name)
+        node, engine = profile.nodes[0], profile.database.engine
     stop_at = time.monotonic() + seconds if seconds else None
     running = lambda: stop_at is None or time.monotonic() < stop_at
     conn = host = None
@@ -113,11 +126,11 @@ async def sample(env_name: str, out: Path, seconds: float | None, interval: floa
                 began = time.monotonic()
                 try:
                     if conn is None or host is None:
-                        conn, host = await connect_db(node), await connect_host(node)
+                        conn, host = await connect_db(node, engine), await connect_host(node)
                         if tick is None:
                             tick = int((await host.run("getconf CLK_TCK", timeout_s=10)).stdout.strip() or 100)
                             write({"kind": "start", "t": time.time(), "node": node.name, "clk_tck": tick})
-                    rows = await conn.fetch(SESSIONS_SQL, list(WATCHED_APPS), list(WATCHED_TYPES))
+                    rows = await conn.fetch()
                     pids = [r["pid"] for r in rows]
                     procs = parse_proc((await host.run(proc_command(pids), timeout_s=10, check=False)).stdout) if pids else {}
                 except LOST as exc:                # a restart or a network drop: note the gap, reconnect
@@ -128,7 +141,7 @@ async def sample(env_name: str, out: Path, seconds: float | None, interval: floa
                     await asyncio.sleep(RECONNECT_PAUSE_S)
                     continue
                 write({"kind": "sample", "t": time.time(), "procs": {
-                    str(r["pid"]): {"app": r["app"], "type": r["backend_type"], "state": r["state"], "wait": r["wait"],
+                    str(r["pid"]): {"app": r["app"], "type": r["type"], "state": r["state"], "wait": r["wait"],
                                     **procs[r["pid"]]} for r in rows if r["pid"] in procs}})
                 n += 1
                 if n % 30 == 0:

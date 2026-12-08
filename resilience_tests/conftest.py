@@ -19,7 +19,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                 help="run the scenarios with the TPC-C workload (this many warehouses; the run loads them "
                      "if needed) in place of their own; disclosed in every report (TPC-C build steps 7, 10)")
     g.addoption("--common-workload", action="store", default=None, metavar="SETTINGS",
-                help="start ONE common workload with this settings file (e.g. workloads/attach-check.yaml) for the "
+                help="start ONE common workload with this settings file (e.g. workloads/oltp-common.yaml) for the "
                      "whole session, attach every scenario to it, stop it once at the end (specs/007)")
     g.addoption("--attach-workload", action="store_true",
                 help="attach every scenario to the common workload already running on the target, and leave it "
@@ -28,6 +28,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                 help="with a common workload: seconds between two scenarios (default 60)")
     g.addoption("--workload-health-wait", action="store", type=float, default=600.0,
                 help="with a common workload: seconds to wait for it to be healthy before each scenario (default 600)")
+    g.addoption("--calibrate-if-needed", action="store_true",
+                help="with a common workload: calibrate normal at the session's start when no stored calibration "
+                     "fits, and again (under guards) when it stops fitting for an expected reason -- too old, the "
+                     "data grown past its range; without it such a session refuses with the command "
+                     "(specs/011-calibrated-normal)")
+    g.addoption("--calibration-minutes", action="store", type=float, default=120.0,
+                help="with --calibrate-if-needed: the measured span of a calibration (default 120; NEEDS SIGN-OFF)")
     g.addoption("--tpcc-fresh-load", action="store_true",
                 help="TPC-C runs load the data again before the baseline even when it is fine (default: only "
                      "when missing, of another size, grown or changed); disclosed in the report")

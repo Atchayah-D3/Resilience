@@ -1,7 +1,7 @@
 """The common workload's lifecycle for a pytest scenario session (specs/007, attach story): ONE
 workload for the whole session, the scenarios one after another against it.
 
-    pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/attach-check.yaml \\
+    pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \\
         --scenario NL-N-I03a --scenario NL-N-I03b -q -rA
 
     session start     start the workload once (or, with --attach-workload, use the one running)
@@ -15,6 +15,15 @@ workload for the whole session, the scenarios one after another against it.
 
 A scenario never starts or stops the workload. A workload that does not recover between scenarios
 fails that scenario and skips the rest with the reason -- never a pass.
+
+Calibrated normal (specs/011-calibrated-normal): after the warm-up the session takes the stored
+calibration that fits the database state (or, with calibrate_if_needed, makes one); "back to normal"
+above is then judged against it -- for the first scenario too, which makes it the session-start
+check. Before every scenario the state is compared with the calibration's fingerprint: an expected
+misfit (too old, the data grown past its range) is re-calibrated under guards when asked (no
+outstanding change in the ledger, the workload healthy), an unexpected one (a setting, the engine,
+the machine, the workload's behaviour changed; a dead-row backlog) stops the session with what
+changed. No usable calibration fails the first scenario with the command to make one.
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from resilience_tests.control.profile import EnvProfile, Node
+from resilience_tests.execution.workload import calibration as cal
 from resilience_tests.execution.workload.attached import AttachedWorkload, find_folder, wait_for_health
 from resilience_tests.execution.workload.service import client
 
@@ -57,6 +67,15 @@ class CommonWorkload:
     started_wall: float | None = None
     ended_wall: float | None = None
     problems: list[str] = field(default_factory=list)
+    calibrate_if_needed: bool = False
+    calibration_minutes: float = 120.0       # NEEDS SIGN-OFF (calibrate.DEFAULT_MINUTES)
+    calibration: dict[str, Any] | None = None
+    calibrations: list[dict[str, Any]] = field(default_factory=list)   # every one used or made, for index.html
+    refusal: str | None = None               # no usable calibration: the first scenario fails with this
+    # seams for the unit tests: the current fingerprint, a calibration run, the ledger's outstanding entries
+    fingerprint_fn: Any = None
+    calibrate_fn: Any = None
+    outstanding_fn: Any = None
 
     def start(self) -> Path:
         """Start the workload (or find the running one) and wait until it runs past its warm-up."""
@@ -69,7 +88,116 @@ class CommonWorkload:
             self.started_here = True
             self.say(f"common workload started: {self.folder}; waiting until it runs past its warm-up")
         client.wait_until_running(self.folder, self.start_wait_s)
+        self.ensure_calibration()
         return self.folder
+
+    # --- calibrated normal ------------------------------------------------------------------------
+
+    def _workload_file(self) -> str:
+        if self.config_path:
+            return str(self.config_path)
+        info = (client.info(self.folder) or {}) if self.folder else {}
+        return f"workloads/{info.get('id', 'unknown')}.yaml"
+
+    def _current(self) -> dict[str, Any]:
+        if self.fingerprint_fn is not None:
+            return self.fingerprint_fn()
+        import asyncio
+
+        from resilience_tests.adapters import postgresql  # noqa: F401  (registers the adapter)
+        from resilience_tests.adapters.base import adapter_for
+        adapter = adapter_for(self.profile.database.engine, self.node)
+        used = AttachedWorkload(self.folder, None).used if self.folder else {}
+        return asyncio.run(cal.current_fingerprint(adapter, self.node, used, {}))
+
+    def _calibrate(self, why: str) -> dict[str, Any]:
+        self.say(f"calibrating the common workload ({why}); about {self.calibration_minutes:g} min")
+        if self.calibrate_fn is not None:
+            record = self.calibrate_fn(why)
+        else:
+            import asyncio
+
+            from resilience_tests.control.calibrate import baseline_lengths, calibrate
+            record = asyncio.run(calibrate(self.profile, self.node, self.folder, self._workload_file(),
+                                           self.calibration_minutes, lengths=baseline_lengths(), say=self.say))
+        self._log(record, why)
+        return record
+
+    def _log(self, record: dict[str, Any], why: str) -> None:
+        normal = record.get("normal") or {}
+        self.calibrations.append({
+            "id": record.get("id"), "when": time.time(), "why": why, "status": record.get("status"),
+            "reasons": list(record.get("reasons") or []),
+            "normal": {k: {"high_normal_p99_ms": v.get("high_normal_p99_ms"), "low_normal_tps": v.get("low_normal_tps")}
+                       for k, v in sorted(normal.items(), key=lambda kv: float(kv[0]))},
+            "previous": (record.get("previous") or {}).get("id"),
+            "drift": ((record.get("previous") or {}).get("drift") or {}).get("per_window")})
+
+    def _use(self, record: dict[str, Any], why: str) -> None:
+        self.calibration = record
+        if not self.calibrations or self.calibrations[-1].get("id") != record.get("id"):
+            self._log(record, why)
+        self.say(f"judged against the calibration {record['id']} ({why})")
+
+    def _outstanding(self) -> list[Any]:
+        if self.outstanding_fn is not None:
+            return self.outstanding_fn()
+        from resilience_tests.control.killswitch import ledger_for
+        return [e for e in ledger_for(self.profile).outstanding() if e.node == self.node.name]
+
+    def ensure_calibration(self) -> None:
+        """The usable calibration for this database state, or a new one when asked; otherwise the
+        first scenario fails with the command (never a session judged without one)."""
+        current = self._current()
+        store = cal.CalibrationStore(self.profile.driver_host.run_dir)
+        record = store.usable(current)
+        if record is not None:
+            self._use(record, "stored, fits this database state")
+            return
+        latest = store.latest_for(current)
+        if latest is None:
+            why = "none was taken for this database state"
+        else:
+            f = cal.fit(latest, current)
+            why = f"{latest['id']} no longer fits: " + "; ".join(f["unexpected"] + f["expected"] + f["backlog"])
+        if not self.calibrate_if_needed:
+            self.refusal = cal.missing_message(self.profile.name, self._workload_file(), why)
+            return
+        made = self._calibrate(f"at session start: {why}")
+        if made.get("status") in cal.USABLE:
+            self._use(made, "made at session start")
+        else:
+            self.refusal = (f"the calibration made at session start is {made.get('status')} and cannot be used: "
+                            + "; ".join(made.get("reasons") or []))
+
+    def check_calibration(self, scenario_id: str) -> list[str]:
+        """Before a scenario: the session's calibration still describes the database state. Expected
+        misfits are re-calibrated under guards when asked; anything else stops the session."""
+        if self.calibration is None:
+            return []
+        f = cal.fit(self.calibration, self._current())
+        if f["ok"]:
+            return []
+        if f["unexpected"] or f["backlog"]:
+            return ["the database state changed during the session, so the calibration "
+                    f"{self.calibration['id']} no longer describes it (not re-calibrated over an unexpected change): "
+                    + "; ".join(f["unexpected"] + f["backlog"])]
+        why = "; ".join(f["expected"])
+        if not self.calibrate_if_needed:
+            return [cal.missing_message(self.profile.name, self._workload_file(), f"before {scenario_id}: {why}")]
+        # guards: a clean target and a healthy workload before measuring normal again
+        outstanding = self._outstanding()
+        if outstanding:
+            return [f"cannot re-calibrate before {scenario_id}: {len(outstanding)} outstanding change(s) in the ledger"]
+        unhealthy = wait_for_health(AttachedWorkload(self.folder, None, calibration=self.calibration), self.health_wait_s)
+        if unhealthy:
+            return [f"cannot re-calibrate before {scenario_id}, the workload is not healthy: " + "; ".join(unhealthy)]
+        made = self._calibrate(f"before {scenario_id}: {why}")
+        if made.get("status") not in cal.USABLE:
+            return [f"the re-calibration before {scenario_id} is {made.get('status')} and cannot be used: "
+                    + "; ".join(made.get("reasons") or [])]
+        self._use(made, f"re-calibrated before {scenario_id}")
+        return []
 
     def before_scenario(self, scenario_id: str) -> list[str]:
         """Cooldown (not before the first scenario), then the health check. Empty list: go."""
@@ -78,8 +206,14 @@ class CommonWorkload:
             self.say(f"cooldown {self.cooldown_s:g} s before {scenario_id}")
             time.sleep(self.cooldown_s)
         self.scenarios_run += 1
-        problems = wait_for_health(AttachedWorkload(self.folder, None), self.health_wait_s)
-        if problems:
+        if self.refusal is not None:
+            problems = [self.refusal]
+        else:
+            problems = self.check_calibration(scenario_id) or wait_for_health(
+                AttachedWorkload(self.folder, None, calibration=self.calibration), self.health_wait_s)
+        if problems and self.refusal is not None:
+            self.unhealthy = f"not run before {scenario_id}: {self.refusal}"
+        elif problems:
             self.unhealthy = f"the common workload is not healthy before {scenario_id}: " + "; ".join(problems)
         return problems
 
@@ -110,6 +244,7 @@ class CommonWorkload:
             "unhealthy": self.unhealthy, "problems": list(self.problems),
             "window_wall": [self.started_wall, self.ended_wall],
             "grafana_link": self._grafana_link(),
+            "calibrations": list(self.calibrations),
         }
 
     def _grafana_link(self) -> str | None:

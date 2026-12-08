@@ -1,10 +1,11 @@
 """A scenario's server settings (catalog server_settings): planned read-only, written to the
-server's configuration file as one marked block, applied by a restart, verified, restored --
-and journalled so the kill switch can restore them after a crash.
+server's configuration file as one marked block, applied by a configuration reload (a restart
+only for a setting that needs one), verified, restored -- and journalled so the kill switch can
+restore them after a crash.
 
 The shell the adapter sends over SSH is run for real, locally, against a temporary
 postgresql.conf: a fake SSH host executes it with `sh -c`, and a fake server re-reads the file
-on "restart". So the file the restore leaves behind is checked byte for byte.
+on "reload" and "restart". So the file the restore leaves behind is checked byte for byte.
 """
 
 from __future__ import annotations
@@ -97,10 +98,11 @@ class FakeServer:
         "log_lock_waits": {"setting": "off", "unit": None, "vartype": "bool", "context": "superuser"},
         "deadlock_timeout": {"setting": "1000", "unit": "ms", "vartype": "integer", "context": "superuser"},
         "block_size": {"setting": "8192", "unit": None, "vartype": "integer", "context": "internal"},
+        "max_connections": {"setting": "100", "unit": None, "vartype": "integer", "context": "postmaster"},
     }
 
     def __init__(self, conf: Path) -> None:
-        self.conf, self.restarts = conf, 0
+        self.conf, self.restarts, self.reloads = conf, 0, 0
         self.auto_conf: dict[str, str] = {}      # what ALTER SYSTEM would have written
         self.ignore_file = False                 # a server that does not read the file (broken)
         self.load()
@@ -129,6 +131,10 @@ class FakeServer:
         self.restarts += 1
         self.load()
 
+    def reload(self) -> None:
+        self.reloads += 1
+        self.load()
+
 
 class LocalShell:
     """RemoteHost stand-in: runs the shell the adapter sends, locally; a restart restarts the
@@ -150,6 +156,9 @@ class LocalShell:
         self.calls.append(command)
         if "systemctl" in command and "restart" in command:
             self.server.restart()
+            return RemoteResult(0, "", "")
+        if "pg_ctl" in command and " reload " in command:
+            self.server.reload()
             return RemoteResult(0, "", "")
         if " sh -c " in command:                       # sudo_shell: the whole script under sudo
             argv = shlex.split(command)
@@ -257,15 +266,18 @@ def apply(adapter, wanted, tag="run-1"):
     return plan, run(adapter.apply_server_settings(plan, tag))
 
 
-def test_apply_appends_one_block_restarts_and_verifies(setup):
+def test_apply_appends_one_block_reloads_and_verifies(setup):
+    """Scenario 3's two settings take effect on a reload: no restart, so no cold cache and no
+    dropped connections before the baseline."""
     adapter, conf, server, _ = setup
     before = sha(conf)
-    _, detail = apply(adapter, {"log_lock_waits": "on", "deadlock_timeout": "1500ms"})
+    plan, detail = apply(adapter, {"log_lock_waits": "on", "deadlock_timeout": "1500ms"})
     text = conf.read_text()
     assert text.startswith(ORIGINAL)                                     # the operator's lines untouched
     assert "# >>> resilience-harness server_settings run-1" in text
     assert "log_lock_waits = 'on'" in text and "deadlock_timeout = '1500ms'" in text
-    assert server.restarts == 1 and detail["verified"] is True
+    assert plan["apply"] == "reload" and detail["applied_by"] == "reload" and "restart_s" not in detail
+    assert server.reloads == 1 and server.restarts == 0 and detail["verified"] is True
     assert server.rows["log_lock_waits"]["setting"] == "on" and server.rows["deadlock_timeout"]["setting"] == "1500"
     assert detail["original_sha256"] == before and Path(detail["backup"]).read_text() == ORIGINAL
     assert detail["after"] == {"deadlock_timeout": "1500", "log_lock_waits": "on"}
@@ -279,15 +291,16 @@ def test_restore_gives_back_the_exact_file_and_values(setup):
     assert sha(conf) == before and conf.read_text() == ORIGINAL
     assert out["block"] == "REMOVED" and out["file_vs_backup"] == "SAME" and out["restored"] is True
     assert not Path(detail["backup"]).exists()                           # removed once proven identical
-    assert server.rows["log_lock_waits"]["setting"] == "off" and server.restarts == 2
+    assert server.rows["log_lock_waits"]["setting"] == "off" and out["applied_by"] == "reload"
+    assert server.reloads == 2 and server.restarts == 0
 
 
-def test_restore_is_idempotent_and_does_not_restart_twice(setup):
+def test_restore_is_idempotent_and_does_not_reload_twice(setup):
     adapter, conf, server, _ = setup
     _, detail = apply(adapter, {"log_lock_waits": "on"})
     run(adapter.restore_server_settings(detail))
     again = run(adapter.restore_server_settings(detail))
-    assert again["block"] == "ABSENT" and "restart_s" not in again and server.restarts == 2
+    assert again["block"] == "ABSENT" and "applied_by" not in again and server.reloads == 2
     assert conf.read_text() == ORIGINAL
 
 
@@ -306,7 +319,7 @@ def test_a_change_that_does_not_take_effect_is_removed_and_fails(setup):
     adapter, conf, server, _ = setup
     server.ignore_file = True              # the server does not read the change
     plan = run(adapter.plan_server_settings({"log_lock_waits": "on"}))
-    with pytest.raises(RuntimeError, match="not in effect after the restart"):
+    with pytest.raises(RuntimeError, match="not in effect after the reload"):
         run(adapter.apply_server_settings(plan, "run-2"))
     assert conf.read_text() == ORIGINAL    # removed again
 
@@ -317,6 +330,83 @@ def test_restore_that_cannot_bring_a_value_back_fails_so_the_ledger_stays_open(s
     server.auto_conf = {"log_lock_waits": "on"}     # someone ran ALTER SYSTEM during the run
     with pytest.raises(RuntimeError, match="not back to their recorded values"):
         run(adapter.restore_server_settings(detail))
+
+
+# --- reload or restart: what each setting needs ----------------------------------------------
+
+def test_a_setting_that_needs_a_restart_is_applied_and_restored_by_a_restart(setup):
+    adapter, conf, server, _ = setup
+    plan, detail = apply(adapter, {"max_connections": "200"})
+    assert plan["apply"] == "restart" and detail["applied_by"] == "restart" and "restart_s" in detail
+    assert server.restarts == 1 and server.reloads == 0 and server.rows["max_connections"]["setting"] == "200"
+    out = run(adapter.restore_server_settings(detail))
+    assert out["applied_by"] == "restart" and server.restarts == 2 and conf.read_text() == ORIGINAL
+
+
+def test_one_setting_that_needs_a_restart_makes_the_whole_change_a_restart(setup):
+    adapter, _, server, _ = setup
+    plan, detail = apply(adapter, {"log_lock_waits": "on", "max_connections": "200"})
+    assert plan["apply"] == "restart" and detail["applied_by"] == "restart"
+    assert server.restarts == 1 and server.reloads == 0
+
+
+@pytest.mark.parametrize("context, how", [
+    ("sighup", "reload"), ("superuser", "reload"), ("user", "reload"),
+    ("postmaster", "restart"), ("backend", "restart"), ("superuser-backend", "restart"),
+    (None, "restart"),                     # a change recorded without its context: safe by default
+])
+def test_reload_only_for_contexts_every_session_applies_at_once(context, how):
+    changes = {"x": {"context": context}} if context else {"x": {}}
+    assert ("restart" if configuration.needs_restart(changes) else "reload") == how
+
+
+def test_the_reload_signals_this_clusters_postmaster_as_its_os_user(setup):
+    """The target can run another cluster: pg_ctl is pointed at the profile's data directory."""
+    adapter, _, server, calls = setup
+    apply(adapter, {"log_lock_waits": "on"})
+    reload = [c for c in calls if "pg_ctl" in c]
+    assert len(reload) == 1
+    assert f"{adapter.node.pg_bin}/pg_ctl reload -D {adapter.node.pgdata}" in reload[0]
+    assert f"-u {adapter.node.os_user}" in reload[0]
+
+
+def test_values_are_read_again_until_every_session_has_the_reload(setup, monkeypatch):
+    """pg_settings may lag a moment behind the reload signal: the check looks again (bounded)
+    before declaring the change not in effect."""
+    adapter, _, server, _ = setup
+    monkeypatch.setattr(configuration, "READY_POLL_S", 0.0)
+    real_reload, pending = server.reload, {"n": 0}
+
+    def late_reload():                      # the first look after the signal still sees the old value
+        server.reloads += 1
+        pending["n"] = 1
+    server.reload = late_reload
+    real_rows = ConfigAdapter._settings_rows
+
+    async def rows(self, names):
+        if pending["n"]:
+            pending["n"] = 0
+            out = await real_rows(self, names)
+            server.load()
+            return out
+        return await real_rows(self, names)
+    monkeypatch.setattr(ConfigAdapter, "_settings_rows", rows)
+    plan = run(adapter.plan_server_settings({"log_lock_waits": "on"}))
+    detail = run(adapter.apply_server_settings(plan, "run-9"))
+    assert detail["verified"] is True and server.reloads == 1 and server.restarts == 0
+    server.reload = real_reload
+
+
+def test_the_kill_switch_restores_a_restart_setting_by_a_restart_from_the_ledger_alone(setup):
+    adapter, conf, server, _ = setup
+    driver = OsSshServerSettingsDriver(PROFILE)
+    driver.use_adapter(adapter)
+    ledger_detail = driver.prepare(run(driver.plan(adapter.node, {"max_connections": "200"})), "run-8")
+    run(driver.inject(adapter.node))
+    fresh = OsSshServerSettingsDriver(PROFILE, SERVER_SETTINGS)
+    fresh.use_adapter(ConfigAdapter(adapter.node, server))
+    out = run(fresh.revert(adapter.node, ledger_detail))
+    assert out["applied_by"] == "restart" and out["restored"] is True and conf.read_text() == ORIGINAL
 
 
 # --- the driver: what the ledger needs, and the kill switch path ------------------------
@@ -342,7 +432,8 @@ def test_a_crash_before_anything_was_written_leaves_nothing_to_restore(setup):
     driver.use_adapter(adapter)
     ledger_detail = driver.prepare(run(driver.plan(adapter.node, {"log_lock_waits": "on"})), "run-4")
     out = run(driver.revert(adapter.node, ledger_detail))      # intent journalled, apply never ran
-    assert out["block"] == "ABSENT" and server.restarts == 0 and conf.read_text() == ORIGINAL
+    assert out["block"] == "ABSENT" and server.restarts == 0 and server.reloads == 0
+    assert conf.read_text() == ORIGINAL
 
 
 def test_the_driver_is_harness_setup_and_registered_for_the_kill_switch():

@@ -7,10 +7,12 @@ kill switch restores it from the ledger, and a node still carrying it is refused
 run until it has.
 
   plan     read only: what would change; refuses what the configuration file cannot decide
-  inject   write the change (one marked block in the configuration file), restart, verify
-  confirm  the change was verified in effect after the restart
-  revert   remove the block, restart if it was there, verify the recorded values are back.
-           Idempotent; works from the ledger's detail alone (the kill switch has no scenario).
+  inject   write the change (one marked block in the configuration file), reload -- or restart,
+           only when a setting needs one -- and verify
+  confirm  the change was verified in effect
+  revert   remove the block, reload or restart by the same rule if it was there, verify the
+           recorded values are back. Idempotent; works from the ledger's detail alone (the kill
+           switch has no scenario).
 
 Through the run's database adapter (ConfigurationSupport), which is the only place that knows
 the configuration file's syntax and how the engine reports a setting.

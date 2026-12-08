@@ -52,6 +52,9 @@ class Reference:
     from_wall: float
     to_wall: float
     first_fault_wall: float
+    # what the figures are: the workload's own reference, or a calibration's normal (calibration.py),
+    # whose p99 is its high-normal and TPS its low-normal for the window length checked
+    source: str = "the workload's reference"
 
     def as_dict(self) -> dict[str, Any]:
         return {k: round(v, 3) if isinstance(v, float) else v for k, v in asdict(self).items()}
@@ -154,11 +157,11 @@ def check(recent: Sequence[Mapping[str, Any]], ref: Reference, now: float, windo
         problems.append("no transaction committed in the last 60 s")
     elif p99 > P99_FACTOR * ref.p99_ms:
         problems.append(f"the customers' delay is not back to normal: p99 {p99:.1f} ms over the last {window_s:.0f} s, "
-                        f"above {P99_FACTOR:g} x the workload's reference {ref.p99_ms:.1f} ms = "
+                        f"above {P99_FACTOR:g} x {ref.source} {ref.p99_ms:.1f} ms = "
                         f"{P99_FACTOR * ref.p99_ms:.1f} ms (Framework §6.2)")
     if tps < TPS_SHARE * ref.tps:
         problems.append(f"the customers' rate is not back to normal: {tps:.0f} TPS over the last {window_s:.0f} s, "
-                        f"under {TPS_SHARE:.0%} of the workload's reference {ref.tps:.0f} TPS (Framework §6.2)")
+                        f"under {TPS_SHARE:.0%} of {ref.source} {ref.tps:.0f} TPS (Framework §6.2)")
     out["ok"] = not problems
     return out
 
@@ -171,9 +174,27 @@ def describe(result: Mapping[str, Any]) -> str:
         return f"Back to normal before the baseline: NOT JUDGED ({result['error']})."
     ref = result.get("reference") or {}
     state = "back to normal" if result.get("ok") else "NOT back to normal: " + "; ".join(result.get("problems") or [])
+    if ref.get("source", "the workload's reference") != "the workload's reference":
+        against = (f"against {ref['source']}: high-normal p99 {ref.get('p99_ms')} ms and low-normal "
+                   f"{ref.get('tps')} TPS ({ref.get('seconds')} s measured with no fault)")
+    else:
+        against = (f"against the workload's reference p99 {ref.get('p99_ms')} ms and {ref.get('tps')} TPS "
+                   f"({ref.get('seconds')} s before its first fault)")
     return (f"Back to normal before the baseline ({CITATION}): p99 {result.get('p99_ms')} ms and "
-            f"{result.get('tps')} TPS over the last {result.get('window_s'):g} s, against the workload's reference "
-            f"p99 {ref.get('p99_ms')} ms and {ref.get('tps')} TPS ({ref.get('seconds')} s before its first fault) -- {state}.")
+            f"{result.get('tps')} TPS over the last {result.get('window_s'):g} s, {against} -- {state}.")
+
+
+def reference_from_calibration(record: Mapping[str, Any], window_s: float = WINDOW_S) -> Reference:
+    """The calibration's normal for this window length as the reference the back-to-normal check
+    compares with (calibration.py): p99 = high-normal, TPS = low-normal. Raises NoReference when the
+    calibration does not serve the length (never a made-up figure)."""
+    normal = (record.get("normal") or {}).get(f"{float(window_s):g}")
+    if not normal:
+        raise NoReference(f"the calibration {record.get('id')} does not serve {window_s:g} s windows")
+    start, end = (float(x) for x in (record.get("span_wall") or [0.0, 0.0]))
+    return Reference(p99_ms=float(normal["high_normal_p99_ms"]), tps=float(normal["low_normal_tps"]),
+                     seconds=end - start, samples=int(normal.get("sliding_windows") or 0),
+                     from_wall=start, to_wall=end, first_fault_wall=0.0, source=f"the calibration {record.get('id')}")
 
 
 # --- reading the workload's files -----------------------------------------------------------------------

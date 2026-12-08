@@ -1,0 +1,225 @@
+"""Attached runs judged against the calibrated normal (specs/011-calibrated-normal): refused before
+anything changes when no calibration fits, a baseline that is not normal never judged (wait,
+measure once more, abort), the verdict against both the own baseline and the calibration, and the
+baseline's background flagged (resilience_tests/control/orchestrator.py)."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from resilience_tests.control.orchestrator import PhaseAbort, TestOrchestrator
+from resilience_tests.control.profile import load_profile
+from resilience_tests.execution.probes import service_load
+from resilience_tests.execution.workload import calibration as cal
+from resilience_tests.execution.workload.driver import MeasuredWindow
+from resilience_tests.observability.event_stream import Event
+
+USED = {"profile": "tpcc", "concurrency": 64, "rate_tps": 1200.0}
+NORMAL = {"60": {"window_s": 60, "high_normal_p99_ms": 95.0, "low_normal_tps": 1150.0, "sliding_windows": 715},
+          "120": {"window_s": 120, "high_normal_p99_ms": 88.0, "low_normal_tps": 1160.0, "sliding_windows": 709}}
+
+
+class StateAdapter:
+    async def state_fingerprint(self):
+        return {"engine": "PostgreSQL 17.11", "settings": {"max_wal_size": "1024"}, "database_bytes": 38e9,
+                "dead_share": 0.01}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    async def machine(node):
+        return {"machine": {"cpus": 8, "mem_kb": 15990000}, "limits": {"MemoryMax": "infinity"}}
+    monkeypatch.setattr(service_load, "machine_fingerprint", machine)
+    profile = load_profile("e2-u22-3")
+    return profile.model_copy(update={"driver_host": profile.driver_host.model_copy(update={"run_dir": str(tmp_path)})})
+
+
+def stored(profile, normal=NORMAL, **over):
+    """A usable calibration of exactly this fake database state."""
+    current = asyncio.run(cal.current_fingerprint(StateAdapter(), profile.nodes[0], USED, {}))
+    record = {"format": cal.FORMAT, "id": "calibration-oltp-common-1", "created_wall": 1.0, "status": "accepted",
+              "span_wall": [__import__("time").time() - 7300, __import__("time").time() - 100],
+              "workload": {"file": "oltp-common.yaml"}, "fingerprint": cal.stored_fingerprint(current),
+              "ranges": {"database_bytes": [37e9, 39e9], "dead_share": [0.005, 0.03]}, "normal": normal,
+              "background": {"per_window": {"120": {"max_checkpoints": 15, "max_autovacuum_workers": 3}},
+                             "other_load_p95_pct": 4.0}}
+    record.update(over)
+    cal.CalibrationStore(profile.driver_host.run_dir).save(record)
+    return record
+
+
+def loader(profile, server_settings=None, duration_s=120):
+    attached = SimpleNamespace(used=USED, info={"id": "oltp-common"}, calibration=None)
+    return SimpleNamespace(attached=attached, adapter=StateAdapter(), node=profile.nodes[0], profile=profile,
+                           scenario=SimpleNamespace(server_settings=server_settings or {},
+                                                    steady_state=SimpleNamespace(duration_s=duration_s)),
+                           facts={}, disclosures=[], calibration=None)
+
+
+def load(o):
+    asyncio.run(TestOrchestrator._load_calibration(o))
+
+
+# --- init: refused before anything changes -------------------------------------------------------------
+
+def test_no_calibration_refuses_with_the_command(env):
+    o = loader(env)
+    with pytest.raises(PhaseAbort, match="no usable calibration.*none was taken.*calibrate --env e2-u22-3"):
+        load(o)
+    assert o.calibration is None and o.attached.calibration is None
+
+
+def test_a_fitting_calibration_is_used_by_every_check(env):
+    record = stored(env)
+    o = loader(env)
+    load(o)
+    assert o.calibration["id"] == record["id"] and o.attached.calibration["id"] == record["id"]
+    assert o.facts["calibration"]["normal"].keys() == {"60", "120"}
+    assert "Judged against the calibration calibration-oltp-common-1" in o.disclosures[0]
+
+
+def test_a_calibration_that_no_longer_fits_is_named(env):
+    stored(env, ranges={"database_bytes": [30e9, 32e9], "dead_share": [0.005, 0.03]})   # the data grew since
+    with pytest.raises(PhaseAbort, match="calibration-oltp-common-1 no longer fits: the database grew"):
+        load(loader(env))
+
+
+def test_a_baseline_length_the_calibration_does_not_serve_is_refused(env):
+    stored(env)
+    with pytest.raises(PhaseAbort, match="does not serve this scenario's 600 s baseline"):
+        load(loader(env, duration_s=600))
+
+
+def test_a_speed_affecting_setting_needs_its_own_calibration(env):
+    stored(env)                                         # the normal one only
+    with pytest.raises(PhaseAbort, match="none was taken for this database state with work_mem=64MB"):
+        load(loader(env, server_settings={"log_lock_waits": "on", "work_mem": "64MB"}))
+    load(loader(env, server_settings={"log_lock_waits": "on", "deadlock_timeout": "1s"}))   # logging only: fine
+
+
+def test_a_run_with_its_own_workload_is_not_calibrated_and_says_so(env):
+    o = loader(env)
+    o.attached = None
+    load(o)
+    assert o.calibration is None and "Not checked against a calibration" in o.disclosures[0]
+
+
+# --- pre_fault: a baseline that is not normal is never judged -----------------------------------------
+
+def window(p99, tps=1180.0):
+    return MeasuredWindow(duration_s=120.0, commits=int(tps * 120), tps=tps, p99_ms=p99, journal_p99_ms=1.0,
+                          errors=0, indeterminate=0)
+
+
+def pre_fault(record, first, again=None, file_limit=3000):
+    calls = {"waited": 0, "measured": 0, "extended": []}
+    o = SimpleNamespace(baseline=first, calibration=record, facts={}, disclosures=[],
+                        scenario=SimpleNamespace(steady_state=SimpleNamespace(duration_s=120, p99_latency_ms_max=file_limit,
+                                                                              replication_lag_s_max=None)),
+                        node=SimpleNamespace(role="standalone"), options=SimpleNamespace(stop_before_fault=True))
+    o._tps_min = lambda: 900.0
+    o._calibration_check = lambda what: TestOrchestrator._calibration_check(o, what)
+    o._extend_phase = lambda seconds, why: calls["extended"].append(why)
+
+    async def wait():
+        calls["waited"] += 1
+
+    async def measure():
+        calls["measured"] += 1
+        o.baseline = again
+    o._await_back_to_normal, o._measure_baseline = wait, measure
+    return o, calls
+
+
+def run_pre_fault(o):
+    return asyncio.run(TestOrchestrator._p_pre_fault(o))
+
+
+def test_a_normal_baseline_goes_on_to_the_fault():
+    o, calls = pre_fault({"id": "c1", "normal": NORMAL}, window(70.0))
+    detail = run_pre_fault(o)
+    assert calls == {"waited": 0, "measured": 0, "extended": []}
+    assert o.facts["baseline_vs_calibration"]["outcome"] == "normal"
+    assert all(v is True for v in detail["steady_state"].values())
+
+
+def test_a_baseline_three_times_normal_is_measured_once_more_then_aborted():
+    o, calls = pre_fault({"id": "c1", "normal": NORMAL}, window(264.0), again=window(264.0))
+    with pytest.raises(PhaseAbort, match="baseline normal against the calibration c1.*above 1.5 x the calibrated high-normal"):
+        run_pre_fault(o)
+    assert calls["waited"] == 1 and calls["measured"] == 1        # once more, never twice
+    assert "measured it again" in o.disclosures[0] and o.facts["baseline_not_normal_first"]["check"]["outcome"] == "not_normal"
+
+
+def test_a_second_baseline_that_is_normal_is_used():
+    o, calls = pre_fault({"id": "c1", "normal": NORMAL}, window(264.0), again=window(70.0))
+    run_pre_fault(o)
+    assert calls["measured"] == 1 and o.baseline.p99_ms == 70.0
+    assert o.facts["baseline_vs_calibration"]["what"] == "baseline, measured again"
+
+
+def test_with_a_calibration_the_files_own_p99_limit_no_longer_decides():
+    o, _ = pre_fault({"id": "c1", "normal": NORMAL}, window(70.0), file_limit=50)        # 70 ms > the file's 50
+    run_pre_fault(o)
+    o, _ = pre_fault({"id": "c1", "normal": NORMAL}, window(2000.0), again=window(2000.0), file_limit=3000)
+    with pytest.raises(PhaseAbort):                                                      # 2000 ms < the file's 3000
+        run_pre_fault(o)
+
+
+def test_without_a_calibration_the_file_limit_still_applies():
+    o, calls = pre_fault(None, window(70.0), file_limit=50)
+    with pytest.raises(PhaseAbort, match="p99_ms <= 50"):
+        run_pre_fault(o)
+    assert calls["measured"] == 0
+
+
+def test_the_rate_floor_still_applies_with_a_calibration():
+    o, _ = pre_fault({"id": "c1", "normal": NORMAL}, window(70.0, tps=850.0), again=window(70.0, tps=850.0))
+    with pytest.raises(PhaseAbort, match="tps >= 900"):
+        run_pre_fault(o)
+
+
+def test_a_missing_p99_is_not_measured_and_never_normal():
+    o, _ = pre_fault({"id": "c1", "normal": NORMAL}, window(None), again=window(None))
+    with pytest.raises(PhaseAbort):
+        run_pre_fault(o)
+    assert o.facts["baseline_vs_calibration"]["outcome"] == "not_measured"
+
+
+# --- the verdict: against both -----------------------------------------------------------------------
+
+def recovery(record, p99):
+    return SimpleNamespace(baseline=window(p99), calibration=record, facts={},
+                           scenario=SimpleNamespace(steady_state=SimpleNamespace(duration_s=120)))
+
+
+def test_recovery_is_judged_against_both_the_baseline_and_the_calibration():
+    o = recovery({"id": "c1", "normal": NORMAL}, 130.0)          # a slow baseline the gate let through
+    b = TestOrchestrator._recovery_baseline(o)
+    assert b.p99_ms == 88.0 and b.tps == 1180.0                   # the calibration's high-normal is stricter
+    assert o.facts["recovery_judged_against"]["source"] == "own baseline and calibration"
+    o = recovery({"id": "c1", "normal": NORMAL}, 40.0)
+    assert TestOrchestrator._recovery_baseline(o).p99_ms == 40.0  # a fast baseline stays the bound
+    o = recovery(None, 130.0)
+    assert TestOrchestrator._recovery_baseline(o).p99_ms == 130.0 and "recovery_judged_against" not in o.facts
+
+
+# --- background flagged, never refused ----------------------------------------------------------------
+
+def test_the_baselines_background_is_flagged_against_the_calibration():
+    events = [Event(10, 1000.0, "db_activity", "sample", {"checkpoints": {"timed": 0, "requested": 0}, "autovacuum_workers": 1}),
+              Event(20, 1060.0, "db_activity", "sample", {"checkpoints": {"timed": 0, "requested": 22}, "autovacuum_workers": 5}),
+              Event(30, 1090.0, "service_load", "sample", {"other_pct": 25.0}),
+              Event(99, 2000.0, "db_activity", "sample", {"checkpoints": {"timed": 0, "requested": 99}, "autovacuum_workers": 9})]
+    record = {"id": "c1", "normal": NORMAL, "background": {"per_window": {"120": {"max_checkpoints": 15, "max_autovacuum_workers": 3}},
+                                                           "other_load_p95_pct": 4.0}}
+    o = SimpleNamespace(calibration=record, stream=SimpleNamespace(events=lambda: events), facts={}, disclosures=[],
+                        windows_ns={"baseline_start": 5, "baseline_end": 50},
+                        scenario=SimpleNamespace(steady_state=SimpleNamespace(duration_s=120)))
+    TestOrchestrator._baseline_background(o)
+    bg = o.facts["baseline_background"]
+    assert bg["checkpoints"] == 22 and bg["autovacuum_workers"] == 5 and bg["other_load_p95_pct"] == 25.0
+    assert len(bg["flags"]) == 3 and all(d.startswith("Baseline flagged (not refused)") for d in o.disclosures)

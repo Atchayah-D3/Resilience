@@ -142,11 +142,14 @@ class CutOff:
 class AttachedWorkload:
     """The running common workload, as the scenario sees it (contract.WorkloadDriverContract)."""
 
-    def __init__(self, folder: Path, stream: EventStream | None) -> None:
+    def __init__(self, folder: Path, stream: EventStream | None, calibration: dict[str, Any] | None = None) -> None:
         """`stream`: the run's event stream the workload's events are copied into (None: health
-        checks only, nothing is copied -- the runner between scenarios)."""
+        checks only, nothing is copied -- the runner between scenarios). `calibration`: the
+        calibrated normal (calibration.py) back to normal is judged against; None: the workload's
+        own reference before its first fault, as before calibrations existed."""
         self.folder = folder
         self.stream = stream
+        self.calibration = calibration
         self.info: dict[str, Any] = st.read_info(folder) or {}
         self.failure: str | None = None
         self.window_t0_ns = 0
@@ -320,10 +323,19 @@ class AttachedWorkload:
         return problems
 
     def recovery(self, now: float | None = None) -> dict[str, Any]:
-        """Back to normal before a baseline (recovered.py): {"needed": False, "why": ...} before any
-        fault ran on the workload; else the check of the last 60 s against the reference, or
-        {"error": ...} when it cannot be judged (never taken as back to normal)."""
+        """Back to normal before a baseline (recovered.py). With a calibration: the last 60 s against
+        the calibrated normal, always -- before any fault too, so the session's first scenario is
+        checked like every other. Without one: {"needed": False, "why": ...} before any fault ran on
+        the workload, else the check against the workload's own reference. {"error": ...} when it
+        cannot be judged (never taken as back to normal)."""
         now = time.time() if now is None else now
+        if self.calibration is not None:
+            try:
+                ref = rec.reference_from_calibration(self.calibration, rec.WINDOW_S)
+                result = rec.check(self.recent_samples(RECOVERY_TAIL_BYTES), ref, now)
+            except (rec.NoReference, ValueError, KeyError) as exc:
+                return {"needed": True, "error": str(exc), "checked_wall": round(now, 3)}
+            return {"needed": True, "checked_wall": round(now, 3), **result}
         marks = st.read_marks(self.folder)
         if rec.first_fault_wall(marks) is None:
             return {"needed": False, "why": "no fault has run on the common workload yet", "checked_wall": round(now, 3)}

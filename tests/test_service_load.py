@@ -1,0 +1,51 @@
+"""The target's CPU split into the database service and everything else
+(resilience_tests/execution/probes/service_load.py)."""
+
+from __future__ import annotations
+
+import pytest
+
+from resilience_tests.execution.probes import service_load as sl
+
+
+def test_proc_stat_busy_steal_and_total():
+    st = sl.parse_proc_stat("cpu  100 10 50 800 20 5 15 40 7 0")
+    assert st == {"busy": 180, "steal": 40, "total": 1040}
+    assert sl.parse_proc_stat("intr 1 2 3") is None
+
+
+def test_the_services_share_and_the_rest_of_the_machine():
+    """8 cores, 10 s: 8000 jiffies at 100/s. The machine was 30% busy; the service used 1.6 core-
+    seconds a second (20% of the machine): other = 10%."""
+    prev = {"stat": {"busy": 0, "steal": 0, "total": 0}, "usage_usec": 0}
+    cur = {"stat": {"busy": 2400, "steal": 80, "total": 8000}, "usage_usec": 16_000_000}
+    load = sl.load_between(prev, cur, clk_tck=100, cpus=8)
+    assert load == {"machine_busy_pct": 30.0, "steal_pct": 1.0, "cpus": 8, "service_pct": 20.0, "other_pct": 10.0}
+
+
+def test_without_the_services_cgroup_only_the_machine_is_reported_never_zero():
+    prev = {"stat": {"busy": 0, "steal": 0, "total": 0}, "usage_usec": None}
+    cur = {"stat": {"busy": 800, "steal": 0, "total": 8000}, "usage_usec": None}
+    load = sl.load_between(prev, cur, clk_tck=100, cpus=8)
+    assert "service_pct" not in load and "other_pct" not in load and load["machine_busy_pct"] == 10.0
+    assert sl.load_between(cur, cur, 100, 8) is None                    # no time passed
+
+
+def test_usage_usec_is_read_from_cpu_stat():
+    assert sl.parse_usage_usec("usage_usec 123456\nuser_usec 100\nsystem_usec 23") == 123456
+    assert sl.parse_usage_usec("nr_periods 0") is None
+
+
+def test_the_machine_fingerprint_parts():
+    text = ("CPUS 8\nMemTotal:       15990000 kB\nCPUQuotaPerSecUSec=infinity\nMemoryMax=infinity\n"
+            "MemoryHigh=infinity\nCPUWeight=[not set]\nIOWeight=[not set]\nOther=x\n")
+    m = sl.parse_machine(text)
+    assert m["cpus"] == 8 and m["mem_kb"] == 15990000
+    assert m["limits"] == {"CPUQuotaPerSecUSec": "infinity", "MemoryMax": "infinity", "MemoryHigh": "infinity",
+                           "CPUWeight": "[not set]", "IOWeight": "[not set]"}
+    assert "systemctl show -p CPUQuotaPerSecUSec" in sl.machine_command("shaktidb-resilience.service")
+
+
+@pytest.mark.parametrize("line", ["", "cpu 1 2 3"])
+def test_a_short_stat_line_is_not_a_reading(line):
+    assert sl.parse_proc_stat(line) is None

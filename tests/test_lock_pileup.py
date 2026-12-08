@@ -601,9 +601,23 @@ def test_every_session_of_scenario_3_and_its_workloads_sets_its_own_idle_timeout
     root = Path(__file__).resolve().parents[1]
     for sid in ("NL-N-I03a", "NL-N-I03b"):
         assert CATALOG.scenarios[sid].workload.session.get("idle_in_transaction_session_timeout") == "0"
-    for name in ("attach-check.yaml", "oltp-common.yaml"):
-        session = yaml.safe_load((root / "workloads" / name).read_text())["workload"]["session"]
-        assert session == CATALOG.scenarios["NL-N-I03a"].workload.session, name
+    session = yaml.safe_load((root / "workloads" / "oltp-common.yaml").read_text())["workload"]["session"]
+    assert session == CATALOG.scenarios["NL-N-I03a"].workload.session
+
+
+def test_scenario_3_attaches_to_the_teams_common_workload():
+    """3a-3d run on workloads/oltp-common.yaml, the one common workload of every internal scenario
+    (R5 decision D1): the attach check (profile, markers, session settings, no history, no groups,
+    the warehouse layout) finds nothing to refuse. Sizes and the rate come from the running workload."""
+    from resilience_tests.execution.workload.attached import AttachedWorkload
+    from resilience_tests.execution.workload.service.config import load_config
+    used = load_config("workloads/oltp-common.yaml").workload.model_dump(mode="json")
+    used["tpcc"].update(warehouses=300, active_warehouses=60)       # as a running workload records them
+    w = AttachedWorkload.__new__(AttachedWorkload)
+    w.info = {"env": "e2-u22-3", "node": "shaktidb-standalone", "settings": {"workload_used": used},
+              "tpcc": {"warehouses": 300, "active_warehouses": 60}}
+    for sid in ("NL-N-I03a", "NL-N-I03b", "NL-N-I03c", "NL-N-I03d"):
+        assert w.match_problems(CATALOG.scenarios[sid].workload, "e2-u22-3", "shaktidb-standalone") == [], sid
 
 
 # --- runs 3b, 3c and 3d after the v2 document -------------------------------------------------

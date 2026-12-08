@@ -15,6 +15,9 @@ from resilience_tests.control.profile import load_profile
 
 REPO = Path(__file__).resolve().parents[1]
 ENV = load_profile("e2-u22-3")
+# the real calibration steps, for the calibration tests below (the `calls` fixture stands in for them)
+REAL_ENSURE, REAL_CHECK = CommonWorkload.ensure_calibration, CommonWorkload.check_calibration
+STAND_IN = {"id": "calibration-stand-in", "status": "accepted"}
 
 
 @pytest.fixture
@@ -41,11 +44,14 @@ def calls(monkeypatch, tmp_path):
         "profile": "tpcc", "concurrency": 64, "rate_tps": 60.0, "tpcc": {"warehouses": 283}}}})
     monkeypatch.setattr(cw, "wait_for_health", lambda w, t: log.append(("health",)) or [])
     monkeypatch.setattr(cw.time, "sleep", lambda s: log.append(("cooldown", s)))
+    # a calibration that fits (the calibration's own steps are tested below)
+    monkeypatch.setattr(CommonWorkload, "ensure_calibration", lambda self: setattr(self, "calibration", STAND_IN))
+    monkeypatch.setattr(CommonWorkload, "check_calibration", lambda self, sid: [])
     return log
 
 
 def workload(**kw):
-    return CommonWorkload(ENV, ENV.nodes[0], config_path="workloads/attach-check.yaml", say=lambda *a: None, **kw)
+    return CommonWorkload(ENV, ENV.nodes[0], config_path="workloads/oltp-common.yaml", say=lambda *a: None, **kw)
 
 
 def test_started_once_checked_before_each_scenario_and_stopped_once(calls):
@@ -53,7 +59,7 @@ def test_started_once_checked_before_each_scenario_and_stopped_once(calls):
     w.start()
     assert w.before_scenario("NL-N-I03a") == [] and w.before_scenario("NL-N-I03b") == []
     w.stop()
-    assert calls == [("start", "workloads/attach-check.yaml"), ("wait_until_running",),
+    assert calls == [("start", "workloads/oltp-common.yaml"), ("wait_until_running",),
                      ("health",), ("cooldown", 60), ("health",), ("stop", "pytest session")]
     s = w.summary()
     assert s["profile"] == "tpcc" and s["clerks"] == 64 and s["state"] == "stopped" and s["end_checks"]["rpo_txn"] == 0
@@ -99,7 +105,7 @@ def test_one_pytest_session_runs_the_scenarios_in_order_on_one_workload_and_writ
     pytester.chdir()
     result = pytester.runpytest_inprocess(
         str(REPO / "resilience_tests" / "test_scenarios.py"), "--rootdir", str(REPO), "-p", "no:cacheprovider",
-        "--env", "e2-u22-3", "--common-workload", "workloads/attach-check.yaml", "--cooldown", "5",
+        "--env", "e2-u22-3", "--common-workload", "workloads/oltp-common.yaml", "--cooldown", "5",
         "--scenario", "NL-N-I03b", "--scenario", "NL-N-I03a", "-q")
     result.assert_outcomes(passed=2)
     assert ran == [("NL-N-I03b", True), ("NL-N-I03a", True)]                 # in the order given, attached
@@ -108,3 +114,116 @@ def test_one_pytest_session_runs_the_scenarios_in_order_on_one_workload_and_writ
     index = next(Path(pytester.path).glob("reports/*/index.html")).read_text()
     assert "Common workload (one for the whole session)" in index and "283 warehouses" in index
     assert "the whole session in Grafana" in index and "NL-N-I03a" in index and "NL-N-I03b" in index
+
+
+# --- calibrated normal in the session (specs/011-calibrated-normal) ----------------------------------------
+
+from resilience_tests.execution.workload import calibration as cal   # noqa: E402
+
+NORMAL = {"60": {"window_s": 60, "high_normal_p99_ms": 95.0, "low_normal_tps": 1150.0}}
+
+
+def fp(**over):
+    f = {"engine": "PostgreSQL 17.11", "settings": {"max_wal_size": "1024"}, "machine": {"cpus": 8, "mem_kb": 1},
+         "limits": {}, "workload": {"used": {"rate_tps": 1200}}, "run_settings": {}}
+    f.update(over)
+    f["static_hash"] = cal.static_hash(f)
+    return {**f, "database_bytes": 38e9, "dead_share": 0.01}
+
+
+def record(rid="calibration-a-1", status="accepted", database_bytes=(37e9, 39e9)):
+    import time as _t
+    return {"format": cal.FORMAT, "id": rid, "created_wall": _t.time(), "status": status, "reasons": [],
+            "span_wall": [_t.time() - 7200, _t.time() - 60], "workload": {"file": "oltp-common.yaml"},
+            "fingerprint": cal.stored_fingerprint(fp()), "normal": NORMAL,
+            "ranges": {"database_bytes": list(database_bytes), "dead_share": [0.005, 0.03]}}
+
+
+@pytest.fixture
+def session(calls, monkeypatch, tmp_path):
+    monkeypatch.setattr(CommonWorkload, "ensure_calibration", REAL_ENSURE)
+    monkeypatch.setattr(CommonWorkload, "check_calibration", REAL_CHECK)
+    env = ENV.model_copy(update={"driver_host": ENV.driver_host.model_copy(update={"run_dir": str(tmp_path / "runs")})})
+    state = {"current": fp(), "made": [], "outstanding": []}
+
+    def make(**kw):
+        def calibrate(why):
+            r = record(rid=f"calibration-made-{len(state['made']) + 1}", database_bytes=(37e9, 45e9))
+            state["made"].append(why)
+            cal.CalibrationStore(env.driver_host.run_dir).save(r)
+            return r
+        return CommonWorkload(env, env.nodes[0], config_path="workloads/oltp-common.yaml", say=lambda *a: None,
+                              fingerprint_fn=lambda: state["current"], calibrate_fn=calibrate,
+                              outstanding_fn=lambda: state["outstanding"], **kw)
+    return env, state, make
+
+
+def test_a_stored_fitting_calibration_is_used_and_listed(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make()
+    w.start()
+    assert w.calibration["id"] == "calibration-a-1" and w.refusal is None and state["made"] == []
+    assert w.before_scenario("NL-N-I03a") == []
+    assert w.summary()["calibrations"][0]["id"] == "calibration-a-1"
+
+
+def test_no_calibration_and_no_option_fails_the_first_scenario_with_the_command(session):
+    env, state, make = session
+    w = make()
+    w.start()
+    problems = w.before_scenario("NL-N-I03a")
+    assert problems and "no usable calibration" in problems[0] and "calibrate --env e2-u22-3" in problems[0]
+    assert w.unhealthy.startswith("not run before NL-N-I03a: no usable calibration") and state["made"] == []
+
+
+def test_no_calibration_with_the_option_calibrates_first_then_runs(session):
+    env, state, make = session
+    w = make(calibrate_if_needed=True)
+    w.start()
+    assert state["made"] == ["at session start: none was taken for this database state"]
+    assert w.calibration["id"] == "calibration-made-1" and w.before_scenario("NL-N-I03a") == []
+
+
+def test_grown_data_is_re_calibrated_only_under_the_guards(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make(calibrate_if_needed=True)
+    w.start()
+    state["current"] = {**fp(), "database_bytes": 41e9}             # grew past 39 GB during the session
+    state["outstanding"] = ["an injection"]
+    assert "outstanding change" in w.before_scenario("NL-N-I03b")[0]  # a dirty target: never measured
+    assert state["made"] == []
+    state["outstanding"] = []                                        # the target is clean again
+    assert w.before_scenario("NL-N-I03c") == []
+    assert state["made"] == ["before NL-N-I03c: the database grew to 41.00 GB, past the calibrated range 37.00-39.00 GB"]
+    assert w.calibration["id"] == "calibration-made-1"
+    assert [c["id"] for c in w.summary()["calibrations"]] == ["calibration-a-1", "calibration-made-1"]
+
+
+def test_grown_data_without_the_option_stops_with_the_command(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make()
+    w.start()
+    state["current"] = {**fp(), "database_bytes": 41e9}
+    assert "no usable calibration" in w.before_scenario("NL-N-I03b")[0] and state["made"] == []
+
+
+def test_an_unexpected_change_stops_the_session_naming_it_and_is_never_re_calibrated(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make(calibrate_if_needed=True)
+    w.start()
+    state["current"] = fp(settings={"max_wal_size": "4096"})          # someone changed the server's settings
+    problems = w.before_scenario("NL-N-I03b")
+    assert "changed during the session" in problems[0] and "max_wal_size '1024' -> '4096'" in problems[0]
+    assert state["made"] == [] and "not healthy before NL-N-I03b" in w.unhealthy
+
+
+def test_a_calibration_made_at_start_that_is_refused_is_never_used(session, monkeypatch):
+    env, state, make = session
+    w = make(calibrate_if_needed=True)
+    w.calibrate_fn = lambda why: {"id": "calibration-bad", "status": "refused", "reasons": ["did not keep up"]}
+    w.start()
+    assert w.calibration is None and "is refused and cannot be used: did not keep up" in w.refusal
