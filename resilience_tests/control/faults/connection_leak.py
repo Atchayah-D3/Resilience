@@ -81,6 +81,14 @@ ROLE_KEYS = ("role_exists", "role_can_login", "role_superuser", "role_connection
 IDLE_STATES = ("idle", "idle in transaction")
 
 
+def round_up(value: float, digits: int = 4) -> float:
+    """`value` rounded UP at `digits` decimals, for a measure judged against an upper limit (<=): rounding
+    to the nearest could turn a value just over its limit into one exactly on it -- a false pass. The
+    tiny allowance keeps a value already exact at `digits` (2.0 from float arithmetic) where it is."""
+    scale = 10 ** digits
+    return math.ceil(value * scale - 1e-9) / scale
+
+
 # --- pure helpers ---------------------------------------------------------------------------------
 
 def leak_timeout_s(observed: dict[str, Any] | None) -> float | None:
@@ -547,7 +555,7 @@ class ConnectionLeakFault(HeldFault):
             return {**self._not("probe_refusals", why), **self._not("probe_connect_max_s", why),
                     **self._not("probe_connect_p99_ratio", why)}
         out: dict[str, Any] = {"probe_refusals": sum(1 for p in after if not p.get("ok")),
-                               "probe_connect_max_s": round(max(float(p.get("connect_s") or 0) for p in after), 4)}
+                               "probe_connect_max_s": round_up(max(float(p.get("connect_s") or 0) for p in after))}
         ok_after = [float(p["connect_s"]) for p in after if p.get("ok")]
         base_p99, after_p99 = p99(base), p99(ok_after)
         if len(base) < PROBE_BASELINE_MIN or not base_p99:
@@ -556,8 +564,8 @@ class ConnectionLeakFault(HeldFault):
         elif after_p99 is None:
             out.update(self._not("probe_connect_p99_ratio", "no probe connection succeeded after the fault started"))
         else:
-            self.ctx.facts["leak_probe"].update(baseline_p99_s=round(base_p99, 4), after_p99_s=round(after_p99, 4))
-            out["probe_connect_p99_ratio"] = round(after_p99 / base_p99, 4)
+            self.ctx.facts["leak_probe"].update(baseline_p99_s=round(base_p99, 6), after_p99_s=round(after_p99, 6))
+            out["probe_connect_p99_ratio"] = round_up(after_p99 / base_p99)
         return out
 
     async def _leaked(self, state: dict[str, Any], events: list[Any]) -> dict[str, Any]:

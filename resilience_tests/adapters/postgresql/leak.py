@@ -223,12 +223,12 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
             conn = await self._connect(endpoint=self.node.db, timeout_s=CONNECT_TIMEOUT_S,
                                        server_settings={"application_name": PROBE_APPLICATION_NAME})
         except asyncpg.PostgresError as exc:
-            return {"ok": False, "connect_s": round(time.monotonic() - t, 4), "sqlstate": exc.sqlstate,
+            return {"ok": False, "connect_s": round(time.monotonic() - t, 6), "sqlstate": exc.sqlstate,
                     "error": str(exc)[:200], "refusal": refusal_kind(exc.sqlstate, str(exc))}
         except Exception as exc:  # noqa: BLE001 -- a hang or a broken network: not connected
-            return {"ok": False, "connect_s": round(time.monotonic() - t, 4), "sqlstate": None,
+            return {"ok": False, "connect_s": round(time.monotonic() - t, 6), "sqlstate": None,
                     "error": f"{type(exc).__name__}: {exc}"[:200], "refusal": "other"}
-        connect_s = round(time.monotonic() - t, 4)
+        connect_s = round(time.monotonic() - t, 6)   # to the microsecond: ~10 ms logins, judged as a ratio
         try:
             await conn.fetchval("SELECT 1", timeout=5.0)
         finally:

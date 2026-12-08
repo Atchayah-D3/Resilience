@@ -557,3 +557,44 @@ def test_a_refused_probe_is_recorded_as_an_event_not_lost():
     asyncio.run(go(stream))
     assert stream.events and stream.events[0][:2] == ("connection_leak", "probe")
     assert stream.events[0][2]["refusal"] == "server_full"
+
+
+def test_a_probe_figure_just_over_its_limit_is_never_rounded_onto_it(tmp_path):
+    """Was (NL-N-I02d, 7 Dec): login times stored to 0.1 ms and the ratio rounded to the nearest 4th
+    decimal came out exactly 2.0 on its limit (<= 2.0); rounding to the nearest can turn 2.00004 into
+    2.0, a false pass. The judged probe figures are rounded up."""
+    f = prepared(behaviour(tmp_path))
+    out = f._probe(probe_events(slow_s=0.0200001))            # ratio 2.00001, slowest login 0.0200001 s
+    assert out["probe_connect_p99_ratio"] == 2.0001 > 2.0
+    assert out["probe_connect_max_s"] == 0.0201
+    out = f._probe(probe_events(slow_s=1.00001))
+    assert out["probe_connect_max_s"] == 1.0001 > 1.0
+
+
+def test_round_up_keeps_exact_values_and_never_rounds_down():
+    from resilience_tests.control.faults.connection_leak import round_up
+    assert round_up(2.0) == 2.0 and round_up(0.02) == 0.02 and round_up(0.02 / 0.01) == 2.0
+    assert round_up(1.92231) == 1.9224 and round_up(2.00004) == 2.0001
+
+
+def test_the_probe_stores_its_login_time_to_the_microsecond(monkeypatch):
+    """The other module's login (~10 ms) is judged as a ratio of two p99s: 0.1 ms steps were 1% of it."""
+    from resilience_tests.adapters.postgresql import leak as leak_mod
+
+    class Conn:
+        async def fetchval(self, *a, **k):
+            return 1
+
+        async def close(self):
+            pass
+
+    class Probe(leak_mod.LeakMixin):
+        node = SimpleNamespace(db=None)
+
+        async def _connect(self, **kwargs):
+            return Conn()
+
+    clock = iter([100.0, 100.0123456])          # only the probe's own clock, not asyncio's
+    monkeypatch.setattr(leak_mod, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    out = asyncio.run(Probe().probe_connect())
+    assert out == {"ok": True, "connect_s": 0.012346}
