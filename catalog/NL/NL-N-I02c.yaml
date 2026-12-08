@@ -5,9 +5,11 @@
 # The leak login fills its CONNECTION LIMIT (one connection every 2 s, within the first minute), then
 # tries to log in again and again at three rates -- 25%, 50% and 100% of the highest rate the harness
 # host can make with its own CPU below 80% (the pilot: python -m resilience_tests.control.leak_pilot
-# --env <profile>) -- 3 minutes each. The server checks the password BEFORE the role's limit, so every
-# refusal costs it a process start and a password check; a login being refused also holds a slot
-# while that happens, so the attempts in flight are capped at the free slots minus 2. The leak must
+# --env <profile>, with the common workload running) -- 3 minutes each. The server checks the password
+# BEFORE the role's limit, so every refusal costs it a process start and a password check; a login
+# being refused also holds a slot while that happens, so the attempts in flight are capped at the free
+# slots minus 2. The 100% rate is the pilot's best step with at most that many in flight, so a level is
+# never set by more attempts at once than this run may have. The leak must
 # stay contained (never above its limit, every refusal the role's own within 1 s), the other module
 # must always connect, and the customers must keep at least 70% of their TPS and at most 2x their p99
 # at every level. The target's extra CPU per 1,000 refusals is recorded (no published figure exists).

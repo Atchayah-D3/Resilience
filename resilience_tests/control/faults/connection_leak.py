@@ -43,6 +43,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -198,6 +199,15 @@ def pilot_rate(results: list[dict[str, Any]], cpu_max_pct: float = PILOT_CPU_MAX
     return max(ok, key=lambda r: r["rate_per_s"]) if ok else None
 
 
+def pilot_rate_within(pilot: Mapping[str, Any], cap: int,
+                      cpu_max_pct: float = PILOT_CPU_MAX_PCT) -> dict[str, Any] | None:
+    """The storm's 100% level: the pilot's best step with at most `cap` attempts in flight -- the most
+    this run's storm may have at once. The pilot can have more slots free (the run's own probers and
+    samplers are not connected then), and a level set by a step the run cannot copy would fail the
+    run's attempt rate on the harness's account, not the database's. None when no step fits."""
+    return pilot_rate([s for s in pilot.get("steps") or [] if int(s.get("in_flight") or 0) <= cap], cpu_max_pct)
+
+
 def read_json(path: Path) -> dict[str, Any]:
     try:
         return json.loads(path.read_text())
@@ -275,6 +285,7 @@ class ConnectionLeakFault(HeldFault):
         self._observed: dict[str, Any] | None = None
         self._baseline_ns: dict[str, int] = {}
         self._pilot: dict[str, Any] | None = None
+        self._storm_max: dict[str, Any] | None = None   # the pilot step the storm's levels are shares of
         self._levels: list[dict[str, Any]] = []           # storm: one per level, with its load window
 
     @property
@@ -423,14 +434,14 @@ class ConnectionLeakFault(HeldFault):
         """The storm: the limit fills, then each level for storm_level_s with its own load window; then
         the release (T1), as every held fault."""
         ctx, plan = self.ctx, self.plan
-        assert self._pilot is not None    # before_inject refused otherwise
+        assert self._storm_max is not None    # after_inject refused otherwise
         window: dict[str, Any] = {"planned_s": plan.storm_duration_s(), "start_wall_s": time.time(),
                                   "start_mono_ns": time.monotonic_ns()}
         ctx.facts["hold"] = window
         ctx.emit("hold_start", planned_s=window["planned_s"])
         await asyncio.sleep(plan.storm_fill_s)
         for i, share in enumerate(plan.storm_levels):
-            rate = round(share * float(self._pilot["max_rate_per_s"]), 3)
+            rate = round(share * float(self._storm_max["rate_per_s"]), 3)
             await ctx.adapter.set_storm_rate(rate, i)
             ctx.open_load_window()
             start = time.monotonic_ns()
@@ -473,10 +484,21 @@ class ConnectionLeakFault(HeldFault):
                      "first), so a locked warehouse's clerk that waits longer sees a time-out; their wait is judged by "
                      "when they resume (w_clerks_resumed).")
         if plan.mode == "storm":
-            pilot = self._pilot or {}
-            d.append(f"Storm: levels {list(plan.storm_levels)} of the pilot's {pilot.get('max_rate_per_s')} logins/s "
-                     f"(harness CPU {pilot.get('cpu_busy_pct')}%), {plan.storm_level_s:g} s each after "
-                     f"{plan.storm_fill_s:g} s to fill the limit; at most {detail.get('in_flight_cap')} attempts in flight.")
+            pilot, cap = self._pilot or {}, int(detail.get("in_flight_cap") or 0)
+            best = pilot_rate_within(pilot, cap)
+            if best is None:
+                raise PhaseAbort(f"invalid run: the storm may have at most {cap} attempts in flight, and the pilot has "
+                                 f"no usable step with that few (pilot steps: {[s.get('in_flight') for s in pilot.get('steps') or []]})")
+            self._storm_max = {"rate_per_s": float(best["rate_per_s"]), "in_flight": best["in_flight"],
+                               "cpu_busy_pct": best.get("cpu_busy_pct"), "run_cap": cap,
+                               "pilot_max_rate_per_s": pilot.get("max_rate_per_s"),
+                               "pilot_in_flight": pilot.get("in_flight")}
+            self.ctx.facts["storm_max"] = self._storm_max
+            d.append(f"Storm: levels {list(plan.storm_levels)} of {best['rate_per_s']} logins/s, the pilot's rate with "
+                     f"{best['in_flight']} attempts in flight (harness CPU {best.get('cpu_busy_pct')}%), as this run may "
+                     f"have at most {cap} in flight (the pilot's best: {pilot.get('max_rate_per_s')} logins/s with "
+                     f"{pilot.get('in_flight')}); {plan.storm_level_s:g} s each after {plan.storm_fill_s:g} s to fill "
+                     "the limit.")
         d.append(f"Back to normal (rto_to_slo_s): TPS >= {NORMAL_TPS_FRACTION:.0%} of the baseline and p99 <= "
                  f"{rto_decomposer.SLO_P99_MULTIPLIER:g}x for {rto_decomposer.SLO_SUSTAIN_S:g} s straight, counted from "
                  "the moment the leak was ended. Every threshold of this scenario is NEEDS SIGN-OFF (not a Framework row).")
@@ -837,7 +859,7 @@ class ConnectionLeakFault(HeldFault):
                          f"others vs control {m.get('other_clerks_rate_vs_control')}"
                          + (f"; control stored {m.get('control_rate_recorded')}" if "control_rate_recorded" in m else ""))
         for lv in facts.get("storm_levels") or []:
-            lines.append(f"  storm level {lv['level']} ({lv['share']:g} x pilot = {lv['rate_target']}/s): reached "
+            lines.append(f"  storm level {lv['level']} ({lv['share']:g} x the 100% rate = {lv['rate_target']}/s): reached "
                          f"{lv['rate_reached']}, refused {lv['refused']}, customers TPS ratio {lv['tps_ratio']} p99 ratio "
                          f"{lv['p99_ratio']}, target CPU {lv['target_cpu_busy_pct']}%, CPU s per 1,000 refusals "
                          f"{lv['cpu_s_per_1000']}")

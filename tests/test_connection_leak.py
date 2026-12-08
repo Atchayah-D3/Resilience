@@ -19,8 +19,8 @@ from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.control.faults.base import PhaseAbort
 from resilience_tests.control.faults.connection_leak import (CONTROL_FILE, PILOT_FILE, ConnectionLeakFault,
                                                              culprit_visible, journal_index, leak_timeout_s,
-                                                             pilot_rate, refusals, resumed_after_s, slot_figures,
-                                                             storm_refusals, warehouse_rates)
+                                                             pilot_rate, pilot_rate_within, refusals, resumed_after_s,
+                                                             slot_figures, storm_refusals, warehouse_rates)
 from resilience_tests.execution.injectors.connection_leak import (choose_warehouse, confirm_leak, free_after_leak,
                                                                  storm_cap)
 
@@ -208,6 +208,24 @@ def test_the_pilot_keeps_the_fastest_rate_below_80_percent_cpu_with_only_right_r
     assert pilot_rate([{"in_flight": 1, "rate_per_s": 10, "cpu_busy_pct": 95, "wrong": 0}]) is None
 
 
+# the 8 Dec 2026 pilot on e2-u22-3: the best rate needed 8 attempts in flight
+PILOT_8_DEC = {"max_rate_per_s": 459.53, "in_flight": 8, "cpu_busy_pct": 42.7, "steps": [
+    {"in_flight": n, "rate_per_s": r, "cpu_busy_pct": c, "wrong": 0} for n, r, c in
+    [(1, 182.62, 32.6), (2, 325.37, 38.3), (3, 386.3, 39.7), (4, 401.43, 41.4), (5, 424.54, 41.4),
+     (6, 437.49, 42.1), (7, 449.68, 44.4), (8, 459.53, 42.7)]]}
+
+
+def test_the_storms_100_percent_is_the_pilots_rate_with_no_more_in_flight_than_the_run_may_have():
+    assert pilot_rate_within(PILOT_8_DEC, 5)["rate_per_s"] == 424.54
+    assert pilot_rate_within(PILOT_8_DEC, 4)["rate_per_s"] == 401.43
+    assert pilot_rate_within(PILOT_8_DEC, 8)["rate_per_s"] == 459.53
+    assert pilot_rate_within(PILOT_8_DEC, 30)["rate_per_s"] == 459.53     # more room than the pilot had
+    assert pilot_rate_within(PILOT_8_DEC, 0) is None
+    busy = {"steps": [{"in_flight": 1, "rate_per_s": 100, "cpu_busy_pct": 30, "wrong": 0},
+                      {"in_flight": 2, "rate_per_s": 180, "cpu_busy_pct": 90, "wrong": 0}]}
+    assert pilot_rate_within(busy, 2)["rate_per_s"] == 100                  # the 80% CPU rule still applies
+
+
 # --- journals: the clerks per warehouse ---------------------------------------------------------------
 
 LEAK_WALL = 1_000.0
@@ -378,6 +396,49 @@ def test_the_storm_needs_its_pilot(tmp_path):
     (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {"max_rate_per_s": 120}}))
     asyncio.run(f.before_inject())
     assert f._pilot["max_rate_per_s"] == 120
+
+
+def storm_ready(tmp_path: Path, pilot: dict[str, Any] = PILOT_8_DEC) -> ConnectionLeakFault:
+    f = behaviour(tmp_path, "storm", StormAdapter(), storm_fill_s=0.01, storm_level_s=0.01)
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": pilot}))
+    asyncio.run(f.before_inject())
+    return f
+
+
+class StormAdapter(Adapter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rates: list[float] = []
+
+    async def set_storm_rate(self, rate: float, level: int) -> None:
+        self.rates.append(rate)
+
+
+def test_the_storm_levels_are_shares_of_the_pilots_rate_at_the_runs_own_cap(tmp_path):
+    f = storm_ready(tmp_path)
+    asyncio.run(f.after_inject({"in_flight_cap": 5, "login": "leaky_role", "application_name": "resilience-leak"}))
+    assert f.ctx.facts["storm_max"]["rate_per_s"] == 424.54 and f.ctx.facts["storm_max"]["run_cap"] == 5
+    assert "the pilot's rate with 5 attempts in flight" in f.ctx.disclosures[-2]
+    window = SimpleNamespace(tps=1490.0, p99_ms=10.0)
+    f.ctx.open_load_window = lambda: None
+    f.ctx.close_load_window = lambda: window
+    f.ctx.emit = lambda *a, **k: None
+    f.ctx.set_t1 = lambda ns: setattr(f.ctx, "t1_ns", ns)
+    f.ctx.mark_fault_reverted = lambda entry, released: None
+
+    async def revert_fault():
+        return None, True
+    f.ctx.revert_fault = revert_fault
+    asyncio.run(f.hold_and_release())
+    # 25%, 50%, 100% of 424.54 (5 in flight), never of the pilot's 459.53 (8 in flight); then 0
+    assert f.ctx.adapter.rates == [106.135, 212.27, 424.54, 0.0]
+
+
+def test_a_cap_below_every_pilot_step_makes_the_storm_invalid(tmp_path):
+    f = storm_ready(tmp_path, {"max_rate_per_s": 300.0, "in_flight": 3,
+                               "steps": [{"in_flight": 3, "rate_per_s": 300.0, "cpu_busy_pct": 40, "wrong": 0}]})
+    with pytest.raises(PhaseAbort, match="at most 2 attempts in flight, and the pilot has no usable step"):
+        asyncio.run(f.after_inject({"in_flight_cap": 2, "login": "leaky_role", "application_name": "resilience-leak"}))
 
 
 def ev(source: str, kind: str, t_s: float, **data: Any) -> Any:

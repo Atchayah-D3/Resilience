@@ -223,7 +223,9 @@ def test_a_superuser_leak_login_makes_the_run_invalid_at_init(leak_env):
 
 def storm(leak_env) -> dict[str, Any]:
     (leak_env.driver_host.run_dir and open(f"{leak_env.driver_host.run_dir}/{behaviour_mod.PILOT_FILE}", "w")).write(
-        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "cpu_busy_pct": 50}}))
+        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 2, "cpu_busy_pct": 50, "steps": [
+            {"in_flight": 1, "rate_per_s": 25.0, "cpu_busy_pct": 40, "wrong": 0},
+            {"in_flight": 2, "rate_per_s": 40.0, "cpu_busy_pct": 50, "wrong": 0}]}}))
     return run(leak_env, short("NL-N-I02c", storm_fill_s=1.0, storm_level_s=2.0))
 
 

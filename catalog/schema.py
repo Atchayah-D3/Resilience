@@ -419,7 +419,8 @@ class ConnectionLeak(_Model):
     of the district rows of one warehouse (`active`: one the clerks use; `unused`: one no clerk uses,
     the control run) and send nothing more; the database's idle-in-transaction timeout should end
     them; fault.duration is the harness's cap. `storm` (2c): the limit filled over `storm_fill_s`, then
-    login attempts at each of `storm_levels` x the pilot's maximum rate, `storm_level_s` each.
+    login attempts at each of `storm_levels` x the pilot's best rate with at most the run's own attempts in
+    flight, `storm_level_s` each.
 
     `free_slots_min`: free connection slots required before the fault once the leak's limit and the
     probe are counted (fewer: the run is invalid). `wait_grace_s`: allowed beyond the timeout for the
