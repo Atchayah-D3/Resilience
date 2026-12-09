@@ -12,9 +12,15 @@ bar. A length is served only when the measured span holds MIN_SEPARATE_WINDOWS s
 it. A calibration is stored with a fingerprint of the database state it describes and is used only
 while that state still holds (fit()): a static difference (engine, settings, machine, limits,
 workload behaviour) is unexpected; age and data growth are expected; a dead-row backlog is its own
-case. Checks compare with the Framework §6.2 multiples applied to the calibrated normal:
+case. The checks compare with it in two ways:
 
-  normal   p99 <= P99_FACTOR x high-normal  and  TPS >= TPS_SHARE x low-normal
+  baseline check   p99 <= high-normal and TPS >= low-normal (BASELINE_P99_FACTOR, BASELINE_TPS_SHARE):
+                   the baseline must lie inside the edge of normal itself -- high-normal and low-normal
+                   already ARE that edge (the 95th / 5th percentile of normal windows), so a second
+                   tolerance on top would count it twice. A healthy baseline is outside about 5% of
+                   the time; it is then measured once more, so both fail about 0.25% of the time.
+  back to normal   (the wait before a baseline, the health check, the verdict) p99 <= 1.5x and
+                   TPS >= 80% -- the Framework §6.2 rule (recovered.py, effective_baseline).
 
 This module is engine-agnostic: the database's own figures come through the adapter
 (state_fingerprint) and the machine's through the OS probe (service_load).
@@ -49,6 +55,8 @@ DATA_LOWER_SLACK = 0.05            # the database may be this much smaller than 
 BACKLOG_FACTOR = 1.5               # a dead-row share above max(this x the highest seen, ...
 BACKLOG_POINTS = 0.02              # ... the highest seen + this) is a backlog, not steady state
 OTHER_LOAD_FLAG_POINTS = 10.0      # other load this many points above the calibration's 95th percentile: flagged
+BASELINE_P99_FACTOR = 1.0          # baseline p99 <= this x high-normal (the edge of normal; no second tolerance)
+BASELINE_TPS_SHARE = 1.0           # baseline TPS >= this x low-normal
 # Server settings that only change what the server logs: a scenario setting them reuses the normal
 # calibration; any other setting is speed-affecting and needs a calibration taken with it.
 LOGGING_ONLY_SETTINGS = frozenset({
@@ -61,6 +69,8 @@ CALIBRATIONS_DIR = "calibrations"
 USABLE = frozenset({"accepted", "approved"})
 STATIC_PARTS = ("engine", "settings", "machine", "limits", "workload", "run_settings")
 CITATION = "Framework §6.2 multiples (p99 <= 1.5x, TPS >= 80%) applied to the calibrated normal"
+BASELINE_RULE = ("inside the calibrated edge of normal: p99 <= high-normal and TPS >= low-normal for the same "
+                 "window length (NEEDS SIGN-OFF; measured once more before an abort)")
 
 
 class NoCalibration(RuntimeError):
@@ -488,25 +498,26 @@ def normal_for(record: Mapping[str, Any], window_s: float) -> dict[str, Any] | N
 
 def check_window(record: Mapping[str, Any], window_s: float, p99_ms: float | None, tps: float | None,
                  what: str) -> dict[str, Any]:
-    """One comparison with the calibrated normal for this window length; not_measured (which
-    fails) when the record does not serve the length or a value is missing."""
+    """The baseline check: one window compared with the calibrated edge of normal for its length
+    (BASELINE_RULE); not_measured (which fails) when the record does not serve the length or a
+    value is missing."""
     out: dict[str, Any] = {"what": what, "calibration_id": record.get("id"), "window_s": window_s,
-                           "p99_ms": p99_ms, "tps": tps, "rule": CITATION, "problems": []}
+                           "p99_ms": p99_ms, "tps": tps, "rule": BASELINE_RULE, "problems": []}
     normal = normal_for(record, window_s)
     if normal is None:
         out.update(outcome="not_measured", problems=[f"the calibration does not serve {window_s:g} s windows"])
         return out
-    out["p99_bound_ms"] = round(P99_FACTOR * normal["high_normal_p99_ms"], 3)
-    out["tps_min"] = round(TPS_SHARE * normal["low_normal_tps"], 3)
+    out["p99_bound_ms"] = round(BASELINE_P99_FACTOR * normal["high_normal_p99_ms"], 3)
+    out["tps_min"] = round(BASELINE_TPS_SHARE * normal["low_normal_tps"], 3)
     if p99_ms is None or tps is None:
         out.update(outcome="not_measured", problems=["no p99 or TPS for the window"])
         return out
     if p99_ms > out["p99_bound_ms"]:
-        out["problems"].append(f"p99 {p99_ms:.1f} ms above {P99_FACTOR:g} x the calibrated high-normal "
-                               f"{normal['high_normal_p99_ms']:.1f} ms = {out['p99_bound_ms']:.1f} ms")
+        out["problems"].append(f"p99 {p99_ms:.1f} ms above the calibrated high-normal {out['p99_bound_ms']:.1f} ms "
+                               f"for {float(window_s):g} s windows (the edge of normal)")
     if tps < out["tps_min"]:
-        out["problems"].append(f"{tps:.0f} TPS under {TPS_SHARE:.0%} of the calibrated low-normal "
-                               f"{normal['low_normal_tps']:.0f} TPS = {out['tps_min']:.0f}")
+        out["problems"].append(f"{tps:.0f} TPS under the calibrated low-normal {out['tps_min']:.0f} TPS "
+                               f"for {float(window_s):g} s windows (the edge of normal)")
     out["outcome"] = "not_normal" if out["problems"] else "normal"
     return out
 

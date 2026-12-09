@@ -72,6 +72,8 @@ fails for the reason under test). Tests come before the code they cover within e
 - [X] T027 Refuse a calibration while a scenario runs on the workload (an open run_start) or when any scenario mark falls inside its span, instead of relying on the acceptance check (`calibration.scenario_problems`, `control/calibrate.py`)
 - [X] T028 Record the lab change `max_wal_size` 1GB → 8GB (D3) in `docs/infra-requirements.md`; ignore `reports/gate.txt` and `reports/runs/` in `.gitignore`
 
+- [X] T029 Baseline check against the edge of normal itself: p99 ≤ high-normal, TPS ≥ low-normal (`BASELINE_P99_FACTOR`, `BASELINE_TPS_SHARE` = 1.0, NEEDS SIGN-OFF), replacing 1.5× / 80% which counted the tolerance twice (3a on 9 Dec: bound 177.9 ms → 118.6 ms, 1,510 → 1,888 TPS); the wait, the health check and the verdict keep the Framework §6.2 multiples (`resilience_tests/execution/workload/calibration.py`, tests)
+
 ## Dependencies
 
 - Phase 2 blocks everything. US1 (T010-T011) and US2 (T012-T015) can proceed in parallel after it;

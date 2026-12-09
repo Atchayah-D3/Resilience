@@ -148,7 +148,7 @@ def test_a_normal_baseline_goes_on_to_the_fault():
 
 def test_a_baseline_three_times_normal_is_measured_once_more_then_aborted():
     o, calls = pre_fault({"id": "c1", "normal": NORMAL}, window(264.0), again=window(264.0))
-    with pytest.raises(PhaseAbort, match="baseline normal against the calibration c1.*above 1.5 x the calibrated high-normal"):
+    with pytest.raises(PhaseAbort, match="baseline normal against the calibration c1.*above the calibrated high-normal 88.0 ms"):
         run_pre_fault(o)
     assert calls["waited"] == 1 and calls["measured"] == 1        # once more, never twice
     assert "measured it again" in o.disclosures[0] and o.facts["baseline_not_normal_first"]["check"]["outcome"] == "not_normal"
@@ -224,3 +224,18 @@ def test_the_baselines_background_is_flagged_against_the_calibration():
     assert bg["checkpoints"] == 22 and bg["autovacuum_workers"] == 5 and bg["other_load_p95_pct"] == 25.0
     assert len(bg["flags"]) == 3 and all(d.startswith("Baseline flagged (not refused)") for d in o.disclosures)
     assert o.facts["baseline_machine"]["baseline"]["other_cpu_pct"]["median"] == 25.0
+
+
+def test_a_baseline_between_the_edge_and_one_and_a_half_times_it_is_no_longer_let_through():
+    """3a today: high-normal 118.6 ms for 2-minute windows. A 150 ms baseline (7x the typical 21 ms)
+    passed the old 1.5x bound (177.9 ms); now it is measured once more and, if still above, aborted."""
+    normal = {"120": {"window_s": 120, "high_normal_p99_ms": 118.6, "low_normal_tps": 1888.0}}
+    o, calls = pre_fault({"id": "c1", "normal": normal}, window(150.0, tps=1980.0), again=window(150.0, tps=1980.0))
+    with pytest.raises(PhaseAbort, match="above the calibrated high-normal 118.6 ms"):
+        run_pre_fault(o)
+    assert calls["measured"] == 1
+    o, _ = pre_fault({"id": "c1", "normal": normal}, window(8.5, tps=1985.0))     # today's real baseline: normal
+    run_pre_fault(o)
+    o, _ = pre_fault({"id": "c1", "normal": normal}, window(8.5, tps=1600.0), again=window(8.5, tps=1600.0))
+    with pytest.raises(PhaseAbort, match="under the calibrated low-normal 1888 TPS"):     # -19% TPS: not normal now
+        run_pre_fault(o)

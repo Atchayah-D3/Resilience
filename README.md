@@ -209,9 +209,9 @@ exists purely to earn the right to continue.
   failure message names which side was slower — the database, or the harness’s own disk.
   → `control/orchestrator.py`
 - **Attached to the common workload, the ceiling is the calibrated normal** (see *Calibrated
-  normal* in §9), not the scenario file's own p99 limit: p99 ≤ 1.5× the calibration's high-normal
-  and TPS ≥ 80% of its low-normal for the baseline's window length (Framework §6.2 multiples), plus
-  the rate floor. A baseline that is not normal is never judged: the harness waits until normal,
+  normal* in §9), not the scenario file's own p99 limit: p99 ≤ the calibration's high-normal and
+  TPS ≥ its low-normal for the baseline's window length (the edge of normal itself; NEEDS
+  SIGN-OFF), plus the rate floor. A baseline that is not normal is never judged: the harness waits until normal,
   measures it once more, and aborts if it still is not.
 - Can the tool act right now? Service running, process id file present, service set to restart
   itself. → `execution/injectors/process.py`

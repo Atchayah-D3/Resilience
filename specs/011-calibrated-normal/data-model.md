@@ -60,7 +60,7 @@ are empty. Each entry names the part and both values.
 | `what` | `health`, `before_baseline`, `baseline`, `verdict_bound` |
 | `calibration_id`, `window_s` | which record and length |
 | `p99_ms`, `tps` | the values compared |
-| `p99_bound_ms`, `tps_min` | 1.5 × high-normal, 0.8 × low-normal (Framework §6.2 multiples) |
+| `p99_bound_ms`, `tps_min` | baseline check: high-normal, low-normal (the edge of normal itself); wait before the baseline and health check: 1.5 × high-normal, 0.8 × low-normal (Framework §6.2 multiples) |
 | `outcome` | `normal` / `not_normal` / `not_measured` (a missing value or length: fails) |
 
 ## SessionCalibrationLog

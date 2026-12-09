@@ -125,8 +125,9 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
   - **baseline**: start the service-load sampler with the other samplers; after the baseline,
     compute background events and other load in the window and flag them.
   - **pre_fault**: when calibrated, the hand-written p99 limit no longer decides; the baseline must
-    have p99 ≤ 1.5 × high-normal and TPS ≥ 80% × low-normal for its window length, plus the existing
-    rate floor. If not: wait until normal (existing bounded wait), measure the baseline once more
+    have p99 ≤ high-normal and TPS ≥ low-normal for its window length (the edge of normal itself; changed
+    on 9 Dec 2026 from 1.5× / 80%, which counted the tolerance twice: with one re-measure a healthy baseline
+    is wrongly aborted about 0.25% of the time), plus the existing rate floor. If not: wait until normal (existing bounded wait), measure the baseline once more
     (the measuring part of the baseline phase, extracted), check again, abort if it fails.
   - **verdict**: the recovery is judged against an **effective baseline**: TPS = max(baseline,
     low-normal), p99 = min(baseline, high-normal) for the baseline's length, so "back to normal"

@@ -258,9 +258,11 @@ the baseline's other load next to the calibration's.
   response time at most 1.5× of normal, over 60 s), bounded in time, and stop with the reason when
   the bound passes.
 - **FR-014**: The baseline check before the fault MUST compare the baseline with the calibration for
-  the same window length: response time at most 1.5× high-normal and throughput at least 80% of
-  low-normal (Framework §6.2 multiples applied to the calibrated normal), plus the existing floor of
-  75% of the configured rate.
+  the same window length: response time at most the high-normal and throughput at least the
+  low-normal -- the calibrated edge of normal itself, with no second tolerance on top (changed on
+  9 Dec 2026 from 1.5× / 80%, which counted the tolerance twice; NEEDS SIGN-OFF) -- plus the existing
+  floor of 75% of the configured rate. The wait before the baseline, the health check and the
+  back-to-normal verdict keep the Framework §6.2 multiples (1.5×, 80%).
 - **FR-015**: A baseline that fails FR-014 MUST NOT be judged: the harness MUST wait until normal,
   measure the baseline once more, and abort the scenario if the second baseline also fails.
 - **FR-016**: The scenario's impact measures MUST remain computed against its own baseline.

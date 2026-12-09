@@ -210,11 +210,21 @@ def test_an_unknown_format_or_a_broken_file_is_ignored(tmp_path):
 def test_a_normal_window_passes_and_a_slow_one_fails_against_the_calibrated_normal():
     r = record()
     ok = cal.check_window(r, 120, p99_ms=70.0, tps=1180.0, what="baseline")
-    assert ok["outcome"] == "normal" and ok["p99_bound_ms"] == 132.0 and ok["tps_min"] == 928.0
+    assert ok["outcome"] == "normal" and ok["p99_bound_ms"] == 88.0 and ok["tps_min"] == 1160.0
     slow = cal.check_window(r, 120, p99_ms=264.0, tps=1180.0, what="baseline")      # 3x high-normal
-    assert slow["outcome"] == "not_normal" and "above 1.5 x the calibrated high-normal" in slow["problems"][0]
-    weak = cal.check_window(r, 120, p99_ms=70.0, tps=700.0, what="baseline")
-    assert weak["outcome"] == "not_normal" and "under 80% of the calibrated low-normal" in weak["problems"][0]
+    assert slow["outcome"] == "not_normal" and "above the calibrated high-normal 88.0 ms" in slow["problems"][0]
+    weak = cal.check_window(r, 120, p99_ms=70.0, tps=1100.0, what="baseline")
+    assert weak["outcome"] == "not_normal" and "under the calibrated low-normal 1160 TPS" in weak["problems"][0]
+
+
+def test_the_baseline_must_lie_inside_the_edge_of_normal_with_no_second_tolerance():
+    """high-normal and low-normal already are the edge of normal (95th / 5th percentile of normal
+    windows): a baseline between it and 1.5x it was let through before and is not normal now."""
+    r = record()
+    assert cal.check_window(r, 120, p99_ms=88.0, tps=1160.0, what="baseline")["outcome"] == "normal"   # on the edge
+    assert cal.check_window(r, 120, p99_ms=100.0, tps=1180.0, what="baseline")["outcome"] == "not_normal"
+    assert cal.check_window(r, 120, p99_ms=70.0, tps=1150.0, what="baseline")["outcome"] == "not_normal"
+    assert cal.BASELINE_P99_FACTOR == 1.0 and cal.BASELINE_TPS_SHARE == 1.0
 
 
 def test_a_length_the_calibration_does_not_serve_or_a_missing_value_is_not_measured():

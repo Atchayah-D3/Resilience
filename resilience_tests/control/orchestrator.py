@@ -1441,8 +1441,8 @@ class TestOrchestrator:
         self.disclosures.append(
             f"Judged against the calibration {record['id']} ({record.get('status')}): normal for {window_s:g} s windows "
             f"is p99 up to {n.get('high_normal_p99_ms')} ms (high-normal) and at least {n.get('low_normal_tps')} TPS "
-            f"(low-normal); the baseline, the wait before it and back to normal use the "
-            f"{calibration.CITATION} (NEEDS SIGN-OFF: the calibration's percentiles and lengths).")
+            f"(low-normal). The baseline must lie inside that edge of normal ({calibration.BASELINE_RULE}); "
+            f"the wait before it and back to normal use the {calibration.CITATION}.")
 
     def _calibration_check(self, what: str) -> dict[str, Any]:
         assert self.calibration is not None and self.baseline is not None
