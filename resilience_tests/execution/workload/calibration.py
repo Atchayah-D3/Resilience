@@ -287,6 +287,9 @@ def machine_summary(host: Sequence[Mapping[str, Any]], load: Sequence[Mapping[st
             "service_cpu_pct": _summary(col(load, "service_pct")), "other_cpu_pct": _summary(col(load, "other_pct")),
             "mem_available_kb": _summary(col(load, "mem_available_kb"), low=True),
             "service_memory_kb": _summary(col(load, "service_memory_kb")),
+            "service_process_kb": _summary(col(load, "service_process_kb")),
+            "service_shared_kb": _summary(col(load, "service_shared_kb")),
+            "service_file_cache_kb": _summary(col(load, "service_file_cache_kb")),
             "samples": {"host_stats": len(host), "service_load": len(load)}}
 
 
@@ -461,13 +464,6 @@ class CalibrationStore:
         wanted = static_hash(current)
         for r in reversed(self.records()):
             if r.get("status") in USABLE and (r.get("fingerprint") or {}).get("static_hash") == wanted:
-                return r
-        return None
-
-    def previous_for_workload(self, workload_file: str) -> dict[str, Any] | None:
-        """The newest usable record of the same workload file (the drift guard's comparison)."""
-        for r in reversed(self.records()):
-            if r.get("status") in USABLE and (r.get("workload") or {}).get("file") == workload_file:
                 return r
         return None
 

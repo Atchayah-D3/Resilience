@@ -55,7 +55,7 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
   rate over the span, failed transactions ≤ the workload's own `MAX_ERROR_SHARE` (1%; business
   rollbacks are not errors), no second without a commit, no sample gap longer than the analysis
   bound, and every served length has enough separate windows. Compare with the latest accepted record
-  for the same workload: any served length whose high-normal p99 or low-normal TPS differs by more
+  for the same database state (same static fingerprint; a different rate is a different state, 9 Dec 2026): any served length whose high-normal p99 or low-normal TPS differs by more
   than `DRIFT_GUARD = 0.20` in either direction → status **flagged** (stored, not used until a person
   approves it with `--approve`). NEEDS SIGN-OFF: 0.95, 0.20.
 - **Rationale**: a calibration that did not keep up would set "normal" too slow; drift either way

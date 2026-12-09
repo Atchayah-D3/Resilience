@@ -185,7 +185,9 @@ def test_the_store_returns_the_newest_usable_fitting_record(tmp_path):
     assert store.usable(current(engine="PostgreSQL 18"), now=9000.0) is None
     assert store.usable(current(database_bytes=45e9), now=9000.0) is None
     assert store.latest_for(current(database_bytes=45e9))["id"] == "calibration-w-2"
-    assert store.previous_for_workload("oltp-common.yaml")["id"] == "calibration-w-2"
+    other_rate = current()
+    other_rate["workload"] = {**other_rate["workload"], "used": {**other_rate["workload"]["used"], "rate_tps": 1.0}}
+    assert store.latest_for(other_rate) is None             # another rate: another state, nothing to compare with
 
 
 def test_a_flagged_record_is_usable_only_once_approved(tmp_path):
@@ -309,6 +311,7 @@ def test_the_machine_summary_has_cpu_by_kind_memory_and_the_databases_own_share(
     assert m["iowait_pct"]["median"] == 10.0 and m["run_queue"]["max"] == 9.0
     assert m["service_cpu_pct"]["median"] == 18.0 and m["other_cpu_pct"]["median"] == 2.0
     assert m["mem_available_kb"]["min"] == 14_799_981.0 and "p5" in m["mem_available_kb"]
+    assert m["service_process_kb"] is None                    # not in these samples: None, never 0
     assert m["samples"] == {"host_stats": 100, "service_load": 20}
 
 

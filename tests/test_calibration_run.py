@@ -106,6 +106,18 @@ def test_a_drifted_calibration_is_flagged_and_used_only_once_approved(setup):
     assert store.approve(second["id"], by="tester")["status"] == "approved"
 
 
+def test_a_calibration_at_another_rate_is_not_compared_with_the_previous_one(setup):
+    """9 Dec 2026: the capacity record changed, so the rate went from 1,997 to 896 TPS. A different
+    rate is a different database state (static fingerprint); comparing the two flagged a clean
+    calibration as 'drifted -53%'. The drift guard compares only with the same state (FR-007)."""
+    profile, tmp = setup
+    run(profile, folder_with(tmp / "w", samples=samples(1800), used=USED))
+    half = {**USED, "rate_tps": 600.0}
+    second, _, _ = run(profile, folder_with(tmp / "w2", samples=samples(1800, commits=600), used=half))
+    assert second["status"] == "accepted", second["reasons"]
+    assert second["previous"]["id"] is None and second["previous"]["drift"] == {}
+
+
 def test_an_outstanding_ledger_entry_refuses_before_measuring(setup):
     profile, tmp = setup
     ledger = InjectionLedger(tmp / "injection-ledger.jsonl")

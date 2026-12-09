@@ -113,7 +113,7 @@ async def calibrate(profile: EnvProfile, node: Node, folder: Path, workload_file
                       f"({', '.join(sorted({e.fault_type for e in outstanding}))}); run the kill switch first")
     current = await cal.current_fingerprint(adapter, node, workload.used, run_settings)
     record["fingerprint"] = cal.stored_fingerprint(current)
-    previous = store.previous_for_workload(Path(workload_file).name)
+    previous = store.latest_for(current)      # drift guard: the same database state only (FR-007)
     if previous is not None:
         backlog = cal.fit(previous, current, clock())["backlog"]
         if backlog:
@@ -213,7 +213,9 @@ def summary(record: Mapping[str, Any], path: Path | None = None) -> str:
         lines.append(f"  machine (median): CPU busy {med('cpu_busy_pct')}, iowait {med('iowait_pct')}, steal "
                      f"{med('steal_pct')}, database CPU {med('service_cpu_pct')}, other software {med('other_cpu_pct')}; "
                      f"available memory {med('mem_available_kb', 1024 ** 2, ' GiB')}, database memory "
-                     f"{med('service_memory_kb', 1024 ** 2, ' GiB')}")
+                     f"{med('service_memory_kb', 1024 ** 2, ' GiB')} = processes {med('service_process_kb', 1024 ** 2, ' GiB')}"
+                     f" + shared buffers {med('service_shared_kb', 1024 ** 2, ' GiB')} + file cache "
+                     f"{med('service_file_cache_kb', 1024 ** 2, ' GiB')} (the kernel gives file cache back when needed)")
     lines += [f"  - {r}" for r in record.get("reasons") or []]
     if record.get("status") == "flagged":
         lines.append(f"  a person reviews it; to use it: python -m resilience_tests.control.calibrate --env "

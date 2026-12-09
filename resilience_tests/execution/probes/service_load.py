@@ -9,11 +9,16 @@ Every SAMPLE_INTERVAL_S, over one SSH session, without root:
   cpu.stat         the database service's own CPU time (its cgroup v2 `usage_usec`; the cgroup is
                    named by `systemctl show -p ControlGroup --value <service>`)
   memory.current   the database service's own memory (its cgroup, page cache it uses included)
+  memory.stat      that memory split: anon (the processes' private memory), shmem (shared memory:
+                   PostgreSQL's shared_buffers) and file (page cache, shmem included -- the kernel
+                   counts shared memory as cache, so file cache = file - shmem)
 
 and emits service_load/sample {machine_busy_pct, steal_pct, service_pct, other_pct, cpus,
-mem_available_kb, service_memory_kb}: busy and steal as % of the whole machine (all cores), the
-service's CPU in the same unit, other = busy minus the service (the second database, the mail tool,
-the harness's own SSH sessions ...), and the two memory figures. Emits service_load/unavailable
+mem_available_kb, service_memory_kb, service_process_kb, service_shared_kb, service_file_cache_kb}:
+busy and steal as % of the whole machine (all cores), the service's CPU in the same unit, other =
+busy minus the service (the second database, the mail tool, the harness's own SSH sessions ...),
+and the memory figures. service_memory_kb includes file cache the kernel gives back when needed, so
+it can exceed MemAvailable; the split says how much of it the database really holds. Emits service_load/unavailable
 {error} once per failure; a figure it cannot read is left out, never 0.
 
 machine_fingerprint() reads, once: the CPU count, the memory, and the service's resource limits.
@@ -36,6 +41,7 @@ SAMPLE_INTERVAL_S = 5.0
 RECONNECT_PAUSE_S = 5.0
 SSH_TIMEOUT_S = 10.0
 CGROUP_ROOT = "/sys/fs/cgroup"
+MEMORY_STAT_KEYS = ("anon", "file", "shmem")
 LIMIT_PROPERTIES = ("CPUQuotaPerSecUSec", "MemoryMax", "MemoryHigh", "CPUWeight", "IOWeight")
 
 
@@ -72,6 +78,13 @@ def load_between(prev: Mapping[str, Any], cur: Mapping[str, Any], clk_tck: int, 
         out["mem_available_kb"] = cur["mem_available_kb"]
     if cur.get("memory_bytes") is not None:
         out["service_memory_kb"] = cur["memory_bytes"] // 1024
+    stat = cur.get("memory_stat") or {}
+    if "anon" in stat:
+        out["service_process_kb"] = stat["anon"] // 1024
+    if "shmem" in stat:
+        out["service_shared_kb"] = stat["shmem"] // 1024
+    if "file" in stat and "shmem" in stat:
+        out["service_file_cache_kb"] = max(0, stat["file"] - stat["shmem"]) // 1024
     if prev.get("usage_usec") is not None and cur.get("usage_usec") is not None:
         elapsed_s = d_total / (clk_tck * cpus)               # wall seconds the readings span
         service = 100.0 * (cur["usage_usec"] - prev["usage_usec"]) / 1e6 / (elapsed_s * cpus)
@@ -81,16 +94,20 @@ def load_between(prev: Mapping[str, Any], cur: Mapping[str, Any], clk_tck: int, 
 
 
 def parse_reading(text: str) -> dict[str, Any]:
-    """One reading (reading_command()): {"stat", "usage_usec", "mem_available_kb", "memory_bytes"};
-    a figure that could not be read is None."""
+    """One reading (reading_command()): {"stat", "usage_usec", "mem_available_kb", "memory_bytes",
+    "memory_stat": {anon, file, shmem} in bytes}; a figure that could not be read is None (or left
+    out of memory_stat)."""
     lines = text.splitlines()
     stat = parse_proc_stat(lines[0]) if lines else None
     if stat is None:
         raise OSError("cannot read /proc/stat")
     out: dict[str, Any] = {"stat": stat, "usage_usec": parse_usage_usec(text), "mem_available_kb": None,
-                           "memory_bytes": None}
+                           "memory_bytes": None, "memory_stat": {}}
     for line in lines[1:]:
-        if line.startswith("MemAvailable:"):
+        words = line.split()
+        if len(words) == 3 and words[0] == "MEMSTAT" and words[1] in MEMORY_STAT_KEYS and words[2].isdigit():
+            out["memory_stat"][words[1]] = int(words[2])
+        elif line.startswith("MemAvailable:"):
             out["mem_available_kb"] = int(line.split()[1])
         elif line.startswith("MEMCUR ") and line.split()[1:2] and line.split()[1].isdigit():
             out["memory_bytes"] = int(line.split()[1])
@@ -100,7 +117,8 @@ def parse_reading(text: str) -> dict[str, Any]:
 def reading_command(cgroup_dir: str | None) -> str:
     cmd = "head -1 /proc/stat; grep '^MemAvailable:' /proc/meminfo"
     if cgroup_dir:
-        cmd += f"; cat {cgroup_dir}/cpu.stat 2>/dev/null; echo MEMCUR $(cat {cgroup_dir}/memory.current 2>/dev/null)"
+        cmd += (f"; cat {cgroup_dir}/cpu.stat 2>/dev/null; echo MEMCUR $(cat {cgroup_dir}/memory.current 2>/dev/null)"
+                f"; grep -E '^(anon|file|shmem) ' {cgroup_dir}/memory.stat 2>/dev/null | sed 's/^/MEMSTAT /'")
     return cmd
 
 

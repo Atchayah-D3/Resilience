@@ -61,6 +61,23 @@ def test_a_reading_includes_available_memory_and_the_services_own_memory():
     assert load["mem_available_kb"] == 14800000 and load["service_memory_kb"] == 2097152
 
 
+def test_the_services_memory_is_split_into_processes_shared_buffers_and_file_cache():
+    """9 Dec 2026: memory.current said 14.4 GiB with 13.1 GiB available -- it counts page cache the
+    kernel gives back. memory.stat splits it; shared memory is inside 'file', so cache = file - shmem."""
+    text = ("cpu  100 10 50 800 20 5 15 40 7 0\nMemAvailable:   13700000 kB\nMEMCUR 15461882265\n"
+            "MEMSTAT anon 1073741824\nMEMSTAT file 14388140441\nMEMSTAT shmem 4294967296\n")
+    r = sl.parse_reading(text)
+    load = sl.load_between({"stat": {"busy": 0, "steal": 0, "total": 0}, "usage_usec": None},
+                           {**r, "stat": {"busy": 800, "steal": 0, "total": 8000}}, clk_tck=100, cpus=8)
+    assert load["service_process_kb"] == 1048576 and load["service_shared_kb"] == 4194304
+    assert load["service_file_cache_kb"] == (14388140441 - 4294967296) // 1024
+    assert "memory.stat" in sl.reading_command("/sys/fs/cgroup/system.slice/x.service")
+    partial = sl.parse_reading("cpu  100 10 50 800 20 5 15 40 7 0\nMEMSTAT anon 1024\n")
+    load = sl.load_between({"stat": {"busy": 0, "steal": 0, "total": 0}, "usage_usec": None},
+                           {**partial, "stat": {"busy": 800, "steal": 0, "total": 8000}}, clk_tck=100, cpus=8)
+    assert load["service_process_kb"] == 1 and "service_file_cache_kb" not in load   # no shmem: not guessed
+
+
 def test_without_a_cgroup_the_services_memory_is_left_out_never_zero():
     r = sl.parse_reading("cpu  100 10 50 800 20 5 15 40 7 0\nMemAvailable:   14800000 kB\nMEMCUR \n")
     assert r["memory_bytes"] is None and r["usage_usec"] is None

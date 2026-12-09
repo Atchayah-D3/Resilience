@@ -73,6 +73,8 @@ fails for the reason under test). Tests come before the code they cover within e
 - [X] T028 Record the lab change `max_wal_size` 1GB → 8GB (D3) in `docs/infra-requirements.md`; ignore `reports/gate.txt` and `reports/runs/` in `.gitignore`
 
 - [X] T029 Baseline check against the edge of normal itself: p99 ≤ high-normal, TPS ≥ low-normal (`BASELINE_P99_FACTOR`, `BASELINE_TPS_SHARE` = 1.0, NEEDS SIGN-OFF), replacing 1.5× / 80% which counted the tolerance twice (3a on 9 Dec: bound 177.9 ms → 118.6 ms, 1,510 → 1,888 TPS); the wait, the health check and the verdict keep the Framework §6.2 multiples (`resilience_tests/execution/workload/calibration.py`, tests)
+- [X] T030 Drift guard compares only with the same database state (`CalibrationStore.latest_for`, same `static_hash`), as FR-007 says; `previous_for_workload` removed (9 Dec: a calibration at 896 TPS was flagged "−53%" against one at 1,997 TPS) (`resilience_tests/control/calibrate.py`, tests)
+- [X] T031 The service's memory split from cgroup `memory.stat`: processes (anon), shared buffers (shmem), file cache (file − shmem); `memory.current` counts reclaimable cache and exceeded available memory (`resilience_tests/execution/probes/service_load.py`, `calibration.machine_summary`, summary line, tests)
 
 ## Dependencies
 
