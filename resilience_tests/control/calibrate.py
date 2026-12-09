@@ -6,12 +6,15 @@
     python -m resilience_tests.control.calibrate --env e2-u22-3 --approve <record id>
 
 It uses the common workload already running with that settings file, or starts it (and stops it at
-the end). Before measuring it refuses an injection still outstanding in the ledger, and a dead-row
-backlog. Then, for the measured span (DEFAULT_MINUTES), the workload runs with no fault while the
-database's activity (checkpoints, autovacuum) and the machine's load (the database service vs
-everything else) are sampled; the normal values come from the workload's own 1-second samples. The
-record is stored on the harness host -- refused, flagged or accepted -- and nothing is written on the
-target. Exit 0 accepted or approved, 1 refused, 2 flagged, 3 could not run.
+the end). Before measuring it refuses an injection still outstanding in the ledger, a scenario
+running on the workload, and a dead-row backlog. Then, for the measured span (DEFAULT_MINUTES), the
+workload runs with no fault while the database's activity (checkpoints, autovacuum) and the machine
+(CPU by kind, run queue, swap, available memory, the database service's own CPU and memory, the
+other software's CPU) are sampled; the normal values come from the workload's own 1-second samples,
+and the machine's figures are kept beside them (record["machine"], raw samples in
+<id>-machine.jsonl.gz). A scenario mark inside the span refuses it too. The record is stored on the
+harness host -- refused, flagged or accepted -- and nothing is written on the target. Exit 0
+accepted or approved, 1 refused, 2 flagged, 3 could not run.
 
 `--with-settings-of <scenario>`: a calibration with that scenario's speed-affecting server settings
 applied for the span (journalled in the ledger like a fault, restored after; logging-only settings
@@ -35,7 +38,7 @@ from resilience_tests.adapters.base import adapter_for
 from resilience_tests.control.killswitch import ledger_for
 from resilience_tests.control.profile import EnvProfile, Node, load_profile
 from resilience_tests.execution.injectors.server_settings import SERVER_SETTINGS, OsSshServerSettingsDriver
-from resilience_tests.execution.probes.activity import DbActivitySampler
+from resilience_tests.execution.probes.activity import DbActivitySampler, HostStatsSampler
 from resilience_tests.execution.probes.service_load import ServiceLoadSampler
 from resilience_tests.execution.workload import calibration as cal
 from resilience_tests.execution.workload import recovered as rec
@@ -101,6 +104,9 @@ async def calibrate(profile: EnvProfile, node: Node, folder: Path, workload_file
         say(f"calibration refused: {why}")
         return record
 
+    running_scenarios = cal.scenario_problems(st.read_marks(folder))
+    if running_scenarios:
+        return refuse(running_scenarios[0])
     outstanding = [e for e in ledger_for(profile).outstanding() if e.node == node.name]
     if outstanding:
         return refuse(f"the ledger still has {len(outstanding)} outstanding change(s) on {node.name} "
@@ -113,7 +119,8 @@ async def calibrate(profile: EnvProfile, node: Node, folder: Path, workload_file
         if backlog:
             return refuse(backlog[0] + "; let autovacuum catch up before calibrating (normal is a steady state)")
     collector = Collector()
-    running = [DbActivitySampler(adapter, collector), ServiceLoadSampler(node, collector)] if samplers else []
+    running = ([DbActivitySampler(adapter, collector), HostStatsSampler(node, collector), ServiceLoadSampler(node, collector)]
+               if samplers else [])
     for s in running:
         s.start()
     states: list[tuple[float, float, float]] = []
@@ -146,17 +153,25 @@ async def calibrate(profile: EnvProfile, node: Node, folder: Path, workload_file
     if after["static_hash"] != current["static_hash"]:
         changed = [d for p in cal.STATIC_PARTS for d in cal._differences(p, current.get(p), after.get(p))]
         return refuse("the database state changed during the calibration: " + "; ".join(changed))
+    during = cal.scenario_problems(st.read_marks(folder), start, end)
+    if during:
+        return refuse(during[0])
     samples = [x for x in rec.read_samples_until(folder / st.METRICS_1S_FILE, end) if float(x["t_wall"]) > start]
+    host, load = collector.data("host_stats"), collector.data("service_load")
+    if host or load:
+        record["machine_samples_file"] = str(store.save_samples(record["id"], [{"source": "host_stats", **h} for h in host]
+                                                                + [{"source": "service_load", **x} for x in load]))
     return judge(record, samples, start, end, lengths, workload.rate_tps, states,
-                 collector.data("db_activity"), collector.data("service_load"), previous, store, say)
+                 collector.data("db_activity"), load, previous, store, say, host=host)
 
 
 def judge(record: dict[str, Any], samples: list[dict[str, Any]], start: float, end: float, lengths: Iterable[float],
           rate_tps: float | None, states: list[tuple[float, float, float]], activity: list[dict[str, Any]],
           load: list[dict[str, Any]], previous: Mapping[str, Any] | None, store: cal.CalibrationStore,
-          say: Callable[[str], None] = print) -> dict[str, Any]:
-    """Normal values, acceptance, drift and status; store and return the record."""
+          say: Callable[[str], None] = print, host: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Normal values, acceptance, drift and status; the machine's figures; store and return the record."""
     record["span_wall"] = [start, end]
+    record["machine"] = cal.machine_summary(host or [], load)
     served = cal.served_lengths(lengths, end - start)
     normal = {f"{w:g}": n for w in served if (n := cal.normal_values(samples, w)) is not None}
     record["normal"] = normal
@@ -189,6 +204,16 @@ def summary(record: Mapping[str, Any], path: Path | None = None) -> str:
         lines.append(f"  {float(key):>5g} s windows: high-normal p99 {n['high_normal_p99_ms']:.1f} ms, low-normal "
                      f"{n['low_normal_tps']:.0f} TPS (median {n['median_p99_ms']:.1f} ms / {n['median_tps']:.0f} TPS; "
                      f"{n['separate_windows']} separate windows)")
+    m = record.get("machine") or {}
+
+    def med(key: str, scale: float = 1.0, unit: str = "%") -> str:
+        v = (m.get(key) or {}).get("median")
+        return "not measured" if v is None else f"{v / scale:.1f}{unit}"
+    if m:
+        lines.append(f"  machine (median): CPU busy {med('cpu_busy_pct')}, iowait {med('iowait_pct')}, steal "
+                     f"{med('steal_pct')}, database CPU {med('service_cpu_pct')}, other software {med('other_cpu_pct')}; "
+                     f"available memory {med('mem_available_kb', 1024 ** 2, ' GiB')}, database memory "
+                     f"{med('service_memory_kb', 1024 ** 2, ' GiB')}")
     lines += [f"  - {r}" for r in record.get("reasons") or []]
     if record.get("status") == "flagged":
         lines.append(f"  a person reviews it; to use it: python -m resilience_tests.control.calibrate --env "

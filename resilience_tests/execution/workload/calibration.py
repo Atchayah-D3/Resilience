@@ -248,6 +248,63 @@ def background_flags(record: Mapping[str, Any], window_s: float, seen: Mapping[s
     return flags
 
 
+# --- the machine during the span (recorded, never judged) --------------------------------------------
+
+def _summary(values: Sequence[float], low: bool = False) -> dict[str, float] | None:
+    """median and 95th percentile (and max); for a figure where low is what matters (available
+    memory), the 5th percentile and the minimum as well. None when nothing was read (never 0)."""
+    if not values:
+        return None
+    out = {"median": round(percentile(values, 50.0), 2), "p95": round(percentile(values, 95.0), 2),
+           "max": round(max(values), 2)}
+    if low:
+        out.update(p5=round(percentile(values, 5.0), 2), min=round(min(values), 2))
+    return out
+
+
+def machine_summary(host: Sequence[Mapping[str, Any]], load: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The target machine while normal was measured: from vmstat once a second (host_stats: CPU by
+    kind in %, run queue, swap in/out in KiB/s) and from the service-load probe every few seconds
+    (the database service's own CPU and memory, the other software's CPU, available memory). What
+    "near normal" means for CPU and memory -- recorded for the reports and later checks, never
+    a reason to accept or refuse a calibration."""
+    def col(rows: Sequence[Mapping[str, Any]], key: str) -> list[float]:
+        return [float(r[key]) for r in rows if r.get(key) is not None]
+    busy = [float(r["us"]) + float(r["sy"]) for r in host if r.get("us") is not None and r.get("sy") is not None]
+    return {"cpu_busy_pct": _summary(busy), "iowait_pct": _summary(col(host, "wa")),
+            "steal_pct": _summary(col(host, "st")), "run_queue": _summary(col(host, "r")),
+            "swap_in_kb_s": _summary(col(host, "si")), "swap_out_kb_s": _summary(col(host, "so")),
+            "service_cpu_pct": _summary(col(load, "service_pct")), "other_cpu_pct": _summary(col(load, "other_pct")),
+            "mem_available_kb": _summary(col(load, "mem_available_kb"), low=True),
+            "service_memory_kb": _summary(col(load, "service_memory_kb")),
+            "samples": {"host_stats": len(host), "service_load": len(load)}}
+
+
+# --- no scenario during a calibration ------------------------------------------------------------------
+
+def scenario_problems(marks: Sequence[Mapping[str, Any]], start: float | None = None,
+                      end: float | None = None) -> list[str]:
+    """A calibration measures normal with no fault, so it is refused when a scenario is running on
+    the workload (a run_start with no run_end after it) or, given a span, when any scenario mark
+    (run start, baseline, T0, T1, run end) falls inside it."""
+    problems: list[str] = []
+    runs: dict[str, dict[str, Any]] = {}
+    for m in marks:
+        r = runs.setdefault(str(m.get("run_id")), {"scenario": m.get("scenario")})
+        r[str(m.get("kind"))] = float(m.get("t_wall") or 0.0)
+    for run_id, r in runs.items():
+        if "run_start" in r and r.get("run_end", -1.0) < r["run_start"]:
+            problems.append(f"scenario {r['scenario']} ({run_id}) is running on this workload (started "
+                            f"{time.strftime('%H:%M:%S', time.localtime(r['run_start']))}); normal is measured with no fault")
+    if start is not None and end is not None:
+        for m in marks:
+            t = float(m.get("t_wall") or 0.0)
+            if start <= t <= end:
+                problems.append(f"scenario {m.get('scenario')} ({m.get('run_id')}) ran on the workload during the "
+                                f"calibration (its {m.get('kind')} mark at {time.strftime('%H:%M:%S', time.localtime(t))})")
+    return problems
+
+
 # --- fingerprint and fit --------------------------------------------------------------------------
 
 def _canonical(value: Any) -> str:
@@ -353,6 +410,16 @@ class CalibrationStore:
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(record, indent=1, sort_keys=True, default=str))
         os.replace(tmp, path)
+        return path
+
+    def save_samples(self, record_id: str, rows: Iterable[Mapping[str, Any]]) -> Path:
+        """The machine samples behind a record, next to it (gzip JSON lines; not a record itself)."""
+        import gzip
+        self.dir.mkdir(parents=True, exist_ok=True)
+        path = self.dir / f"{record_id}-machine.jsonl.gz"
+        with gzip.open(path, "wt") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, default=str) + "\n")
         return path
 
     def records(self) -> list[dict[str, Any]]:

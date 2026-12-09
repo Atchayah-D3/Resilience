@@ -49,3 +49,20 @@ def test_the_machine_fingerprint_parts():
 @pytest.mark.parametrize("line", ["", "cpu 1 2 3"])
 def test_a_short_stat_line_is_not_a_reading(line):
     assert sl.parse_proc_stat(line) is None
+
+
+def test_a_reading_includes_available_memory_and_the_services_own_memory():
+    text = ("cpu  100 10 50 800 20 5 15 40 7 0\nMemAvailable:   14800000 kB\n"
+            "usage_usec 16000000\nuser_usec 1\nsystem_usec 1\nMEMCUR 2147483648\n")
+    r = sl.parse_reading(text)
+    assert r["mem_available_kb"] == 14800000 and r["memory_bytes"] == 2147483648 and r["usage_usec"] == 16000000
+    prev = {"stat": {"busy": 0, "steal": 0, "total": 0}, "usage_usec": 0}
+    load = sl.load_between(prev, {**r, "stat": {"busy": 2400, "steal": 80, "total": 8000}}, clk_tck=100, cpus=8)
+    assert load["mem_available_kb"] == 14800000 and load["service_memory_kb"] == 2097152
+
+
+def test_without_a_cgroup_the_services_memory_is_left_out_never_zero():
+    r = sl.parse_reading("cpu  100 10 50 800 20 5 15 40 7 0\nMemAvailable:   14800000 kB\nMEMCUR \n")
+    assert r["memory_bytes"] is None and r["usage_usec"] is None
+    assert "memory.current" in sl.reading_command("/sys/fs/cgroup/system.slice/x.service")
+    assert "cpu.stat" not in sl.reading_command(None)

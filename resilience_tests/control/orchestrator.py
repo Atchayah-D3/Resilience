@@ -1478,6 +1478,11 @@ class TestOrchestrator:
         flags = calibration.background_flags(self.calibration, float(self.scenario.steady_state.duration_s),
                                              seen, other_p95)
         self.facts["baseline_background"] = {**seen, "other_load_p95_pct": other_p95, "flags": flags}
+        # the machine during the baseline, beside the calibration's normal (recorded, not judged)
+        host = [e.data for e in inside if e.source == "host_stats" and e.kind == "sample"]
+        load = [e.data for e in inside if e.source == "service_load" and e.kind == "sample"]
+        self.facts["baseline_machine"] = {"baseline": calibration.machine_summary(host, load),
+                                          "calibration": self.calibration.get("machine")}
         for flag in flags:
             self.disclosures.append(f"Baseline flagged (not refused): {flag}.")
 

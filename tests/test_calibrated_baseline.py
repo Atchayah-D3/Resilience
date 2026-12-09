@@ -223,3 +223,4 @@ def test_the_baselines_background_is_flagged_against_the_calibration():
     bg = o.facts["baseline_background"]
     assert bg["checkpoints"] == 22 and bg["autovacuum_workers"] == 5 and bg["other_load_p95_pct"] == 25.0
     assert len(bg["flags"]) == 3 and all(d.startswith("Baseline flagged (not refused)") for d in o.disclosures)
+    assert o.facts["baseline_machine"]["baseline"]["other_cpu_pct"]["median"] == 25.0

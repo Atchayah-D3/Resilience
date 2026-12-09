@@ -66,6 +66,12 @@ fails for the reason under test). Tests come before the code they cover within e
 - [X] T024 Run the full unit suite and the catalog checks; fix regressions
 - [ ] T025 Live validation per `specs/011-calibrated-normal/quickstart.md` on `e2-u22-3` (by the engineer)
 
+## Phase 9: Follow-ups from the first live run (9 Dec 2026)
+
+- [X] T026 Record the machine during a calibration (FR-003 was only partly met: only the other load's 95th percentile was kept): host stats (CPU by kind, iowait, steal, run queue, swap) and the service-load probe (now also available memory and the database service's own memory) summarised in `record["machine"]`, raw samples in `<id>-machine.jsonl.gz`; each baseline's machine figures beside them in `facts.baseline_machine` (`resilience_tests/execution/workload/calibration.py`, `resilience_tests/control/calibrate.py`, `resilience_tests/execution/probes/service_load.py`, `resilience_tests/control/orchestrator.py`)
+- [X] T027 Refuse a calibration while a scenario runs on the workload (an open run_start) or when any scenario mark falls inside its span, instead of relying on the acceptance check (`calibration.scenario_problems`, `control/calibrate.py`)
+- [X] T028 Record the lab change `max_wal_size` 1GB → 8GB (D3) in `docs/infra-requirements.md`; ignore `reports/gate.txt` and `reports/runs/` in `.gitignore`
+
 ## Dependencies
 
 - Phase 2 blocks everything. US1 (T010-T011) and US2 (T012-T015) can proceed in parallel after it;

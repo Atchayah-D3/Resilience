@@ -285,3 +285,39 @@ def test_the_current_fingerprint_joins_database_machine_and_workload(monkeypatch
     before = asyncio.run(cal.current_fingerprint(StateAdapter({"max_wal_size": "1024"}), None, used, {"work_mem": "64MB"}))
     assert taken["static_hash"] == before["static_hash"] != base["static_hash"]
     assert set(cal.stored_fingerprint(base)) == {*cal.STATIC_PARTS, "static_hash"}
+
+
+# --- the machine and scenarios during a calibration -------------------------------------------------
+
+def test_the_machine_summary_has_cpu_by_kind_memory_and_the_databases_own_share():
+    host = [{"us": 15, "sy": 5, "wa": 10, "st": 0, "r": 2, "si": 0, "so": 0} for _ in range(95)] + \
+           [{"us": 40, "sy": 10, "wa": 30, "st": 1, "r": 9, "si": 0, "so": 4} for _ in range(5)]
+    load = [{"service_pct": 18.0, "other_pct": 2.0, "mem_available_kb": 14_800_000 - i, "service_memory_kb": 1_300_000}
+            for i in range(20)]
+    m = cal.machine_summary(host, load)
+    assert m["cpu_busy_pct"]["median"] == 20.0 and m["cpu_busy_pct"]["max"] == 50.0
+    assert m["iowait_pct"]["median"] == 10.0 and m["run_queue"]["max"] == 9.0
+    assert m["service_cpu_pct"]["median"] == 18.0 and m["other_cpu_pct"]["median"] == 2.0
+    assert m["mem_available_kb"]["min"] == 14_799_981.0 and "p5" in m["mem_available_kb"]
+    assert m["samples"] == {"host_stats": 100, "service_load": 20}
+
+
+def test_a_figure_nothing_was_read_for_is_none_never_zero():
+    m = cal.machine_summary([], [])
+    assert m["cpu_busy_pct"] is None and m["mem_available_kb"] is None and m["samples"] == {"host_stats": 0, "service_load": 0}
+
+
+def test_a_scenario_running_or_marked_during_the_span_refuses_a_calibration():
+    marks = [{"kind": "run_start", "run_id": "r1", "scenario": "NL-N-I02c", "t_wall": 1000.0}]
+    assert "is running on this workload" in cal.scenario_problems(marks)[0]
+    done = marks + [{"kind": "run_end", "run_id": "r1", "scenario": "NL-N-I02c", "t_wall": 2000.0}]
+    assert cal.scenario_problems(done) == []                                     # finished before
+    assert cal.scenario_problems(done, start=3000.0, end=9000.0) == []           # and outside the span
+    assert "during the calibration (its run_end mark" in cal.scenario_problems(done, start=1500.0, end=9000.0)[0]
+
+
+def test_machine_samples_are_stored_beside_a_record_and_never_read_as_one(tmp_path):
+    store = cal.CalibrationStore(tmp_path)
+    store.save(record())
+    path = store.save_samples("calibration-w-1", [{"source": "host_stats", "us": 1}])
+    assert path.name == "calibration-w-1-machine.jsonl.gz" and [r["id"] for r in store.records()] == ["calibration-w-1"]

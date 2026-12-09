@@ -143,3 +143,29 @@ def test_a_workload_that_stops_during_the_calibration_refuses_it(setup):
 def test_the_lengths_served_come_from_the_catalog_baselines():
     lengths = cb.baseline_lengths()
     assert 120.0 in lengths and all(x > 0 for x in lengths)
+
+
+def test_a_scenario_running_on_the_workload_refuses_before_measuring(setup):
+    profile, tmp = setup
+    folder = folder_with(tmp / "w", samples=samples(1800), used=USED)
+    st.write_mark(folder, "run_start", run_id="r1", scenario="NL-N-I02c", t_wall=T0 - 60)
+    adapter = FakeAdapter()
+    record, _, _ = run(profile, folder, adapter=adapter)
+    assert record["status"] == "refused" and "NL-N-I02c" in record["reasons"][0] and adapter.calls == 0
+
+
+def test_a_scenario_that_ran_during_the_span_refuses_it(setup):
+    profile, tmp = setup
+    folder = folder_with(tmp / "w", samples=samples(1800), used=USED)
+    st.write_mark(folder, "run_start", run_id="r2", scenario="NL-N-I03a", t_wall=T0 + 600)
+    st.write_mark(folder, "run_end", run_id="r2", scenario="NL-N-I03a", t_wall=T0 + 900)
+    record, _, _ = run(profile, folder)
+    assert record["status"] == "refused" and "during the calibration" in record["reasons"][0]
+
+
+def test_the_record_carries_the_machines_figures(setup):
+    profile, tmp = setup
+    folder = folder_with(tmp / "w", samples=samples(1800), used=USED)
+    record, _, lines = run(profile, folder)
+    assert "machine" in record and record["machine"]["samples"] == {"host_stats": 0, "service_load": 0}
+    assert "machine (median): CPU busy not measured" in lines[-1]            # nothing sampled: said so, never 0

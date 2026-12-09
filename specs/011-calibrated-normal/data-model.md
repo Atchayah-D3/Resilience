@@ -14,6 +14,7 @@ One measurement of normal for one database state. Stored as one JSON file (forma
 | `ranges` | `database_bytes` [min, max], `dead_share` [min, max] seen in the span | from db state samples |
 | `normal` | `{window_s: NormalValues}` for each served length | only lengths with ≥ `MIN_SEPARATE_WINDOWS` separate windows |
 | `background` | `{window_s: {max_checkpoints, max_autovacuum_workers}}`, `other_load_p95_pct` | from db_activity and service_load samples |
+| `machine` | CPU busy, iowait, steal, run queue, swap in/out (vmstat); the database service's own CPU and memory, the other software's CPU, available memory (service_load): median, p95, max (available memory also p5, min) | recorded, never judged; raw samples in `<id>-machine.jsonl.gz` |
 | `acceptance` | `{kept_up_share, error_share, seconds_without_commit, longest_gap_s, problems[]}` | |
 | `previous` | id of the latest accepted record for the same workload, and the drift per length | |
 | `status` | `refused` / `flagged` / `accepted` / `approved` | see states |

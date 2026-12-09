@@ -4,13 +4,17 @@
 Every SAMPLE_INTERVAL_S, over one SSH session, without root:
 
   /proc/stat       the machine's busy and steal time (first line, jiffies since boot)
+  /proc/meminfo    MemAvailable: what processes can still get (free memory plus the cache the
+                   kernel can give back; vmstat's "free" leaves the cache out)
   cpu.stat         the database service's own CPU time (its cgroup v2 `usage_usec`; the cgroup is
                    named by `systemctl show -p ControlGroup --value <service>`)
+  memory.current   the database service's own memory (its cgroup, page cache it uses included)
 
-and emits service_load/sample {machine_busy_pct, steal_pct, service_pct, other_pct, cpus}: busy and
-steal as % of the whole machine (all cores), the service's CPU in the same unit, and other = busy
-minus the service (the second database, the mail tool, the harness's own SSH sessions ...). Emits
-service_load/unavailable {error} once per failure; a figure it cannot read is left out, never 0.
+and emits service_load/sample {machine_busy_pct, steal_pct, service_pct, other_pct, cpus,
+mem_available_kb, service_memory_kb}: busy and steal as % of the whole machine (all cores), the
+service's CPU in the same unit, other = busy minus the service (the second database, the mail tool,
+the harness's own SSH sessions ...), and the two memory figures. Emits service_load/unavailable
+{error} once per failure; a figure it cannot read is left out, never 0.
 
 machine_fingerprint() reads, once: the CPU count, the memory, and the service's resource limits.
 """
@@ -64,12 +68,40 @@ def load_between(prev: Mapping[str, Any], cur: Mapping[str, Any], clk_tck: int, 
     busy = 100.0 * (cur["stat"]["busy"] - prev["stat"]["busy"]) / d_total
     steal = 100.0 * (cur["stat"]["steal"] - prev["stat"]["steal"]) / d_total
     out: dict[str, Any] = {"machine_busy_pct": round(busy, 2), "steal_pct": round(steal, 2), "cpus": cpus}
+    if cur.get("mem_available_kb") is not None:
+        out["mem_available_kb"] = cur["mem_available_kb"]
+    if cur.get("memory_bytes") is not None:
+        out["service_memory_kb"] = cur["memory_bytes"] // 1024
     if prev.get("usage_usec") is not None and cur.get("usage_usec") is not None:
         elapsed_s = d_total / (clk_tck * cpus)               # wall seconds the readings span
         service = 100.0 * (cur["usage_usec"] - prev["usage_usec"]) / 1e6 / (elapsed_s * cpus)
         out["service_pct"] = round(max(0.0, service), 2)
         out["other_pct"] = round(max(0.0, busy - service), 2)
     return out
+
+
+def parse_reading(text: str) -> dict[str, Any]:
+    """One reading (reading_command()): {"stat", "usage_usec", "mem_available_kb", "memory_bytes"};
+    a figure that could not be read is None."""
+    lines = text.splitlines()
+    stat = parse_proc_stat(lines[0]) if lines else None
+    if stat is None:
+        raise OSError("cannot read /proc/stat")
+    out: dict[str, Any] = {"stat": stat, "usage_usec": parse_usage_usec(text), "mem_available_kb": None,
+                           "memory_bytes": None}
+    for line in lines[1:]:
+        if line.startswith("MemAvailable:"):
+            out["mem_available_kb"] = int(line.split()[1])
+        elif line.startswith("MEMCUR ") and line.split()[1:2] and line.split()[1].isdigit():
+            out["memory_bytes"] = int(line.split()[1])
+    return out
+
+
+def reading_command(cgroup_dir: str | None) -> str:
+    cmd = "head -1 /proc/stat; grep '^MemAvailable:' /proc/meminfo"
+    if cgroup_dir:
+        cmd += f"; cat {cgroup_dir}/cpu.stat 2>/dev/null; echo MEMCUR $(cat {cgroup_dir}/memory.current 2>/dev/null)"
+    return cmd
 
 
 def parse_machine(text: str) -> dict[str, Any]:
@@ -115,14 +147,9 @@ class ServiceLoadSampler:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
 
-    async def _read(self, host: RemoteHost, cgroup_file: str | None) -> dict[str, Any]:
-        cmd = "head -1 /proc/stat" + (f"; cat {cgroup_file} 2>/dev/null" if cgroup_file else "")
-        text = (await host.run(cmd, timeout_s=SSH_TIMEOUT_S, check=False)).stdout
-        lines = text.splitlines()
-        stat = parse_proc_stat(lines[0]) if lines else None
-        if stat is None:
-            raise OSError("cannot read /proc/stat")
-        return {"stat": stat, "usage_usec": parse_usage_usec("\n".join(lines[1:])) if cgroup_file else None}
+    async def _read(self, host: RemoteHost, cgroup_dir: str | None) -> dict[str, Any]:
+        text = (await host.run(reading_command(cgroup_dir), timeout_s=SSH_TIMEOUT_S, check=False)).stdout
+        return parse_reading(text)
 
     async def _loop(self) -> None:
         while True:
@@ -131,14 +158,14 @@ class ServiceLoadSampler:
                     head = (await host.run(f"getconf CLK_TCK; nproc; systemctl show -p ControlGroup --value "
                                            f"{self.node.service}", timeout_s=SSH_TIMEOUT_S, check=False)).stdout.split()
                     clk_tck, cpus = int(head[0]), int(head[1])
-                    cgroup_file = f"{CGROUP_ROOT}{head[2]}/cpu.stat" if len(head) > 2 and head[2].startswith("/") else None
-                    if cgroup_file is None:
+                    cgroup_dir = f"{CGROUP_ROOT}{head[2]}" if len(head) > 2 and head[2].startswith("/") else None
+                    if cgroup_dir is None:
                         self.stream.emit("service_load", "unavailable", node=self.node.name,
                                          error=f"no cgroup for {self.node.service}: the service's own CPU is not measured")
-                    prev = await self._read(host, cgroup_file)
+                    prev = await self._read(host, cgroup_dir)
                     while True:
                         await asyncio.sleep(self.interval_s)
-                        cur = await self._read(host, cgroup_file)
+                        cur = await self._read(host, cgroup_dir)
                         load = load_between(prev, cur, clk_tck, cpus)
                         if load is not None:
                             self.stream.emit("service_load", "sample", node=self.node.name, t_read=time.time(), **load)

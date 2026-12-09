@@ -270,3 +270,16 @@ current driver host, whose root volume spans devices of differing speed, sustain
 were observed varying between 3 and 1,400 per second. This caused runs to abort and made the
 harness itself the bottleneck rather than the database. A dedicated low‑latency volume for the
 evidence directory prevents it.
+
+## Changes made to the lab target (e2-u22-3, `.14`)
+
+Server-wide changes made by hand, recorded so anyone running on `.14` knows the state, and how to
+undo them. Each one changes "normal", so a calibration taken before it no longer fits
+(specs/011-calibrated-normal) and a new one is required.
+
+| Date | Cluster | Change | Why | Undo |
+|---|---|---|---|---|
+| 2026-12-09 | `shaktidb-resilience.service`, port 5434 (`/var/lib/resilience/pgdata`) | `max_wal_size` 1GB → **8GB** in `postgresql.conf` line 262, applied by `pg_ctl reload` (no restart) | R5 decision D3: at about 2,000 TPS a 1 GB `max_wal_size` forced a checkpoint every ~13 s; a ~2 s stall during the 8 Dec calibration got it refused. Expected now: a checkpoint every ~1.5–2 min. Extra disk: up to ~7 GB of WAL (root filesystem 97 GB, 46 GB free before). Longer crash recovery after a kill (more WAL to replay). | copy `postgresql.conf.before-d3-20261209` back over `postgresql.conf` (if nothing else changed in it), `pg_ctl reload`, check `show max_wal_size` = 1GB |
+
+The capacity on record (rate 60% of it, about 1,997 TPS) was measured at `max_wal_size` 1GB; to be
+measured again at 8GB, followed by a new calibration.
