@@ -110,7 +110,8 @@ def confirm_leak(state: Mapping[str, Any], plan: ConnectionLeak,
         if start is None or end is None or end <= start or target <= 0:
             reached.append(None)
             continue
-        started = int(lv.get("due") or 0) - int(lv.get("skipped") or 0)
+        started = (int(lv["started"]) if lv.get("started") is not None
+                   else int(lv.get("due") or 0) - int(lv.get("skipped") or 0))
         reached.append(round(started / ((end - start) / 1e9) / target, 4))
     complete = len(levels) == len(plan.storm_levels) and all(r is not None for r in reached)
     ok = opened >= limit and complete and all(r >= RATE_REACHED for r in reached if r is not None)

@@ -25,8 +25,10 @@ cannot log in, has no limit or is a superuser (a superuser ignores CONNECTION LI
 login is a superuser (it could use the reserved slots and never be refused); fewer than
 `free_slots_min` slots are free once the leak's limit and the probe are counted (the leak would
 then fill the server, which is NL-R-04's question, not this one); the baseline missed the planned
-rate; 2b's layout blocks too many clerks; 2c has no pilot. During the fault, a moment with no free
-slot fails `free_slots_min >= 1`.
+rate; 2b's layout blocks too many clerks; 2c has no pilot; and, after the fault, when 2c's storm did
+not run every level or a level's attempts stayed below RATE_REACHED of its target (the harness did
+not deliver the planned load: the measures are kept, no verdict). During the fault, a moment with
+no free slot fails `free_slots_min >= 1`.
 
 The clerks abandon a transaction only after the TPC-C workload's TPCC_TXN_TIMEOUT_S (120 s), longer
 than the leak's 60 s timeout, so in 2b the warehouse's clerks wait until the database ends the leak
@@ -53,8 +55,8 @@ from resilience_tests.analysis.degradation import load_ratios
 from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.control.faults.analytics import duration_s
 from resilience_tests.control.faults.base import HeldFault, PhaseAbort, Sampler, register_fault
-from resilience_tests.execution.injectors.connection_leak import (as_int, choose_warehouse, confirm_leak,
-                                                                 free_after_leak)
+from resilience_tests.execution.injectors.connection_leak import (RATE_REACHED, as_int, choose_warehouse,
+                                                                 confirm_leak, free_after_leak)
 from resilience_tests.execution.workload import contract
 from resilience_tests.execution.workload.driver import TPCC_TXN_TIMEOUT_S
 from resilience_tests.execution.workload.markers import (ACKED_JOURNAL, MARKER_JOURNAL, journal_paths,
@@ -503,6 +505,22 @@ class ConnectionLeakFault(HeldFault):
                  f"{rto_decomposer.SLO_P99_MULTIPLIER:g}x for {rto_decomposer.SLO_SUSTAIN_S:g} s straight, counted from "
                  "the moment the leak was ended. Every threshold of this scenario is NEEDS SIGN-OFF (not a Framework row).")
 
+    def run_invalid(self, measured: dict[str, Any]) -> str | None:
+        """2c: the storm the run planned was not delivered -- a level missing, or one whose attempts
+        stayed below RATE_REACHED of its target. That is the harness's shortfall, not the database's:
+        the run is invalid. (A leak that could not fill its limit stays a failed fault_confirmed.)"""
+        if self.plan.mode != "storm" or measured.get("fault_confirmed") is not False:
+            return None
+        c = self.ctx.facts.get("fault_confirmation") or {}
+        limit = int(c.get("limit") or self.limit() or 0)
+        if int(c.get("opened") or 0) < limit:
+            return None
+        reached = list(c.get("rate_reached") or [])
+        return (f"invalid run: the storm was not delivered as planned ({c.get('levels')} of "
+                f"{len(self.plan.storm_levels)} levels ran; share of each level's target reached: {reached}, at least "
+                f"{RATE_REACHED:.0%} needed), so this run says nothing about the database; its measures are kept as "
+                "evidence")
+
     # --- validate --------------------------------------------------------------------------------
 
     def _not(self, name: str, why: str) -> dict[str, Any]:
@@ -733,8 +751,12 @@ class ConnectionLeakFault(HeldFault):
             if busy is not None and busy_base is not None and cores and refused:
                 extra = max(0.0, busy - busy_base) / 100 * cores * (lv["end_mono_ns"] - lv["start_mono_ns"]) / 1e9
                 cpu = round(extra / refused * 1000, 3)
+            started = int(counters.get("started") or 0)
             table.append({"level": i, "share": lv["share"], "rate_target": lv["rate_target"],
                           "rate_reached": reached[i] if i < len(reached) else None, "refused": refused,
+                          "dropped": counters.get("skipped"), "late_max_s": counters.get("late_max_s"),
+                          "late_mean_ms": (round(float(counters.get("late_sum_s") or 0.0) / started * 1000, 2)
+                                           if started else None),
                           "tps": lv["load"].tps, "p99_ms": lv["load"].p99_ms, "tps_ratio": ratios.get("oltp_tps_ratio"),
                           "p99_ratio": ratios.get("oltp_p99_ratio"), "cpu_s_per_1000": cpu,
                           "target_cpu_busy_pct": None if busy is None else round(busy, 1)})
@@ -860,7 +882,9 @@ class ConnectionLeakFault(HeldFault):
                          + (f"; control stored {m.get('control_rate_recorded')}" if "control_rate_recorded" in m else ""))
         for lv in facts.get("storm_levels") or []:
             lines.append(f"  storm level {lv['level']} ({lv['share']:g} x the 100% rate = {lv['rate_target']}/s): reached "
-                         f"{lv['rate_reached']}, refused {lv['refused']}, customers TPS ratio {lv['tps_ratio']} p99 ratio "
+                         f"{lv['rate_reached']}, dropped {lv.get('dropped')}, attempts late by mean "
+                         f"{lv.get('late_mean_ms')} ms max {lv.get('late_max_s')} s, refused {lv['refused']}, "
+                         f"customers TPS ratio {lv['tps_ratio']} p99 ratio "
                          f"{lv['p99_ratio']}, target CPU {lv['target_cpu_busy_pct']}%, CPU s per 1,000 refusals "
                          f"{lv['cpu_s_per_1000']}")
         lines.append(f"  customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  back to "

@@ -14,8 +14,11 @@
 # must always connect, and the customers must keep at least 70% of their TPS and at most 2x their p99
 # at every level. The target's extra CPU per 1,000 refusals is recorded (no published figure exists).
 #
-# Invalid (stopped, never a pass): as NL-N-I02a, plus no pilot result for the node; a level whose
-# attempt rate stayed below 90% of its target fails fault_confirmed. Every threshold is NEEDS SIGN-OFF
+# Invalid (stopped, never a pass): as NL-N-I02a, plus no pilot result for the node; and, after the
+# fault, a storm level that did not run or whose attempt rate stayed below 90% of its target (the
+# harness did not deliver the planned load; the measures are kept as evidence, no verdict). An attempt
+# that comes due while every worker is busy waits for the next free one, at most 1 s behind its
+# schedule, so the storm loses nothing to its own timing. Every threshold is NEEDS SIGN-OFF
 # except structural_integrity_errors == 0 (Framework §16.3).
 id: NL-N-I02c
 name: Connection-slot leak by one module (2c, connection storm)

@@ -13,7 +13,12 @@ cleanup and the kill switch end exactly them. The harness never writes the role 
                      are kept so the run can prove it from pg_xact_status
   storm              the limit filled, then login attempts at the rate the run sets, never more in
                      flight than the cap (a login being refused still holds a slot while its
-                     password is checked, so the storm must not take the last free ones)
+                     password is checked, so the storm must not take the last free ones). The cap's
+                     workers take the scheduled attempts in order; one that comes due while every
+                     worker is busy waits for the next free worker, at most STORM_MAX_LATE_S behind
+                     its schedule, and is dropped (counted) after that or when its level ends. So the
+                     storm never backs off when the database slows, and loses nothing to its own
+                     timing: a worker that comes free does not sit idle while an attempt is due.
 
 A refusal is classified here, where the engine's messages are known: SQLSTATE 53300 is used both
 for the role's limit ("too many connections for role") and for a full server ("sorry, too many
@@ -26,6 +31,7 @@ cluster's OS user, as for the report sessions (analytics.py).
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
 import time
@@ -60,6 +66,7 @@ SERVER_GONE_POLLS = 50
 SERVER_GONE_PAUSE_S = 0.2
 KEEP_STORM_RECORDS = 200         # first storm attempts kept in full, plus every unexpected one
 STORM_TICK_S = 0.05
+STORM_MAX_LATE_S = 1.0           # a scheduled storm attempt still waiting for a worker this long is dropped
 
 SERVER_SETTINGS = ("max_connections", "superuser_reserved_connections", "reserved_connections",
                    "idle_in_transaction_session_timeout", "idle_session_timeout", "log_lock_waits",
@@ -99,6 +106,14 @@ TAGGED_SQL = (f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '
               "AND backend_type = 'client backend'")
 TERMINATE_SQL = (f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
                  f"WHERE application_name = '{LEAK_APPLICATION_NAME}' AND pid <> pg_backend_pid()")
+
+
+def drop_waiting(storm: dict[str, Any]) -> None:
+    """Every storm attempt still waiting for a worker is dropped, counted against its own level."""
+    waiting = storm.get("waiting")
+    while waiting:
+        _, level = waiting.popleft()
+        level["skipped"] += 1
 
 
 def refusal_kind(sqlstate: str | None, message: str | None) -> str:
@@ -283,7 +298,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         self._leak = {"mode": mode, "limit": limit, "started_mono_ns": time.monotonic_ns(), "stopped": False,
                       "stopped_mono_ns": None, "attempts": [], "opened": 0, "leaked": [], "samples": [],
                       "warehouse": warehouse, "storm": {"rate": 0.0, "level": None, "cap": max(1, in_flight_cap),
-                                                         "levels": [], "kept": 0}}
+                                                         "levels": [], "kept": 0, "waiting": collections.deque(),
+                                                         "wake": asyncio.Event()}}
         self._leak_stop = asyncio.Event()
         detail: dict[str, Any] = {"supported": True, "mode": mode, "login": login.user, "limit": limit,
                                   "application_name": LEAK_APPLICATION_NAME}
@@ -355,17 +371,20 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         now = time.monotonic_ns()
         if storm["levels"] and storm["levels"][-1].get("ended_mono_ns") is None:
             storm["levels"][-1]["ended_mono_ns"] = now
+        drop_waiting(storm)                # what still waits belongs to the level that just ended
         storm["rate"], storm["level"] = float(rate_per_s), level
         if rate_per_s > 0:
             storm["levels"].append({"level": level, "rate_target": round(float(rate_per_s), 3), "started_mono_ns": now,
-                                    "ended_mono_ns": None, "due": 0, "skipped": 0, "attempts": 0, "refused": {},
-                                    "opened": 0, "errors": 0, "max_s": 0.0})
+                                    "ended_mono_ns": None, "due": 0, "skipped": 0, "started": 0, "attempts": 0,
+                                    "refused": {}, "opened": 0, "errors": 0, "max_s": 0.0, "late_max_s": 0.0,
+                                    "late_sum_s": 0.0})
 
     async def _storm_loop(self) -> None:
+        """The schedule: one attempt due every 1/rate s, put in the waiting line for the workers."""
         leak, stop = self._leak, self._leak_stop
         assert leak is not None and stop is not None
         storm = leak["storm"]
-        in_flight: set[asyncio.Task[None]] = set()
+        workers = [asyncio.create_task(self._storm_worker(), name=f"leak-storm-{i}") for i in range(storm["cap"])]
         due = time.monotonic()
         try:
             while not stop.is_set():
@@ -378,19 +397,37 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
                 if now < due:
                     await asyncio.sleep(min(due - now, STORM_TICK_S))
                     continue
-                due = max(due + 1.0 / rate, now - 1.0)          # never a burst after a stall
                 level = storm["levels"][-1]
                 level["due"] += 1
-                if len(in_flight) >= storm["cap"]:
-                    level["skipped"] += 1
-                    continue
-                task = asyncio.create_task(self._storm_attempt(level))
-                in_flight.add(task)
-                task.add_done_callback(in_flight.discard)
+                storm["waiting"].append((due, level))
+                due = max(due + 1.0 / rate, now - 1.0)          # never a burst after a stall
+                storm["wake"].set()
         finally:
-            for t in list(in_flight):
+            for t in workers:
                 t.cancel()
-            await asyncio.gather(*in_flight, return_exceptions=True)
+            await asyncio.gather(*workers, return_exceptions=True)
+            drop_waiting(storm)
+
+    async def _storm_worker(self) -> None:
+        """One of the cap's workers: the oldest attempt still due, at once; nothing waiting: sleep
+        until the schedule adds one."""
+        leak = self._leak
+        assert leak is not None
+        storm = leak["storm"]
+        while True:
+            if not storm["waiting"]:
+                storm["wake"].clear()
+                await storm["wake"].wait()
+                continue
+            due, level = storm["waiting"].popleft()
+            late = time.monotonic() - due
+            if late > STORM_MAX_LATE_S or level is not (storm["levels"] or [None])[-1] or storm["rate"] <= 0:
+                level["skipped"] += 1               # too far behind its schedule, or its level is over
+                continue
+            level["started"] += 1
+            level["late_max_s"] = max(level["late_max_s"], round(max(0.0, late), 4))
+            level["late_sum_s"] += max(0.0, late)
+            await self._storm_attempt(level)
 
     async def _storm_attempt(self, level: dict[str, Any]) -> None:
         leak = self._leak
@@ -474,6 +511,7 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
             if storm["levels"] and storm["levels"][-1].get("ended_mono_ns") is None:
                 storm["levels"][-1]["ended_mono_ns"] = time.monotonic_ns()
             storm["rate"] = 0.0
+            drop_waiting(storm)
             for rec in leak["leaked"]:
                 rec["closing"] = True
         if not tasks and not conns:

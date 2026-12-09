@@ -50,12 +50,13 @@ class Leak:
     sessions = 20
     refusal = ("role_limit", 0.02)
     probe_ok = True
+    reach = 1.0                       # share of each storm level's scheduled attempts that started
     calls: list[str] = []
 
 
 def reset_leak() -> None:
     Leak.settings, Leak.in_use, Leak.running, Leak.mode, Leak.started_ns = dict(SETTINGS), 70, False, "", 0
-    Leak.attempts, Leak.levels, Leak.sessions, Leak.calls = [], [], 20, []
+    Leak.attempts, Leak.levels, Leak.sessions, Leak.calls, Leak.reach = [], [], 20, [], 1.0
     Leak.refusal, Leak.probe_ok = ("role_limit", 0.02), True
 
 
@@ -92,8 +93,10 @@ class LeakEngine(OutageAdapter):
             last = Leak.levels[-1]
             last["ended_mono_ns"] = now
             due = int(last["rate_target"] * (now - last["started_mono_ns"]) / 1e9)
+            started = int(due * Leak.reach)
             kind, seconds = Leak.refusal
-            last.update(due=due, attempts=due, refused={kind: due}, max_s=seconds)
+            last.update(due=due, started=started, skipped=due - started, attempts=started, refused={kind: started},
+                        max_s=seconds)
         if rate_per_s > 0:
             Leak.levels.append({"level": level, "rate_target": rate_per_s, "started_mono_ns": now, "ended_mono_ns": None,
                                 "due": 0, "skipped": 0, "attempts": 0, "refused": {}, "opened": 0, "errors": 0,
@@ -236,6 +239,17 @@ def test_2c_every_level_runs_with_its_own_window_and_the_run_passes(leak_env):
     assert m["fault_confirmed"] is True and isinstance(m["storm_tps_ratio_min"], float)
     levels = results["facts"]["storm_levels"]
     assert [lv["rate_target"] for lv in levels] == [10.0, 20.0, 40.0]
+    assert not [e for e in ledger_for(leak_env).outstanding() if e.run_id == results["run_id"]]
+
+
+def test_2c_whose_storm_fell_short_is_invalid_with_its_measures_kept(leak_env):
+    Leak.reach = 0.87                 # as on 8 Dec 2026: the top level's attempts fell short of 90%
+    results = storm(leak_env)
+    assert results["status"] == "aborted", why(results)
+    assert "invalid run: the storm was not delivered as planned" in str(results["error"])
+    assert results["verdict"] is None
+    m = results["measured"]
+    assert m["fault_confirmed"] is False and m["leak_refusals_wrong"] == 0 and m["rpo_txn"] == 0
     assert not [e for e in ledger_for(leak_env).outstanding() if e.run_id == results["run_id"]]
 
 

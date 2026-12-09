@@ -149,6 +149,12 @@ class FaultBehaviour:
         """This fault's own measures, taken last in validate."""
         return {}
 
+    def run_invalid(self, measured: dict[str, Any]) -> str | None:
+        """Validate, after every measure: why this run says nothing about the system under test
+        (the harness did not deliver the fault it planned), or None. A reason makes the run
+        invalid: its measures are kept as evidence and no verdict is issued (never a pass)."""
+        return None
+
     @classmethod
     def summary_lines(cls, r: dict[str, Any]) -> list[str]:
         """Report: the lines this fault adds to summary.txt, built from the results file alone

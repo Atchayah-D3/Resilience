@@ -1291,6 +1291,10 @@ class TestOrchestrator:
         if fault_not_landed:
             # a statement about the run, not the database: no verdict is issued
             raise PhaseAbort(fault_not_landed)
+        invalid = self.fault_behaviour.run_invalid(m)
+        if invalid:
+            # the harness did not deliver the planned fault: as above, no verdict
+            raise PhaseAbort(invalid)
         self.facts["not_measured"] = dict(self.not_measured)
         self.verdict = threshold_eval.evaluate(self.scenario.accept, m, self.not_measured)
         return {"verdict": "pass" if self.verdict.passed else "fail"}
