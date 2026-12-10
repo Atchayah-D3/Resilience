@@ -115,10 +115,9 @@ async def calibrate(profile: EnvProfile, node: Node, folder: Path, workload_file
     current = await cal.current_fingerprint(adapter, node, workload.used, run_settings)
     record["fingerprint"] = cal.stored_fingerprint(current)
     previous = store.latest_for(current)      # drift guard: the same database state only (FR-007)
-    if previous is not None:
-        backlog = cal.fit(previous, current, clock())["backlog"]
-        if backlog:
-            return refuse(backlog[0] + "; let autovacuum catch up before calibrating (normal is a steady state)")
+    backlog = cal.vacuum_backlog(current.get("vacuum"))
+    if backlog:
+        return refuse(backlog[0] + "; let autovacuum catch up before calibrating (normal is a steady state)")
     collector = Collector()
     running = ([DbActivitySampler(adapter, collector), HostStatsSampler(node, collector), ServiceLoadSampler(node, collector)]
                if samplers else [])
@@ -143,6 +142,9 @@ async def calibrate(profile: EnvProfile, node: Node, folder: Path, workload_file
             if now >= next_progress:
                 say(f"  {(now - start) / 60:.0f} of {minutes:g} min")
                 next_progress += PROGRESS_EVERY_S
+                during = cal.scenario_problems(st.read_marks(folder), start, now)
+                if during:          # a scenario started on the workload: not normal any more, stop now
+                    return refuse(during[0])
             await sleep(min(5.0, max(0.0, end_at - clock())))
     finally:
         for s in running:
@@ -231,7 +233,9 @@ def _constants() -> dict[str, Any]:
     return {"high_normal_percentile": cal.HIGH_NORMAL_PERCENTILE, "low_normal_percentile": cal.LOW_NORMAL_PERCENTILE,
             "min_separate_windows": cal.MIN_SEPARATE_WINDOWS, "slide_step_s": cal.SLIDE_STEP_S,
             "keep_up_share": cal.KEEP_UP_SHARE, "max_error_share": cal.MAX_ERROR_SHARE,
-            "drift_guard": cal.DRIFT_GUARD, "max_age_s": cal.MAX_AGE_S, "data_lower_slack": cal.DATA_LOWER_SLACK}
+            "drift_guard": cal.DRIFT_GUARD, "max_age_s": cal.MAX_AGE_S, "data_lower_slack": cal.DATA_LOWER_SLACK,
+            "baseline_p99_factor": cal.BASELINE_P99_FACTOR, "baseline_tps_share": cal.BASELINE_TPS_SHARE,
+            "vacuum_behind_factor": cal.VACUUM_BEHIND_FACTOR, "vacuum_behind_s": cal.VACUUM_BEHIND_S}
 
 
 async def with_settings(profile: EnvProfile, node: Node, run_settings: Mapping[str, str], tag: str,

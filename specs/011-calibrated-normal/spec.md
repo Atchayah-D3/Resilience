@@ -190,8 +190,10 @@ the baseline's other load next to the calibration's.
 - **Calibration too old**: treated as missing (the age limit catches slow drift nobody named).
 - **Data grew past the calibrated range mid-session**: expected misfit, guarded re-calibration, or
   the session stops if re-calibration is not allowed.
-- **Dead-row backlog**: out of range; the next scenario waits for autovacuum to catch up or the
-  session stops; a calibration is never taken on a backlog.
+- **Dead-row backlog** (a table autovacuum has fallen behind on): before a scenario it is waited out
+  for up to 15 minutes, looking every 30 s (NEEDS SIGN-OFF); caught up, the scenario runs; still
+  behind, only that scenario is not run (reported with the reason) and the next one is checked again
+  after its cooldown. A calibration is never taken on a backlog.
 - **Target VM resized, engine upgraded, workload behaviour changed** (for example the clerks'
   give-up limit): the fingerprint no longer matches, a new calibration is required.
 - **A scenario with a speed-affecting server setting**: needs its own calibration record taken with
@@ -231,7 +233,11 @@ the baseline's other load next to the calibration's.
   (NEEDS SIGN-OFF: at least about 95% of it), had no errors beyond the workload's normal business
   rollbacks, and no outage; otherwise it MUST be refused with the reason and not stored.
 - **FR-006**: A calibration MUST be refused before measuring if the database has a dead-row backlog
-  outside the steady-state range; it MUST NOT be taken on a freshly vacuumed database by design.
+  -- a table autovacuum has fallen behind on: dead rows past 1.5x the table's own autovacuum trigger,
+  no vacuum running on it and none for 10 minutes (NEEDS SIGN-OFF; changed on 10 Dec 2026 from "the
+  dead-row share above what the calibration saw", which refused normal running about an hour after a
+  load because autovacuum waits until about 20% of a table is dead); it MUST NOT be taken on a freshly
+  vacuumed database by design.
 - **FR-007**: A new calibration MUST be compared with the previous accepted one for the same
   fingerprint; a difference beyond the drift guard in either direction (NEEDS SIGN-OFF: e.g. 20% in
   high-normal response time) MUST be flagged and MUST NOT be used automatically.

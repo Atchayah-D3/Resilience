@@ -128,7 +128,7 @@ def fp(**over):
          "limits": {}, "workload": {"used": {"rate_tps": 1200}}, "run_settings": {}}
     f.update(over)
     f["static_hash"] = cal.static_hash(f)
-    return {**f, "database_bytes": 38e9, "dead_share": 0.01}
+    return {**f, "database_bytes": 38e9, "dead_share": 0.01, "vacuum": []}
 
 
 def record(rid="calibration-a-1", status="accepted", database_bytes=(37e9, 39e9)):
@@ -227,3 +227,72 @@ def test_a_calibration_made_at_start_that_is_refused_is_never_used(session, monk
     w.calibrate_fn = lambda why: {"id": "calibration-bad", "status": "refused", "reasons": ["did not keep up"]}
     w.start()
     assert w.calibration is None and "is refused and cannot be used: did not keep up" in w.refusal
+
+
+# --- a dead-row backlog before a scenario: waited out, never a reason to skip the rest ----------------
+
+BEHIND = {"table": "resilience_tpcc.stock", "dead": 9_000_000, "trigger": 5_638_061, "vacuuming": False,
+          "since_vacuum_s": 9_000}
+
+
+def with_vacuum(tables):
+    return {**fp(), "vacuum": tables}
+
+
+def test_without_a_backlog_a_scenario_does_not_wait(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make()
+    w.start()
+    assert w.before_scenario("NL-N-I03a") == [] and w.backlog_waits == []
+
+
+def test_a_backlog_that_clears_is_waited_out_and_the_scenario_runs(session, monkeypatch):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make(backlog_wait_s=900, backlog_poll_s=30)
+    w.start()
+    looks = iter([with_vacuum([BEHIND]), with_vacuum([BEHIND]), with_vacuum([BEHIND]), with_vacuum([])])
+    w.fingerprint_fn = lambda: next(looks)
+    assert w.before_scenario("NL-N-I03c") == [] and w.unhealthy is None
+    assert w.backlog_waits == [{"scenario": "NL-N-I03c", "waited_s": 90.0, "cleared": True,
+                                "backlog": w.backlog_waits[0]["backlog"], "still": []}]
+    assert "autovacuum is behind on resilience_tpcc.stock" in w.backlog_waits[0]["backlog"][0]
+
+
+def test_a_backlog_that_stays_skips_only_that_scenario_and_the_next_one_is_checked_again(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make(backlog_wait_s=120, backlog_poll_s=30)
+    w.start()
+    state["current"] = with_vacuum([BEHIND])
+    problems = w.before_scenario("NL-N-I03c")
+    assert "autovacuum did not catch up within 2 min before NL-N-I03c" in problems[0]
+    assert "session goes on" in problems[0] and w.unhealthy is None          # the rest are not skipped
+    assert w.not_run == [{"scenario": "NL-N-I03c", "reason": problems[0]}]
+    assert w.backlog_waits[0]["waited_s"] == 120 and w.backlog_waits[0]["cleared"] is False
+    state["current"] = with_vacuum([])                                        # autovacuum caught up meanwhile
+    assert w.before_scenario("NL-N-I03d") == [] and w.summary()["not_run"][0]["scenario"] == "NL-N-I03c"
+
+
+def test_an_unexpected_change_during_a_backlog_still_stops_the_session(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    w = make(backlog_wait_s=60, backlog_poll_s=30)
+    w.start()
+    state["current"] = {**fp(settings={"max_wal_size": "4096"}), "vacuum": [BEHIND]}
+    problems = w.before_scenario("NL-N-I03c")
+    assert "changed during the session" in problems[0] and "not healthy before NL-N-I03c" in w.unhealthy
+    assert w.backlog_waits == []                                              # no point waiting: it does not fix itself
+
+
+def test_a_backlog_at_session_start_is_waited_out_before_the_first_scenario(session):
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    state["current"] = with_vacuum([BEHIND])
+    w = make(backlog_wait_s=60, backlog_poll_s=30)
+    w.start()
+    assert w.refusal is None and w.calibration["id"] == "calibration-a-1"     # not refused at the start
+    looks = iter([with_vacuum([BEHIND]), with_vacuum([])])                    # still behind, then caught up
+    w.fingerprint_fn = lambda: next(looks)
+    assert w.before_scenario("NL-N-I03a") == [] and w.backlog_waits[0]["cleared"] is True

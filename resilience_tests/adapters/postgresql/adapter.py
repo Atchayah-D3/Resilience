@@ -310,6 +310,25 @@ SELECT version() AS engine,
           FROM pg_settings WHERE source = ANY($1::text[])) AS settings"""
 
 
+# Each user table against its own autovacuum trigger (PostgreSQL vacuums a table once its dead rows
+# pass autovacuum_vacuum_threshold + autovacuum_vacuum_scale_factor x its rows; a table's own
+# storage parameters override the server's), whether a vacuum runs on it now, and how long ago it
+# was last vacuumed. Read only.
+VACUUM_STATE_SQL = """
+SELECT s.relid::regclass::text AS table_name, s.n_dead_tup AS dead,
+       coalesce(o.threshold, current_setting('autovacuum_vacuum_threshold')::float8)
+         + coalesce(o.scale, current_setting('autovacuum_vacuum_scale_factor')::float8) * greatest(c.reltuples, 0)
+         AS vacuum_trigger,
+       EXISTS (SELECT 1 FROM pg_stat_progress_vacuum p WHERE p.relid = s.relid) AS vacuuming,
+       extract(epoch FROM now() - greatest(s.last_vacuum, s.last_autovacuum))::float8 AS since_vacuum_s
+  FROM pg_stat_user_tables s
+  JOIN pg_class c ON c.oid = s.relid
+  LEFT JOIN LATERAL (
+       SELECT max(CASE WHEN option_name = 'autovacuum_vacuum_threshold' THEN option_value::float8 END) AS threshold,
+              max(CASE WHEN option_name = 'autovacuum_vacuum_scale_factor' THEN option_value::float8 END) AS scale
+         FROM pg_options_to_table(c.reloptions)) o ON true"""
+
+
 class PostgreSQLSession(DatabaseSession):
     def __init__(self, conn: asyncpg.Connection) -> None:
         self._conn = conn
@@ -780,11 +799,16 @@ class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMix
         conn = await self._connect(timeout_s=10.0)
         try:
             row = await conn.fetchrow(STATE_FINGERPRINT_SQL, list(CONFIGURED_SOURCES))
+            tables = await conn.fetch(VACUUM_STATE_SQL)
         finally:
             await conn.close()
         dead, live = int(row["dead"]), int(row["live"])
         return {"engine": row["engine"], "settings": json.loads(row["settings"]),
-                "database_bytes": int(row["database_bytes"]), "dead_share": dead / (dead + live) if dead + live else 0.0}
+                "database_bytes": int(row["database_bytes"]), "dead_share": dead / (dead + live) if dead + live else 0.0,
+                "vacuum": [{"table": t["table_name"], "dead": int(t["dead"]), "trigger": float(t["vacuum_trigger"]),
+                            "vacuuming": bool(t["vacuuming"]),
+                            "since_vacuum_s": None if t["since_vacuum_s"] is None else float(t["since_vacuum_s"])}
+                           for t in tables]}
 
     async def close_watched_sessions(self) -> None:
         conn, self._sessions_conn = self._sessions_conn, None

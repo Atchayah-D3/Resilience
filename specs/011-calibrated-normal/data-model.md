@@ -48,7 +48,7 @@ never loaded or compared with again). Only `accepted` and `approved` are ever lo
 | `workload` | used settings + clerk constants | unexpected |
 | `run_settings` | a scenario's speed-affecting server settings (normally `{}`) | unexpected |
 | `static_hash` | SHA-256 of the canonical JSON of the six parts above | lookup key |
-| (current only) `database_bytes`, `dead_share`, `now` | compared with the record's `ranges` and age | growth/age: expected; backlog |
+| (current only) `database_bytes`, `dead_share`, `vacuum`, `now` | size and age compared with the record's `ranges` and age; `vacuum` (per table: dead rows, autovacuum trigger, vacuuming now, seconds since the last vacuum) judged on its own | growth/age: expected; a table autovacuum is behind on: backlog |
 
 ## Fit
 

@@ -25,7 +25,7 @@ NORMAL = {"60": {"window_s": 60, "high_normal_p99_ms": 95.0, "low_normal_tps": 1
 class StateAdapter:
     async def state_fingerprint(self):
         return {"engine": "PostgreSQL 17.11", "settings": {"max_wal_size": "1024"}, "database_bytes": 38e9,
-                "dead_share": 0.01}
+                "dead_share": 0.01, "vacuum": []}
 
 
 @pytest.fixture

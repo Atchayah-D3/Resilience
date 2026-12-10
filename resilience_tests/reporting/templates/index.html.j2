@@ -24,6 +24,13 @@
   <td>{% for w, n in c.normal.items() %}<div>{{ w }} s: {{ n.high_normal_p99_ms }} ms / {{ n.low_normal_tps }} TPS</div>{% endfor %}</td>
   <td class="mono">{{ c.previous or "" }}{% if c.drift %}{% for w, d in c.drift.items() %}<div>{{ w }} s: p99 x{{ d.p99 }}, TPS x{{ d.tps }}</div>{% endfor %}{% endif %}</td></tr>
 {% endfor %}</table>{% endif %}
+{% if workload.backlog_waits %}<h3>Waits for autovacuum before a scenario</h3>
+<table><tr><th>Before</th><th>Waited</th><th>Outcome</th><th>Backlog</th></tr>
+{% for b in workload.backlog_waits %}<tr><td class="mono">{{ b.scenario }}</td><td>{{ b.waited_s|round|int }} s</td>
+  <td><span class="badge s-{{ 'passed' if b.cleared else 'failed' }}">{{ "caught up" if b.cleared else "still behind: not run" }}</span></td>
+  <td>{% for x in b.backlog %}<div class="muted">{{ x }}</div>{% endfor %}</td></tr>
+{% endfor %}</table>{% endif %}
+{% for n in workload.not_run %}<div class="banner err">{{ n.scenario }} not run: {{ n.reason }}</div>{% endfor %}
 {% if workload.unhealthy %}<div class="banner err">{{ workload.unhealthy }}</div>{% endif %}
 {% for p in workload.problems %}<div class="banner err">{{ p }}</div>{% endfor %}
 <h2>Scenarios</h2>

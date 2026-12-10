@@ -480,7 +480,11 @@ It also records the machine during the span (CPU by kind, iowait, steal, swap, a
 database's own CPU and memory, the other software's CPU): what "near normal" means for CPU and
 memory, recorded and never judged. A calibration is refused while a scenario runs on the workload.
 A calibration is `accepted` only if the workload kept ≥ 95% of its rate with no errors or gaps; one
-that drifted more than 20% from the previous is `flagged` until approved. Every value that is not
+that drifted more than 20% from the previous of the same setup is `flagged` until approved (or
+withdrawn with `--withdraw` when found wrong). A **dead-row backlog** is a table autovacuum has fallen behind on
+(dead rows past 1.5x its own autovacuum trigger, no vacuum running, none for 10 min); dead rows
+growing towards autovacuum's trigger are normal running. Before a scenario a backlog is waited out
+(up to 15 min); if it stays, only that scenario is not run and the session goes on. Every value that is not
 the Framework's is a named constant marked NEEDS SIGN-OFF in `execution/workload/calibration.py`.
 
 ### Reports (Arch §10.4)

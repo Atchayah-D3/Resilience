@@ -490,7 +490,7 @@ def calibrated(env, monkeypatch, sc):
     fp["static_hash"] = cal.static_hash(fp)
 
     async def current(adapter, node, used, run_settings=None):
-        return {**fp, "database_bytes": 1e9, "dead_share": 0.0}
+        return {**fp, "database_bytes": 1e9, "dead_share": 0.0, "vacuum": []}
     monkeypatch.setattr(orch.calibration, "current_fingerprint", current)
     # the check before the baseline looks at the last 60 s; this test's workload has run only seconds
     real_check = att.rec.check

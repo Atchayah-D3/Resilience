@@ -325,7 +325,9 @@ class CoreAdapter(ABC):
         """Read only: what a calibration of normal depends on in the database itself
         (calibration.py): {"engine": version text, "settings": {name: value} of every setting the
         operator configured (configuration files, command line), "database_bytes": the database's
-        size, "dead_share": dead rows / all rows of the user tables}."""
+        size, "dead_share": dead rows / all rows of the user tables, "vacuum": per user table
+        {"table", "dead", "trigger": the dead rows at which autovacuum vacuums it, "vacuuming": a
+        vacuum runs on it now, "since_vacuum_s": seconds since its last vacuum, None if never}}."""
         raise NotImplementedError(f"{type(self).__name__} cannot describe its state for a calibration")
 
     async def watched_sessions(self, apps: Sequence[str], backend_types: Sequence[str],

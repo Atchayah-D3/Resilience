@@ -22,8 +22,11 @@ above is then judged against it -- for the first scenario too, which makes it th
 check. Before every scenario the state is compared with the calibration's fingerprint: an expected
 misfit (too old, the data grown past its range) is re-calibrated under guards when asked (no
 outstanding change in the ledger, the workload healthy), an unexpected one (a setting, the engine,
-the machine, the workload's behaviour changed; a dead-row backlog) stops the session with what
-changed. No usable calibration fails the first scenario with the command to make one.
+the machine, the workload's behaviour changed) stops the session with what changed. A dead-row
+backlog (a table autovacuum has fallen behind on) can clear by itself: it is waited out for up to
+BACKLOG_WAIT_S, looking every BACKLOG_POLL_S; still there, only that scenario is not run and the
+next one is checked again after its cooldown. No usable calibration fails the first scenario with
+the command to make one.
 """
 
 from __future__ import annotations
@@ -72,6 +75,11 @@ class CommonWorkload:
     calibration: dict[str, Any] | None = None
     calibrations: list[dict[str, Any]] = field(default_factory=list)   # every one used or made, for index.html
     refusal: str | None = None               # no usable calibration: the first scenario fails with this
+    backlog_wait_s: float = cal.BACKLOG_WAIT_S
+    backlog_poll_s: float = cal.BACKLOG_POLL_S
+    backlog_waits: list[dict[str, Any]] = field(default_factory=list)   # every wait for autovacuum, for index.html
+    not_run: list[dict[str, str]] = field(default_factory=list)        # scenarios not run while the session went on
+    _only_this_scenario: bool = False
     # seams for the unit tests: the current fingerprint, a calibration run, the ledger's outstanding entries
     fingerprint_fn: Any = None
     calibrate_fn: Any = None
@@ -159,6 +167,10 @@ class CommonWorkload:
             why = "none was taken for this database state"
         else:
             f = cal.fit(latest, current)
+            if f["backlog"] and not (f["unexpected"] or f["expected"]):
+                # it fits apart from a backlog: that is waited out before the first scenario
+                self._use(latest, "stored, fits this database state (an autovacuum backlog is waited out first)")
+                return
             why = f"{latest['id']} no longer fits: " + "; ".join(f["unexpected"] + f["expected"] + f["backlog"])
         if not self.calibrate_if_needed:
             self.refusal = cal.missing_message(self.profile.name, self._workload_file(), why)
@@ -170,15 +182,43 @@ class CommonWorkload:
             self.refusal = (f"the calibration made at session start is {made.get('status')} and cannot be used: "
                             + "; ".join(made.get("reasons") or []))
 
+    def _wait_for_autovacuum(self, scenario_id: str, f: dict[str, Any]) -> dict[str, Any]:
+        """A backlog before a scenario: look again every backlog_poll_s, up to backlog_wait_s, until
+        autovacuum has caught up (or something unexpected shows). Recorded either way."""
+        self.say(f"before {scenario_id}: {f['backlog'][0]}; waiting up to {self.backlog_wait_s / 60:g} min "
+                 "for autovacuum to catch up")
+        first, waited = list(f["backlog"]), 0.0
+        for _ in range(max(1, int(self.backlog_wait_s // self.backlog_poll_s))):
+            time.sleep(self.backlog_poll_s)
+            waited += self.backlog_poll_s
+            f = cal.fit(self.calibration or {}, self._current())
+            if not f["backlog"] or f["unexpected"]:
+                break
+        cleared = not f["backlog"]
+        self.backlog_waits.append({"scenario": scenario_id, "waited_s": waited, "cleared": cleared,
+                                   "backlog": first, "still": list(f["backlog"])})
+        self.say(f"autovacuum caught up after about {waited:.0f} s" if cleared
+                 else f"autovacuum did not catch up within {waited:.0f} s")
+        return f
+
     def check_calibration(self, scenario_id: str) -> list[str]:
-        """Before a scenario: the session's calibration still describes the database state. Expected
-        misfits are re-calibrated under guards when asked; anything else stops the session."""
+        """Before a scenario: the session's calibration still describes the database state. A
+        backlog is waited out (only this scenario is not run if it stays); expected misfits are
+        re-calibrated under guards when asked; an unexpected change stops the session."""
         if self.calibration is None:
             return []
         f = cal.fit(self.calibration, self._current())
         if f["ok"]:
             return []
-        if f["unexpected"] or f["backlog"]:
+        if f["backlog"] and not f["unexpected"]:
+            f = self._wait_for_autovacuum(scenario_id, f)
+            if f["ok"]:
+                return []
+            if f["backlog"] and not f["unexpected"]:
+                self._only_this_scenario = True
+                return [f"autovacuum did not catch up within {self.backlog_wait_s / 60:g} min before {scenario_id}, "
+                        "so it is not run (the session goes on with the next scenario): " + "; ".join(f["backlog"])]
+        if f["unexpected"]:
             return ["the database state changed during the session, so the calibration "
                     f"{self.calibration['id']} no longer describes it (not re-calibrated over an unexpected change): "
                     + "; ".join(f["unexpected"] + f["backlog"])]
@@ -206,6 +246,7 @@ class CommonWorkload:
             self.say(f"cooldown {self.cooldown_s:g} s before {scenario_id}")
             time.sleep(self.cooldown_s)
         self.scenarios_run += 1
+        self._only_this_scenario = False
         if self.refusal is not None:
             problems = [self.refusal]
         else:
@@ -213,6 +254,8 @@ class CommonWorkload:
                 AttachedWorkload(self.folder, None, calibration=self.calibration), self.health_wait_s)
         if problems and self.refusal is not None:
             self.unhealthy = f"not run before {scenario_id}: {self.refusal}"
+        elif problems and self._only_this_scenario:
+            self.not_run.append({"scenario": scenario_id, "reason": "; ".join(problems)})
         elif problems:
             self.unhealthy = f"the common workload is not healthy before {scenario_id}: " + "; ".join(problems)
         return problems
@@ -245,6 +288,7 @@ class CommonWorkload:
             "window_wall": [self.started_wall, self.ended_wall],
             "grafana_link": self._grafana_link(),
             "calibrations": list(self.calibrations),
+            "backlog_waits": list(self.backlog_waits), "not_run": list(self.not_run),
         }
 
     def _grafana_link(self) -> str | None:

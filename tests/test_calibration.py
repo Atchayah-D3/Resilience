@@ -133,7 +133,7 @@ def record(**over):
 
 
 def current(**over):
-    c = {**fingerprint(), "database_bytes": 38e9, "dead_share": 0.02}
+    c = {**fingerprint(), "database_bytes": 38e9, "dead_share": 0.02, "vacuum": []}
     c.update(over)
     return c
 
@@ -162,10 +162,38 @@ def test_age_and_growth_are_expected_misfits():
     assert cal.fit(record(), current(database_bytes=36e9), now=9000.0)["ok"] is True     # within the 5% slack
 
 
-def test_a_dead_row_backlog_is_its_own_case():
-    f = cal.fit(record(), current(dead_share=0.20), now=9000.0)
+# what .14 showed at 15:15 on 10 Dec 2026 under the common workload: normal running
+NORMAL_RUNNING = [
+    {"table": "resilience_tpcc.warehouse", "dead": 616, "trigger": 107, "vacuuming": False, "since_vacuum_s": 51},
+    {"table": "resilience_tpcc.district", "dead": 1320, "trigger": 616, "vacuuming": False, "since_vacuum_s": 52},
+    {"table": "resilience_tpcc.stock", "dead": 4_598_445, "trigger": 5_638_061, "vacuuming": False, "since_vacuum_s": 5_100},
+    {"table": "resilience_tpcc.order_line", "dead": 8_637_550, "trigger": 18_805_776, "vacuuming": False,
+     "since_vacuum_s": 5_070}]
+
+
+def test_dead_rows_in_normal_running_are_not_a_backlog():
+    """Big tables below their autovacuum trigger, and small busy tables past it between their
+    once-a-minute vacuums: what autovacuum does when it keeps up. The old rule (7.95% of all rows,
+    from what the calibration saw in its first 2 hours) refused this database."""
+    assert cal.vacuum_backlog(NORMAL_RUNNING) == []
+    assert cal.fit(record(), current(dead_share=0.0797, vacuum=NORMAL_RUNNING), now=9000.0)["ok"] is True
+
+
+def test_a_table_autovacuum_has_fallen_behind_on_is_a_backlog():
+    behind = {"table": "resilience_tpcc.order_line", "dead": 30_000_000, "trigger": 18_805_776, "vacuuming": False,
+              "since_vacuum_s": 7_200}
+    f = cal.fit(record(), current(vacuum=NORMAL_RUNNING + [behind]), now=9000.0)
     assert f["backlog"] and f["unexpected"] == [] and f["expected"] == []
-    assert cal.fit(record(), current(dead_share=0.04), now=9000.0)["ok"] is True      # steady state
+    assert "autovacuum is behind on resilience_tpcc.order_line" in f["backlog"][0] and "1.6x" in f["backlog"][0]
+    assert cal.vacuum_backlog([{**behind, "vacuuming": True}]) == []                 # being cleaned now
+    assert cal.vacuum_backlog([{**behind, "since_vacuum_s": 120}]) == []             # vacuumed 2 min ago
+    assert cal.vacuum_backlog([{**behind, "dead": 25_000_000}]) == []                # 1.33x: autovacuum's turn soon
+    assert "never vacuumed" in cal.vacuum_backlog([{**behind, "since_vacuum_s": None}])[0]
+
+
+def test_an_unreadable_autovacuum_state_is_never_assumed_fine():
+    assert cal.vacuum_backlog(None) == ["the tables' autovacuum state could not be read"]
+    assert cal.fit(record(), current(vacuum=None), now=9000.0)["backlog"]
 
 
 def test_logging_only_settings_reuse_the_normal_calibration():
@@ -295,7 +323,7 @@ class StateAdapter:
         self.settings = settings
 
     async def state_fingerprint(self):
-        return {"engine": "PostgreSQL 17.11", "settings": dict(self.settings), "database_bytes": 38e9, "dead_share": 0.01}
+        return {"engine": "PostgreSQL 17.11", "settings": dict(self.settings), "database_bytes": 38e9, "dead_share": 0.01, "vacuum": []}
 
 
 def test_the_current_fingerprint_joins_database_machine_and_workload(monkeypatch):
@@ -353,3 +381,8 @@ def test_machine_samples_are_stored_beside_a_record_and_never_read_as_one(tmp_pa
     store.save(record())
     path = store.save_samples("calibration-w-1", [{"source": "host_stats", "us": 1}])
     assert path.name == "calibration-w-1-machine.jsonl.gz" and [r["id"] for r in store.records()] == ["calibration-w-1"]
+
+
+def test_a_trigger_of_zero_is_still_judged_never_a_crash():
+    t = {"table": "t", "dead": 10, "trigger": 0.0, "vacuuming": False, "since_vacuum_s": 3600}
+    assert "autovacuum is behind on t" in cal.vacuum_backlog([t])[0]

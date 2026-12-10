@@ -87,8 +87,10 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
     settings (a scenario's speed-affecting server settings, empty for the normal record). Hashed
     (SHA-256 of canonical JSON) for lookup; the parts are kept for naming differences.
   - **Ranges**: database size seen during calibration (valid from `DATA_LOWER_SLACK = 5%` below its
-    minimum up to its maximum); dead-row share seen (a **backlog** = above
-    max(1.5 × the highest seen, highest seen + 2 points)); age ≤ `MAX_AGE_S = 7 days`. NEEDS SIGN-OFF.
+    minimum up to its maximum); dead-row share seen (recorded for the
+    reports); age ≤ `MAX_AGE_S = 7 days`. NEEDS SIGN-OFF. A **backlog** is judged per table against
+    autovacuum itself (10 Dec 2026): dead rows past `VACUUM_BEHIND_FACTOR = 1.5` × the table's
+    autovacuum trigger, no vacuum running on it and none for `VACUUM_BEHIND_S = 600` s.
 - **Rationale**: the review's points 3 and 5; behaviour constants fingerprinted automatically
   (cannot be forgotten, a log-message change does not force a re-calibration).
 
@@ -98,8 +100,8 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
   **expected** (age passed; database grown above the range) → re-calibrate when asked;
   **unexpected** (any static difference: version, settings, machine, limits, workload behaviour,
   run settings) → stop, naming each difference;
-  **backlog** (dead-row share above the range) → stop with the reason (waiting for autovacuum is a
-  later improvement).
+  **backlog** (a table autovacuum has fallen behind on, `vacuum_backlog`) → stop with the reason
+  (waiting for autovacuum is a later improvement).
   At session start, "no record matches the static part" is **missing** → calibrate when asked,
   else refuse with the command.
 
@@ -108,7 +110,9 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
 - **Decision**: after the workload runs past its warm-up, `ensure_calibration()`: use the newest
   accepted/approved record matching the static fingerprint and ranges; otherwise calibrate now
   (`--calibrate-if-needed`), else mark the session unhealthy with the command. `before_scenario`:
-  cooldown → fit check against the session's record (expected → guarded re-calibration when asked:
+  cooldown → fit check against the session's record (a backlog → waited out, `BACKLOG_WAIT_S` 900 s
+  looking every `BACKLOG_POLL_S` 30 s; still there → only this scenario not run, the session goes on;
+  an unexpected change → the session stops; expected → guarded re-calibration when asked:
   only with no outstanding ledger entry and after the health check passes; result used only if
   accepted) → health check against the calibration. The first scenario's health check is the
   session-start check (replaces the session reference). Each calibration used or made is appended

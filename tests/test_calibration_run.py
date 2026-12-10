@@ -33,8 +33,8 @@ def folder_with(path, **kw):
 
 
 class FakeAdapter:
-    def __init__(self, change_after=None, dead=0.01):
-        self.calls, self.change_after, self.dead = 0, change_after, dead
+    def __init__(self, change_after=None, dead=0.01, vacuum=()):
+        self.calls, self.change_after, self.dead, self.vacuum = 0, change_after, dead, list(vacuum)
 
     async def state_fingerprint(self):
         self.calls += 1
@@ -42,7 +42,7 @@ class FakeAdapter:
         if self.change_after is not None and self.calls > self.change_after:
             settings["work_mem"] = "65536"                  # someone changed it during the calibration
         return {"engine": "PostgreSQL 17.11", "settings": settings, "database_bytes": 38e9 + self.calls * 1e6,
-                "dead_share": self.dead}
+                "dead_share": self.dead, "vacuum": self.vacuum}
 
 
 @pytest.fixture
@@ -130,11 +130,13 @@ def test_an_outstanding_ledger_entry_refuses_before_measuring(setup):
 
 
 def test_a_dead_row_backlog_refuses_before_measuring(setup):
+    """Even with no earlier calibration to compare with: autovacuum behind on a table now."""
     profile, tmp = setup
     folder = folder_with(tmp / "w", samples=samples(1800), used=USED)
-    run(profile, folder)                                   # the previous calibration saw 1% dead rows
-    record, _, _ = run(profile, folder, adapter=FakeAdapter(dead=0.20))
-    assert record["status"] == "refused" and "backlog" in record["reasons"][0]
+    behind = {"table": "resilience_tpcc.stock", "dead": 9_000_000, "trigger": 5_638_061, "vacuuming": False,
+              "since_vacuum_s": 9_000}
+    record, _, _ = run(profile, folder, adapter=FakeAdapter(vacuum=[behind]))
+    assert record["status"] == "refused" and "autovacuum is behind on resilience_tpcc.stock" in record["reasons"][0]
 
 
 def test_a_state_change_during_the_calibration_refuses_it(setup):
@@ -193,3 +195,26 @@ def test_the_withdraw_command_needs_a_reason_and_takes_the_record_out_of_use(set
     assert cb.main(["--env", "e2-u22-3", "--withdraw", first["id"], "--reason", "disturbed span"]) == 0
     assert store.load(first["id"])["status"] == "withdrawn"
     assert "withdrawn by" in capsys.readouterr().out
+
+
+def test_a_scenario_starting_during_the_calibration_stops_it_at_once_not_after_two_hours(setup):
+    profile, tmp = setup
+    folder = folder_with(tmp / "w", samples=samples(7200), used=USED)
+    now = {"t": T0}
+
+    async def sleep(seconds):
+        now["t"] += max(seconds, 1.0)
+        if now["t"] >= T0 + 300 and not st.read_marks(folder):          # 5 min in, a scenario starts
+            st.write_mark(folder, "run_start", run_id="r3", scenario="NL-N-I02c", t_wall=now["t"])
+    lines: list = []
+    record = asyncio.run(cb.calibrate(profile, profile.nodes[0], folder, "workloads/oltp-common.yaml", 120.0,
+                                      lengths=(120, 600), adapter=FakeAdapter(), store=cal.CalibrationStore(tmp),
+                                      say=lines.append, clock=lambda: now["t"], sleep=sleep, samplers=False))
+    assert record["status"] == "refused" and "NL-N-I02c" in record["reasons"][0]
+    assert now["t"] - T0 < 7 * 60                                          # stopped within minutes, not after 2 h
+
+
+def test_a_record_names_every_constant_it_was_judged_by(setup):
+    profile, tmp = setup
+    record, _, _ = run(profile, folder_with(tmp / "w", samples=samples(1800), used=USED))
+    assert {"baseline_p99_factor", "baseline_tps_share", "vacuum_behind_factor", "vacuum_behind_s"} <= set(record["constants"])

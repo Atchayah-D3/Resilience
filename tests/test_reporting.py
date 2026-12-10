@@ -344,3 +344,19 @@ def test_the_cycle_column_is_drawn_only_for_a_repeated_fault(tmp_path):
     d = write_run(tmp_path, status="passed", rules=[PASS_RULE], measured={"rpo_txn": 0})
     html = render_run(d, now=NOW).read_text()
     assert "<th style=\"width:70px\">cycle</th>" not in html
+
+
+def test_the_index_shows_waits_for_autovacuum_and_a_scenario_not_run(tmp_path):
+    d = write_run(tmp_path, rules=[PASS_RULE])
+    workload = {"profile": "tpcc", "clerks": 64, "rate_tps": 1494.7, "folder": "/w", "started_here": True,
+                "warehouses": 283, "state": None, "baseline_valid": None, "window_wall": [None, None], "grafana_link": None,
+                "calibrations": [], "problems": [], "unhealthy": None, "end_checks": {},
+                "backlog_waits": [{"scenario": "NL-N-I03c", "waited_s": 90.0, "cleared": True,
+                                   "backlog": ["autovacuum is behind on resilience_tpcc.stock: ..."], "still": []},
+                                  {"scenario": "NL-N-I03d", "waited_s": 900.0, "cleared": False,
+                                   "backlog": ["autovacuum is behind on resilience_tpcc.order_line: ..."], "still": ["x"]}],
+                "not_run": [{"scenario": "NL-N-I03d", "reason": "autovacuum did not catch up within 15 min"}]}
+    out = render_index([case_from_run("NL-C-01[x]", d)], tmp_path / "rep" / "index.html", now=NOW, workload=workload)
+    html = out.read_text()
+    assert "Waits for autovacuum before a scenario" in html and "caught up" in html and "still behind: not run" in html
+    assert "NL-N-I03d not run: autovacuum did not catch up within 15 min" in html

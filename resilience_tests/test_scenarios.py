@@ -87,7 +87,7 @@ def test_scenario(plan_item: RunPlanItem, request: pytest.FixtureRequest, common
             pytest.skip(f"not run: {common_workload.unhealthy}")
         problems = common_workload.before_scenario(plan_item.scenario.id)
         if problems:
-            pytest.fail(common_workload.unhealthy or "the common workload is not healthy", pytrace=False)
+            pytest.fail(common_workload.unhealthy or "not run: " + "; ".join(problems), pytrace=False)
     options = RunOptions(
         target_is_disposable=cfg.getoption("--target-is-disposable"),
         stop_before_fault=cfg.getoption("--stop-before-fault"),

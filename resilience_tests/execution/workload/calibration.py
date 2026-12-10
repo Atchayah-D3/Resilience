@@ -52,8 +52,10 @@ MAX_ERROR_SHARE = 0.01             # failed transactions (business rollbacks are
 DRIFT_GUARD = 0.20                 # a normal value this far from the previous calibration's (either way): flagged
 MAX_AGE_S = 7 * 86_400.0           # catches slow drift nobody named; the fingerprint catches the named changes
 DATA_LOWER_SLACK = 0.05            # the database may be this much smaller than the smallest size seen
-BACKLOG_FACTOR = 1.5               # a dead-row share above max(this x the highest seen, ...
-BACKLOG_POINTS = 0.02              # ... the highest seen + this) is a backlog, not steady state
+VACUUM_BEHIND_FACTOR = 1.5         # a table this far past its autovacuum trigger, not being vacuumed and ...
+VACUUM_BEHIND_S = 600.0            # ... not vacuumed for this long (10 x the default autovacuum_naptime): a backlog
+BACKLOG_WAIT_S = 900.0             # before a scenario, a backlog is waited out this long (autovacuum catching up) ...
+BACKLOG_POLL_S = 30.0              # ... looking this often; still behind: only that scenario is not run
 OTHER_LOAD_FLAG_POINTS = 10.0      # other load this many points above the calibration's 95th percentile: flagged
 BASELINE_P99_FACTOR = 1.0          # baseline p99 <= this x high-normal (the edge of normal; no second tolerance)
 BASELINE_TPS_SHARE = 1.0           # baseline TPS >= this x low-normal
@@ -361,7 +363,8 @@ async def current_fingerprint(adapter: Any, node: Any, used: Mapping[str, Any],
                           "machine": machine["machine"], "limits": machine["limits"],
                           "workload": workload_fingerprint(used), "run_settings": run}
     fp["static_hash"] = static_hash(fp)
-    return {**fp, "database_bytes": state["database_bytes"], "dead_share": state["dead_share"]}
+    return {**fp, "database_bytes": state["database_bytes"], "dead_share": state["dead_share"],
+            "vacuum": state.get("vacuum")}
 
 
 def stored_fingerprint(current: Mapping[str, Any]) -> dict[str, Any]:
@@ -376,6 +379,26 @@ def _differences(part: str, old: Any, new: Any) -> list[str]:
         keys = sorted(set(old) | set(new))
         return [f"{part}: {k} {old.get(k)!r} -> {new.get(k)!r}" for k in keys if old.get(k) != new.get(k)]
     return [f"{part}: {old!r} -> {new!r}"]
+
+
+def vacuum_backlog(tables: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    """Tables autovacuum has fallen behind on: dead rows past VACUUM_BEHIND_FACTOR x the table's own
+    autovacuum trigger, no vacuum running on it, and none for VACUUM_BEHIND_S. Dead rows rising
+    towards the trigger are normal running (autovacuum waits for them), and so are small, busy
+    tables that pass it between their once-a-minute vacuums (10 Dec 2026: warehouse and district at
+    2-6x their trigger, vacuumed every minute). Not readable: one problem (never assumed fine)."""
+    if tables is None:
+        return ["the tables' autovacuum state could not be read"]
+    out = []
+    for t in tables:
+        since = t.get("since_vacuum_s")
+        trigger = max(float(t["trigger"]), 1.0)          # a trigger set to 0 still means "past it"
+        if (float(t["dead"]) > VACUUM_BEHIND_FACTOR * trigger and not t.get("vacuuming")
+                and (since is None or float(since) > VACUUM_BEHIND_S)):
+            when = "never vacuumed" if since is None else f"last vacuumed {float(since) / 60:.0f} min ago"
+            out.append(f"autovacuum is behind on {t['table']}: {int(t['dead']):,} dead rows, {float(t['dead']) / trigger:.1f}x "
+                       f"its autovacuum trigger of {float(t['trigger']):,.0f}, no vacuum running, {when}")
+    return out
 
 
 def fit(record: Mapping[str, Any], current: Mapping[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -397,10 +420,7 @@ def fit(record: Mapping[str, Any], current: Mapping[str, Any], now: float | None
     elif size is not None and lo is not None and size < lo * (1 - DATA_LOWER_SLACK):
         expected.append(f"the database is {size / 1e9:.2f} GB, smaller than the calibrated range "
                         f"{lo / 1e9:.2f}-{hi / 1e9:.2f} GB (reloaded?)")
-    dead, seen = current.get("dead_share"), (ranges.get("dead_share") or [None, None])[1]
-    if dead is not None and seen is not None and dead > max(BACKLOG_FACTOR * seen, seen + BACKLOG_POINTS):
-        backlog.append(f"dead rows are {dead:.1%} of the rows, a backlog beyond the steady state the calibration "
-                       f"saw (at most {seen:.1%})")
+    backlog += vacuum_backlog(current.get("vacuum"))
     return {"ok": not (unexpected or expected or backlog), "expected": expected, "unexpected": unexpected,
             "backlog": backlog, "calibration_id": record.get("id")}
 
