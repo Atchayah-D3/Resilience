@@ -41,10 +41,11 @@ def node_of(env: EnvProfile, name: str | None) -> Node:
 
 
 def start(env_name: str, config_path: str | Path, *, node: str | None = None, out: str | Path | None = None,
-          runner_module: str = "resilience_tests.execution.workload.service.cli") -> Path:
+          runner_module: str = "resilience_tests.execution.workload.service.cli", fresh_load: bool = False) -> Path:
     """Check the settings file, refuse if a workload from this harness host already runs on the node,
     then start the run in the background (its own session: it outlives the caller's terminal). Returns
-    the run folder at once; the start-up (checks, data step, clerks, warm-up) goes on in the background."""
+    the run folder at once; the start-up (checks, data step, clerks, warm-up) goes on in the background.
+    fresh_load: reload the TPC-C data at the start even when the settings file would use it as it is."""
     env = load_profile(env_name)
     n = node_of(env, node)
     config = load_config(config_path)
@@ -58,6 +59,8 @@ def start(env_name: str, config_path: str | Path, *, node: str | None = None, ou
            "--config", str(Path(config_path).expanduser().resolve()), "--folder", str(folder)]
     if node:
         cmd += ["--node", node]
+    if fresh_load:
+        cmd += ["--fresh-load"]
     with (folder / st.LOG_FILE).open("ab") as log:
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True, cwd=str(REPO_ROOT))

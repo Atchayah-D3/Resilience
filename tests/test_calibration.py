@@ -386,3 +386,14 @@ def test_machine_samples_are_stored_beside_a_record_and_never_read_as_one(tmp_pa
 def test_a_trigger_of_zero_is_still_judged_never_a_crash():
     t = {"table": "t", "dead": 10, "trigger": 0.0, "vacuuming": False, "since_vacuum_s": 3600}
     assert "autovacuum is behind on t" in cal.vacuum_backlog([t])[0]
+
+
+
+def test_fit_names_its_expected_misfits_and_only_grown_data_is_fixed_by_a_reload():
+    grew = cal.fit(record(), current(database_bytes=45e9), now=9000.0)
+    assert grew["expected_kinds"] == ["grew"] and cal.only_grew(grew)
+    assert not cal.only_grew(cal.fit(record(), current(database_bytes=20e9), now=9000.0))        # smaller
+    old_and_grown = cal.fit(record(span_wall=[0.0, 1.0]), current(database_bytes=45e9), now=30 * 86_400.0)
+    assert old_and_grown["expected_kinds"] == ["too_old", "grew"] and not cal.only_grew(old_and_grown)
+    changed = cal.fit(record(), current(database_bytes=45e9, engine="PostgreSQL 18"), now=9000.0)
+    assert not cal.only_grew(changed)                                                            # a reload cannot fix that

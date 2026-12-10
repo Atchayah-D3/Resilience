@@ -408,21 +408,31 @@ def fit(record: Mapping[str, Any], current: Mapping[str, Any], now: float | None
     fp = record.get("fingerprint") or {}
     unexpected = [d for p in STATIC_PARTS for d in _differences(p, fp.get(p), current.get(p))]
     expected: list[str] = []
+    kinds: list[str] = []            # what the expected misfits are: "too_old", "grew", "smaller"
     backlog: list[str] = []
     age = now - float((record.get("span_wall") or [0, 0])[1])
     if age > MAX_AGE_S:
         expected.append(f"the calibration is {age / 86_400:.1f} days old (at most {MAX_AGE_S / 86_400:g})")
+        kinds.append("too_old")
     ranges = record.get("ranges") or {}
     size, (lo, hi) = current.get("database_bytes"), (ranges.get("database_bytes") or [None, None])
     if size is not None and hi is not None and size > hi:
         expected.append(f"the database grew to {size / 1e9:.2f} GB, past the calibrated range "
                         f"{lo / 1e9:.2f}-{hi / 1e9:.2f} GB")
+        kinds.append("grew")
     elif size is not None and lo is not None and size < lo * (1 - DATA_LOWER_SLACK):
         expected.append(f"the database is {size / 1e9:.2f} GB, smaller than the calibrated range "
                         f"{lo / 1e9:.2f}-{hi / 1e9:.2f} GB (reloaded?)")
+        kinds.append("smaller")
     backlog += vacuum_backlog(current.get("vacuum"))
     return {"ok": not (unexpected or expected or backlog), "expected": expected, "unexpected": unexpected,
-            "backlog": backlog, "calibration_id": record.get("id")}
+            "backlog": backlog, "expected_kinds": kinds, "calibration_id": record.get("id")}
+
+
+def only_grew(f: Mapping[str, Any]) -> bool:
+    """The calibration does not fit only because the data grew past its size range -- the one
+    misfit a reload of the data (back to the loaded size the calibration started from) fixes."""
+    return f.get("expected_kinds") == ["grew"] and not f.get("unexpected") and not f.get("backlog")
 
 
 # --- the store -------------------------------------------------------------------------------------

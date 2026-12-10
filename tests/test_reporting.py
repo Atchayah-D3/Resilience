@@ -355,8 +355,18 @@ def test_the_index_shows_waits_for_autovacuum_and_a_scenario_not_run(tmp_path):
                                    "backlog": ["autovacuum is behind on resilience_tpcc.stock: ..."], "still": []},
                                   {"scenario": "NL-N-I03d", "waited_s": 900.0, "cleared": False,
                                    "backlog": ["autovacuum is behind on resilience_tpcc.order_line: ..."], "still": ["x"]}],
-                "not_run": [{"scenario": "NL-N-I03d", "reason": "autovacuum did not catch up within 15 min"}]}
+                "not_run": [{"scenario": "NL-N-I03d", "reason": "autovacuum did not catch up within 15 min"}],
+                "reloads": [{"why": "before NL-N-I03c: the database grew to 45.00 GB", "took_s": 1980.0, "fits": True,
+                             "old_folder": "/w1", "new_folder": "/w2",
+                             "ended": {"state": "stopped", "end_checks": {"rpo_txn": 0, "phantom": 0, "partial_commits": 0,
+                                                                          "tpcc_consistency_violations": 0}}},
+                            {"why": "before NL-N-I03d", "old_folder": "/w2",
+                             "ended": {"state": None, "end_checks": {"rpo_txn": None, "phantom": None,
+                                                                     "partial_commits": None,
+                                                                     "tpcc_consistency_violations": None}}}]}
     out = render_index([case_from_run("NL-C-01[x]", d)], tmp_path / "rep" / "index.html", now=NOW, workload=workload)
     html = out.read_text()
     assert "Waits for autovacuum before a scenario" in html and "caught up" in html and "still behind: not run" in html
     assert "NL-N-I03d not run: autovacuum did not catch up within 15 min" in html
+    assert "Data reloads during the session" in html and "33 min" in html and "/w2" in html
+    assert "not checked" in html                                   # a reload that failed partway still renders

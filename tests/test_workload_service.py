@@ -707,6 +707,7 @@ def test_client_start_runs_the_service_in_the_background_and_refuses_a_second(tm
     assert folder.is_dir() and folder.name.startswith("workload-oltp-common-")
     assert cmd[2:4] == ["resilience_tests.execution.workload.service.cli", "_run"] and str(folder) in cmd
     assert kwargs["start_new_session"] is True                 # outlives the caller's terminal
+    assert "--fresh-load" not in cmd
     st.write_pointer(env, env.nodes[0], folder, os.getpid())
     with pytest.raises(client.ServiceFailed, match="already running"):
         client.start("e2-dedicated-vm", REPO / "workloads" / "oltp-common.yaml")
@@ -979,3 +980,42 @@ def test_check_refuses_a_live_run_and_judges_tpcc_not_measured_once_the_database
     assert not again["baseline_valid"]                                 # not measured is never a pass
     statuses = {c["name"]: c["status"] for c in again["baseline_checks"]}
     assert statuses["no half-saved transaction"] == "NOT_MEASURED"
+
+
+
+def test_a_start_with_fresh_load_reloads_whatever_the_settings_file_says(tmp_path, monkeypatch):
+    """A session's reload starts the workload again with --fresh-load: the settings file
+    (fresh_load: false) is overridden for that start only."""
+    from resilience_tests.execution.workload.service import cli as service_cli
+    from resilience_tests.execution.workload.service import client
+
+    started = []
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            started.append(cmd)
+    monkeypatch.setattr(client.subprocess, "Popen", FakePopen)
+    env = _env(tmp_path)
+    monkeypatch.setattr(client, "load_profile", lambda name: env)
+    client.start("e2-dedicated-vm", REPO / "workloads" / "oltp-common.yaml", fresh_load=True)
+    assert started[0][-1] == "--fresh-load"
+    seen = {}
+
+    class Runner:
+        def __init__(self, env, node, config, folder):
+            seen["fresh_load"] = config.fresh_load
+
+        async def run(self):
+            return {"state": "stopped", "baseline_valid": True}
+
+        def request_stop(self, why):
+            pass
+    import resilience_tests.execution.workload.service.runner as runner_mod
+    monkeypatch.setattr(runner_mod, "ServiceRunner", Runner)
+    monkeypatch.setattr(service_cli, "load_profile", lambda name: env)
+    args = service_cli._args(["_run", "--env", "e2-dedicated-vm", "--config", str(REPO / "workloads" / "oltp-common.yaml"),
+                              "--folder", str(tmp_path / "w"), "--fresh-load"])
+    from resilience_tests.execution.workload.service.config import load_config
+    assert load_config(REPO / "workloads" / "oltp-common.yaml").fresh_load is False
+    service_cli.cmd_run(args)
+    assert seen["fresh_load"] is True

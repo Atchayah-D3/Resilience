@@ -68,7 +68,10 @@ def common_workload(request: pytest.FixtureRequest):
                               cooldown_s=cfg.getoption("--cooldown"),
                               health_wait_s=cfg.getoption("--workload-health-wait"),
                               calibrate_if_needed=cfg.getoption("--calibrate-if-needed"),
-                              calibration_minutes=cfg.getoption("--calibration-minutes"))
+                              calibration_minutes=cfg.getoption("--calibration-minutes"),
+                              fresh_load=cfg.getoption("--fresh-load"),
+                              reload_if_grown=cfg.getoption("--reload-if-grown"),
+                              reload_before_each=cfg.getoption("--reload-before-each-scenario"))
     cfg.stash[COMMON_WORKLOAD_KEY] = workload        # the report plugin puts its summary on index.html
     try:
         workload.start()

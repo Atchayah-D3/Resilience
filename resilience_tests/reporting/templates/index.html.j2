@@ -30,6 +30,14 @@
   <td><span class="badge s-{{ 'passed' if b.cleared else 'failed' }}">{{ "caught up" if b.cleared else "still behind: not run" }}</span></td>
   <td>{% for x in b.backlog %}<div class="muted">{{ x }}</div>{% endfor %}</td></tr>
 {% endfor %}</table>{% endif %}
+{% if workload.reloads %}<h3>Data reloads during the session</h3>
+<table><tr><th>Why</th><th>Took</th><th>Workload ended</th><th>Its end checks</th><th>Calibration fits after</th></tr>
+{% for r in workload.reloads %}<tr><td>{{ r.why }}</td><td>{{ ((r.get("took_s") or 0) / 60)|round|int }} min</td>
+  <td class="mono">{{ r.old_folder }}<div class="muted">{{ r.ended.state }}</div></td>
+  <td>lost commits {{ r.ended.end_checks.rpo_txn }}, phantoms {{ r.ended.end_checks.phantom }},
+      partial commits {{ r.ended.end_checks.partial_commits }}, TPC-C violations {{ r.ended.end_checks.tpcc_consistency_violations }}</td>
+  <td>{{ {True: "yes", False: "no"}.get(r.get("fits"), "not checked") }}{% if r.get("new_folder") %}<div class="mono muted">{{ r.new_folder }}</div>{% endif %}</td></tr>
+{% endfor %}</table>{% endif %}
 {% for n in workload.not_run %}<div class="banner err">{{ n.scenario }} not run: {{ n.reason }}</div>{% endfor %}
 {% if workload.unhealthy %}<div class="banner err">{{ workload.unhealthy }}</div>{% endif %}
 {% for p in workload.problems %}<div class="banner err">{{ p }}</div>{% endfor %}

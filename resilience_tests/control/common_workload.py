@@ -27,6 +27,14 @@ backlog (a table autovacuum has fallen behind on) can clear by itself: it is wai
 BACKLOG_WAIT_S, looking every BACKLOG_POLL_S; still there, only that scenario is not run and the
 next one is checked again after its cooldown. No usable calibration fails the first scenario with
 the command to make one.
+
+Reloading the data inside a session (a session this runner started, never one it attached to):
+`fresh_load` reloads at the start; `reload_if_grown` reloads instead of re-calibrating when the only
+misfit is the data grown past the calibration's size range (a reload brings it back to the loaded
+size the calibration started from); `reload_before_each` reloads before every scenario after the
+first, so each starts on freshly loaded data like a session of its own. A reload stops the
+workload (its end checks run and are kept), starts it again with a fresh load, waits past the
+warm-up and checks the calibration fits again; refused with an outstanding change in the ledger.
 """
 
 from __future__ import annotations
@@ -79,6 +87,10 @@ class CommonWorkload:
     backlog_poll_s: float = cal.BACKLOG_POLL_S
     backlog_waits: list[dict[str, Any]] = field(default_factory=list)   # every wait for autovacuum, for index.html
     not_run: list[dict[str, str]] = field(default_factory=list)        # scenarios not run while the session went on
+    fresh_load: bool = False                 # reload the data when the session starts the workload
+    reload_if_grown: bool = False            # reload instead of re-calibrating when the data grew past the range
+    reload_before_each: bool = False         # reload before every scenario after the first
+    reloads: list[dict[str, Any]] = field(default_factory=list)        # every reload, with the ended workload's checks
     _only_this_scenario: bool = False
     # seams for the unit tests: the current fingerprint, a calibration run, the ledger's outstanding entries
     fingerprint_fn: Any = None
@@ -92,9 +104,11 @@ class CommonWorkload:
             self.folder = find_folder(self.profile, self.node)
             self.say(f"using the running common workload {self.folder}")
         else:
-            self.folder = client.start(self.profile.name, self.config_path, node=self.node.name)
+            self.folder = client.start(self.profile.name, self.config_path, node=self.node.name,
+                                       fresh_load=self.fresh_load)
             self.started_here = True
-            self.say(f"common workload started: {self.folder}; waiting until it runs past its warm-up")
+            self.say(f"common workload started{' with a fresh data load' if self.fresh_load else ''}: {self.folder}; "
+                     "waiting until it runs past its warm-up")
         client.wait_until_running(self.folder, self.start_wait_s)
         self.ensure_calibration()
         return self.folder
@@ -182,6 +196,41 @@ class CommonWorkload:
             self.refusal = (f"the calibration made at session start is {made.get('status')} and cannot be used: "
                             + "; ".join(made.get("reasons") or []))
 
+    def _reload(self, why: str) -> list[str]:
+        """Stop the workload, start it again with a fresh data load, wait past its warm-up, and check
+        the calibration fits again. Only a workload this session started, never with an outstanding
+        change in the ledger. The ended workload's end checks are kept (and any problem in them shown):
+        the session's evidence never loses a workload. Empty list: reloaded and fitting."""
+        if not self.started_here or self.config_path is None or self.folder is None:
+            return [f"cannot reload the data ({why}): this session did not start the common workload"]
+        outstanding = self._outstanding()
+        if outstanding:
+            return [f"cannot reload the data ({why}): {len(outstanding)} outstanding change(s) in the ledger"]
+        t, old = time.time(), self.folder
+        self.say(f"reloading the data ({why}): stopping the common workload {old} (its end checks may take minutes)")
+        ended = client.stop(old, by="pytest session (reload)")
+        entry: dict[str, Any] = {"why": why, "wall": t, "old_folder": str(old), "ended": _ended(ended)}
+        self.reloads.append(entry)
+        if ended is None:
+            return [f"cannot reload the data ({why}): the workload {old} did not stop within the stop wait"]
+        bad = {k: v for k, v in entry["ended"]["end_checks"].items() if v not in (0, None)}
+        if bad:
+            self.problems.append(f"the common workload {old.name}, ended for a reload, failed end checks: {bad}")
+        try:
+            self.folder = client.start(self.profile.name, self.config_path, node=self.node.name, fresh_load=True)
+            client.wait_until_running(self.folder, self.start_wait_s)
+        except Exception as exc:  # noqa: BLE001 -- named; the session stops
+            return [f"the reload ({why}) failed to start the workload again: {type(exc).__name__}: {exc}"]
+        entry.update(new_folder=str(self.folder), took_s=round(time.time() - t, 1))
+        if self.calibration is not None:
+            f = cal.fit(self.calibration, self._current())
+            entry["fits"] = f["ok"]
+            if not f["ok"]:
+                return [f"after the reload ({why}) the calibration {self.calibration['id']} still does not fit: "
+                        + "; ".join(f["unexpected"] + f["expected"] + f["backlog"])]
+        self.say(f"reloaded in {entry['took_s'] / 60:.0f} min; common workload {self.folder}")
+        return []
+
     def _wait_for_autovacuum(self, scenario_id: str, f: dict[str, Any]) -> dict[str, Any]:
         """A backlog before a scenario: look again every backlog_poll_s, up to backlog_wait_s, until
         autovacuum has caught up (or something unexpected shows). Recorded either way."""
@@ -223,6 +272,9 @@ class CommonWorkload:
                     f"{self.calibration['id']} no longer describes it (not re-calibrated over an unexpected change): "
                     + "; ".join(f["unexpected"] + f["backlog"])]
         why = "; ".join(f["expected"])
+        if self.reload_if_grown and cal.only_grew(f):
+            # the data grew past the calibration's range: a reload brings it back, the same calibration fits
+            return self._reload(f"before {scenario_id}: {why}")
         if not self.calibrate_if_needed:
             return [cal.missing_message(self.profile.name, self._workload_file(), f"before {scenario_id}: {why}")]
         # guards: a clean target and a healthy workload before measuring normal again
@@ -249,6 +301,8 @@ class CommonWorkload:
         self._only_this_scenario = False
         if self.refusal is not None:
             problems = [self.refusal]
+        elif self.reload_before_each and self.scenarios_run > 1 and (reloaded := self._reload(f"before {scenario_id}")):
+            problems = reloaded
         else:
             problems = self.check_calibration(scenario_id) or wait_for_health(
                 AttachedWorkload(self.folder, None, calibration=self.calibration), self.health_wait_s)
@@ -289,6 +343,7 @@ class CommonWorkload:
             "grafana_link": self._grafana_link(),
             "calibrations": list(self.calibrations),
             "backlog_waits": list(self.backlog_waits), "not_run": list(self.not_run),
+            "reloads": list(self.reloads),
         }
 
     def _grafana_link(self) -> str | None:
@@ -300,3 +355,11 @@ class CommonWorkload:
         return GrafanaClient(obs.grafana_url, token="").dashboard_link(
             obs.grafana_dashboard_uid, self.started_wall - 30, (self.ended_wall or time.time()) + 30,
             {"env": self.profile.name, "node": self.node.name, "db": self.node.db.dbname})
+
+
+def _ended(summary: dict[str, Any] | None) -> dict[str, Any]:
+    """What a workload ended for a reload left as its own verdict (summary.json)."""
+    end = summary or {}
+    return {"state": end.get("state"), "baseline_valid": end.get("baseline_valid"),
+            "end_checks": {k: (end.get("end_checks") or {}).get(k)
+                           for k in ("rpo_txn", "phantom", "partial_commits", "tpcc_consistency_violations")}}

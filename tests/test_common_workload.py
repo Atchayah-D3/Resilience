@@ -25,8 +25,8 @@ def calls(monkeypatch, tmp_path):
     log: list = []
     folder = tmp_path / "workload-1"
 
-    def start(env, config, node=None):
-        log.append(("start", config))
+    def start(env, config, node=None, fresh_load=False):
+        log.append(("start", config) + (("fresh load",) if fresh_load else ()))
         return folder
 
     def wait_until_running(f, timeout_s):
@@ -296,3 +296,106 @@ def test_a_backlog_at_session_start_is_waited_out_before_the_first_scenario(sess
     looks = iter([with_vacuum([BEHIND]), with_vacuum([])])                    # still behind, then caught up
     w.fingerprint_fn = lambda: next(looks)
     assert w.before_scenario("NL-N-I03a") == [] and w.backlog_waits[0]["cleared"] is True
+
+
+# --- reloading the data inside a session (--fresh-load, --reload-if-grown, --reload-before-each-scenario) ---
+
+def reloading(session, monkeypatch, ended=None, after=None):
+    """A session whose workload start resets the data to the loaded size (fits the calibration)."""
+    env, state, make = session
+    cal.CalibrationStore(env.driver_host.run_dir).save(record())
+    starts, stops = [], []
+
+    def start(env_name, config, node=None, fresh_load=False):
+        starts.append(fresh_load)
+        state["current"] = after or fp()                       # 38 GB: inside the calibrated 37-39 GB
+        return Path(f"/runs/workload-oltp-common-{len(starts)}")
+
+    def stop(folder, by="runner"):
+        stops.append((str(folder), by))
+        return ended if ended is not None else {"state": "stopped", "baseline_valid": True,
+                                                "end_checks": {"rpo_txn": 0, "phantom": 0, "partial_commits": 0,
+                                                               "tpcc_consistency_violations": 0}}
+    monkeypatch.setattr(cw.client, "start", start)
+    monkeypatch.setattr(cw.client, "stop", stop)
+    return env, state, make, starts, stops
+
+
+def test_fresh_load_reloads_when_the_session_starts_the_workload(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    make(fresh_load=True).start()
+    assert starts == [True]
+    make().start()
+    assert starts == [True, False]
+
+
+def test_grown_data_is_reloaded_instead_of_re_calibrated_and_the_same_calibration_fits(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make(reload_if_grown=True, calibrate_if_needed=True)
+    w.start()
+    state["current"] = {**fp(), "database_bytes": 45e9}         # grew past 37-39 GB during the scenarios
+    assert w.before_scenario("NL-N-I03c") == [] and w.unhealthy is None
+    assert starts == [False, True] and stops == [("/runs/workload-oltp-common-1", "pytest session (reload)")]
+    assert state["made"] == []                                  # no 2-hour re-calibration
+    assert w.calibration["id"] == "calibration-a-1" and w.folder.name == "workload-oltp-common-2"
+    r = w.summary()["reloads"][0]
+    assert r["fits"] is True and "grew to 45.00 GB" in r["why"] and r["ended"]["end_checks"]["rpo_txn"] == 0
+
+
+def test_a_reload_never_hides_a_failed_end_check_of_the_workload_it_ended(session, monkeypatch):
+    bad = {"state": "stopped", "baseline_valid": True,
+           "end_checks": {"rpo_txn": 3, "phantom": 0, "partial_commits": 0, "tpcc_consistency_violations": 0}}
+    env, state, make, starts, stops = reloading(session, monkeypatch, ended=bad)
+    w = make(reload_if_grown=True)
+    w.start()
+    state["current"] = {**fp(), "database_bytes": 45e9}
+    w.before_scenario("NL-N-I03c")
+    assert any("failed end checks" in p and "'rpo_txn': 3" in p for p in w.summary()["problems"])
+
+
+def test_only_grown_data_is_reloaded_not_an_old_calibration_or_a_changed_setting(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make(reload_if_grown=True)
+    w.start()
+    state["current"] = {**fp(settings={"max_wal_size": "4096"}), "database_bytes": 45e9}
+    problems = w.before_scenario("NL-N-I03c")
+    assert "changed during the session" in problems[0] and stops == []    # a reload cannot fix that
+
+
+def test_a_reload_is_refused_with_an_outstanding_change_and_for_a_workload_it_did_not_start(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make(reload_if_grown=True)
+    w.start()
+    state["outstanding"] = ["an un-reverted fault"]
+    state["current"] = {**fp(), "database_bytes": 45e9}
+    assert "outstanding change" in w.before_scenario("NL-N-I03c")[0] and stops == []
+    w2 = make(reload_if_grown=True)
+    w2.folder, w2.started_here, w2.calibration = Path("/runs/theirs"), False, record()
+    state["outstanding"] = []
+    assert "did not start the common workload" in w2._reload("test")[0] and stops == []
+
+
+def test_after_a_reload_the_calibration_must_fit_again_or_the_session_stops(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch, after={**fp(), "database_bytes": 30e9})
+    w = make(reload_if_grown=True)
+    w.start()                                       # 30 GB at the start too: the stored record does not fit
+    assert w.refusal is not None
+    env2, state2, make2, starts2, stops2 = reloading(session, monkeypatch)
+    w = make2(reload_if_grown=True)
+    w.start()
+    state2["current"] = {**fp(), "database_bytes": 45e9}
+    monkeypatch.setattr(cw.client, "start", lambda *a, **k: (state2.update(current={**fp(), "database_bytes": 30e9})
+                                                           or Path("/runs/workload-oltp-common-9")))
+    problems = w.before_scenario("NL-N-I03c")
+    assert "still does not fit" in problems[0] and "smaller than the calibrated range" in problems[0]
+    assert "not healthy before NL-N-I03c" in w.unhealthy
+
+
+def test_reload_before_each_scenario_gives_every_scenario_after_the_first_fresh_data(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make(fresh_load=True, reload_before_each=True)
+    w.start()
+    for sid in ("NL-N-I03a", "NL-N-I03b", "NL-N-I03c", "NL-N-I03d"):
+        assert w.before_scenario(sid) == []
+    assert starts == [True, True, True, True] and len(stops) == 3          # no reload before the first
+    assert [r["why"] for r in w.summary()["reloads"]] == ["before NL-N-I03b", "before NL-N-I03c", "before NL-N-I03d"]

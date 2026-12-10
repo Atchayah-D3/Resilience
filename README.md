@@ -471,6 +471,14 @@ changes on the target. Design and reviews: `docs/normal-calibration-proposal.md`
 .venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --approve <id>   # a flagged one, after review
 .venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --withdraw <id> --reason "..."   # one found wrong
 
+# several scenarios in ONE session, each on freshly loaded data (one report; about 30 min per reload)
+.venv/bin/pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \
+    --fresh-load --reload-before-each-scenario --scenario NL-N-I03a --scenario NL-N-I03b -q -rA
+#   --fresh-load: reload when the session starts the workload; --reload-if-grown: reload (instead of
+#   re-calibrating) only when the data grew past the calibration's size range. A reload stops the
+#   workload (its end checks run and are kept on index.html), starts it with a fresh load, waits past
+#   the warm-up and checks the calibration fits again; refused with an outstanding ledger entry.
+
 # or let the session calibrate when none fits, and re-calibrate under guards when the data grew past its range
 .venv/bin/pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \
     --calibrate-if-needed --scenario NL-N-I03a -q -rA

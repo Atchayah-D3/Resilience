@@ -82,7 +82,7 @@ def _print_status(folder: Path, status: dict[str, Any] | None, alive: bool) -> N
 
 def cmd_start(a: argparse.Namespace) -> int:
     try:
-        folder = client.start(a.env, a.config, node=a.node, out=a.out)
+        folder = client.start(a.env, a.config, node=a.node, out=a.out, fresh_load=a.fresh_load)
     except client.ServiceFailed as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -152,7 +152,10 @@ def cmd_run(a: argparse.Namespace) -> int:
 
     env = load_profile(a.env)
     node = _node(env, a.node)
-    runner = ServiceRunner(env, node, load_config(a.config), Path(a.folder))
+    config = load_config(a.config)
+    if a.fresh_load:            # asked for this start only (e.g. a session's reload), whatever the file says
+        config = config.model_copy(update={"fresh_load": True})
+    runner = ServiceRunner(env, node, config, Path(a.folder))
 
     async def go() -> dict[str, Any]:
         loop = asyncio.get_running_loop()
@@ -196,6 +199,8 @@ def _args(argv: list[str]) -> argparse.Namespace:
         p.add_argument("--node")
         if name in ("start", "_run"):
             p.add_argument("--config", required=True, help="the workload's settings file, e.g. workloads/oltp-common.yaml")
+            p.add_argument("--fresh-load", action="store_true",
+                           help="reload the TPC-C data at the start even when the settings file would use it as it is")
         if name == "start":
             p.add_argument("--out", help="where the run folder is made (default: driver_host.run_dir)")
         if name == "status":

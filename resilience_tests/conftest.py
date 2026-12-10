@@ -33,6 +33,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                      "fits, and again (under guards) when it stops fitting for an expected reason -- too old, the "
                      "data grown past its range; without it such a session refuses with the command "
                      "(specs/011-calibrated-normal)")
+    g.addoption("--fresh-load", action="store_true",
+                help="with --common-workload: reload the TPC-C data when the session starts the workload, so the "
+                     "session starts like the calibration did (default: only when the data must be reloaded)")
+    g.addoption("--reload-if-grown", action="store_true",
+                help="with --common-workload: when the data has grown past the calibration's size range, reload it "
+                     "(about 30 min) instead of re-calibrating; the same calibration then fits again")
+    g.addoption("--reload-before-each-scenario", action="store_true",
+                help="with --common-workload: reload the data before every scenario after the first, so each "
+                     "starts on freshly loaded data (about 30 min each); one session, one report")
     g.addoption("--calibration-minutes", action="store", type=float, default=120.0,
                 help="with --calibrate-if-needed: the measured span of a calibration (default 120; NEEDS SIGN-OFF)")
     g.addoption("--tpcc-fresh-load", action="store_true",

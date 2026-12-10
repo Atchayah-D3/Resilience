@@ -112,7 +112,8 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
   (`--calibrate-if-needed`), else mark the session unhealthy with the command. `before_scenario`:
   cooldown → fit check against the session's record (a backlog → waited out, `BACKLOG_WAIT_S` 900 s
   looking every `BACKLOG_POLL_S` 30 s; still there → only this scenario not run, the session goes on;
-  an unexpected change → the session stops; expected → guarded re-calibration when asked:
+  an unexpected change → the session stops; only grown data with `--reload-if-grown` → a guarded reload
+  of the data (10 Dec 2026), the same calibration fits again; other expected → guarded re-calibration when asked:
   only with no outstanding ledger entry and after the health check passes; result used only if
   accepted) → health check against the calibration. The first scenario's health check is the
   session-start check (replaces the session reference). Each calibration used or made is appended
