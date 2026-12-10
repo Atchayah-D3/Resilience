@@ -181,3 +181,15 @@ def test_the_record_carries_the_machines_figures(setup):
     record, _, lines = run(profile, folder)
     assert "machine" in record and record["machine"]["samples"] == {"host_stats": 0, "service_load": 0}
     assert "machine (median): CPU busy not measured" in lines[-1]            # nothing sampled: said so, never 0
+
+
+def test_the_withdraw_command_needs_a_reason_and_takes_the_record_out_of_use(setup, monkeypatch, capsys):
+    profile, tmp = setup
+    first, store, _ = run(profile, folder_with(tmp / "w", samples=samples(1800), used=USED))
+    monkeypatch.setattr(cb, "load_profile", lambda name: profile)
+    with pytest.raises(SystemExit):
+        cb.main(["--env", "e2-u22-3", "--withdraw", first["id"]])          # no reason: refused
+    assert store.load(first["id"])["status"] == "accepted"
+    assert cb.main(["--env", "e2-u22-3", "--withdraw", first["id"], "--reason", "disturbed span"]) == 0
+    assert store.load(first["id"])["status"] == "withdrawn"
+    assert "withdrawn by" in capsys.readouterr().out

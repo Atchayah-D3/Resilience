@@ -4,6 +4,7 @@
     python -m resilience_tests.control.calibrate --env e2-u22-3 --config workloads/oltp-common.yaml
     python -m resilience_tests.control.calibrate --env e2-u22-3 --list
     python -m resilience_tests.control.calibrate --env e2-u22-3 --approve <record id>
+    python -m resilience_tests.control.calibrate --env e2-u22-3 --withdraw <record id> --reason "..."
 
 It uses the common workload already running with that settings file, or starts it (and stops it at
 the end). Before measuring it refuses an injection still outstanding in the ledger, a scenario
@@ -217,6 +218,9 @@ def summary(record: Mapping[str, Any], path: Path | None = None) -> str:
                      f" + shared buffers {med('service_shared_kb', 1024 ** 2, ' GiB')} + file cache "
                      f"{med('service_file_cache_kb', 1024 ** 2, ' GiB')} (the kernel gives file cache back when needed)")
     lines += [f"  - {r}" for r in record.get("reasons") or []]
+    if record.get("withdrawn"):
+        w = record["withdrawn"]
+        lines.append(f"  withdrawn by {w.get('by')} (was {w.get('was')}): {w.get('reason')}; never used again")
     if record.get("status") == "flagged":
         lines.append(f"  a person reviews it; to use it: python -m resilience_tests.control.calibrate --env "
                      f"{record.get('env')} --approve {record['id']}")
@@ -274,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--with-settings-of", metavar="SCENARIO", help="apply this scenario's speed-affecting settings")
     ap.add_argument("--list", action="store_true", help="the stored calibrations")
     ap.add_argument("--approve", metavar="RECORD_ID", help="approve a flagged calibration after reviewing it")
+    ap.add_argument("--withdraw", metavar="RECORD_ID", help="take a calibration found wrong out of use (kept as evidence)")
+    ap.add_argument("--reason", help="why (required with --withdraw)")
     args = ap.parse_args(argv)
     profile = load_profile(args.env)
     node = profile.nodes[0]
@@ -286,6 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.approve:
         r = store.approve(args.approve, by=getpass.getuser())
+        print(summary(r))
+        return 0
+    if args.withdraw:
+        if not args.reason:
+            ap.error("--reason is required with --withdraw")
+        r = store.withdraw(args.withdraw, by=getpass.getuser(), reason=args.reason)
         print(summary(r))
         return 0
     if not args.config:

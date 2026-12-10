@@ -190,6 +190,25 @@ def test_the_store_returns_the_newest_usable_fitting_record(tmp_path):
     assert store.latest_for(other_rate) is None             # another rate: another state, nothing to compare with
 
 
+def test_a_withdrawn_record_is_never_used_or_compared_with_again(tmp_path):
+    """10 Dec 2026: a calibration measured on a disturbed database was accepted (nothing earlier to
+    compare with) and would have been used for a database in its size range. Withdrawn, it is kept
+    as evidence but never loaded or used as the drift guard's previous record."""
+    store = cal.CalibrationStore(tmp_path)
+    store.save(record(id="calibration-w-1", created_wall=1000.0))
+    assert store.usable(current(), now=9000.0)["id"] == "calibration-w-1"
+    with pytest.raises(ValueError, match="needs a reason"):
+        store.withdraw("calibration-w-1", by="gowri", reason=" ")
+    w = store.withdraw("calibration-w-1", by="gowri", reason="disturbed for the whole span")
+    assert w["status"] == "withdrawn" and w["withdrawn"]["was"] == "accepted"
+    assert store.usable(current(), now=9000.0) is None and store.latest_for(current()) is None
+    assert store.load("calibration-w-1")["withdrawn"]["reason"] == "disturbed for the whole span"
+    with pytest.raises(ValueError, match="already withdrawn"):
+        store.withdraw("calibration-w-1", by="gowri", reason="again")
+    with pytest.raises(ValueError, match="only a flagged"):
+        store.approve("calibration-w-1", by="gowri")
+
+
 def test_a_flagged_record_is_usable_only_once_approved(tmp_path):
     store = cal.CalibrationStore(tmp_path)
     store.save(record(id="calibration-w-5", status="flagged"))

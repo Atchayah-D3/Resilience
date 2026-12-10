@@ -475,6 +475,20 @@ class CalibrationStore:
         self.save(r)
         return r
 
+    def withdraw(self, record_id: str, by: str, reason: str) -> dict[str, Any]:
+        """Take a record out of use after a person found it wrong (e.g. measured on a disturbed
+        database): never loaded for a check or compared with again; kept on disk as evidence,
+        with who, when, why and the status it had."""
+        if not reason.strip():
+            raise ValueError("a withdrawal needs a reason")
+        r = self.load(record_id)
+        if r.get("status") == "withdrawn":
+            raise ValueError(f"{record_id} is already withdrawn")
+        r["withdrawn"] = {"by": by, "wall": time.time(), "reason": reason.strip(), "was": r.get("status")}
+        r["status"] = "withdrawn"
+        self.save(r)
+        return r
+
 
 def missing_message(env: str, workload_file: str, why: str) -> str:
     return (f"no usable calibration of the common workload for this database state ({why}); run "
