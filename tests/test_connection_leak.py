@@ -15,7 +15,8 @@ import pytest
 from pydantic import ValidationError
 
 from catalog.schema import ConnectionLeak, Scenario, load_scenario
-from resilience_tests.adapters.postgresql.leak import LeakMixin, districts_of, refusal_kind
+from resilience_tests.adapters.postgresql.leak import LeakMixin, districts_of
+from resilience_tests.adapters.postgresql.leak_storm import refusal_kind
 from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.analysis.threshold_eval import evaluate
 from resilience_tests.control.faults import connection_leak as leak_mod
@@ -213,7 +214,7 @@ def test_the_pilot_keeps_the_fastest_rate_below_80_percent_cpu_with_only_right_r
 
 
 # the 8 Dec 2026 pilot on e2-u22-3: the best rate needed 8 attempts in flight
-PILOT_8_DEC = {"max_rate_per_s": 459.53, "in_flight": 8, "cpu_busy_pct": 42.7, "steps": [
+PILOT_8_DEC = {"max_rate_per_s": 459.53, "in_flight": 8, "cpu_busy_pct": 42.7, "cpu_measure": "process", "steps": [
     {"in_flight": n, "rate_per_s": r, "cpu_busy_pct": c, "wrong": 0} for n, r, c in
     [(1, 182.62, 32.6), (2, 325.37, 38.3), (3, 386.3, 39.7), (4, 401.43, 41.4), (5, 424.54, 41.4),
      (6, 437.49, 42.1), (7, 449.68, 44.4), (8, 459.53, 42.7)]]}
@@ -402,9 +403,18 @@ def test_the_storm_needs_its_pilot(tmp_path):
     f = behaviour(tmp_path, "storm")
     with pytest.raises(PhaseAbort, match="no storm pilot"):
         asyncio.run(f.before_inject())
-    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {"max_rate_per_s": 120}}))
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {"max_rate_per_s": 120,
+                                                                                         "cpu_measure": "process"}}))
     asyncio.run(f.before_inject())
     assert f._pilot["max_rate_per_s"] == 120
+
+
+def test_a_pilot_that_measured_the_whole_hosts_cpu_is_refused(tmp_path):
+    # the pilots before 10 Dec 2026 read /proc/stat for the whole host: 41% there while one core was full
+    f = behaviour(tmp_path, "storm")
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {"max_rate_per_s": 120}}))
+    with pytest.raises(PhaseAbort, match="measured the whole harness host's CPU"):
+        asyncio.run(f.before_inject())
 
 
 def storm_ready(tmp_path: Path, pilot: dict[str, Any] = PILOT_8_DEC) -> ConnectionLeakFault:
@@ -443,8 +453,27 @@ def test_the_storm_levels_are_shares_of_the_pilots_rate_at_the_runs_own_cap(tmp_
     assert f.ctx.adapter.rates == [106.135, 212.27, 424.54, 0.0]
 
 
+def busy_levels(f: ConnectionLeakFault, *cpu: Any) -> None:
+    f.ctx.facts["storm_levels"] = [{"level": i, "storm_proc_cpu_pct_mean": c} for i, c in enumerate(cpu)]
+
+
+def test_a_storm_level_whose_own_process_was_busy_or_not_measured_makes_the_run_invalid(tmp_path):
+    f = behaviour(tmp_path, "storm")
+    busy_levels(f, 27.0, 52.0, 79.9)
+    assert f.run_invalid({"fault_confirmed": True}) is None
+    busy_levels(f, 27.0, 52.0, 80.0)                          # as the main loop was at level 3 on 9 Dec: 90%
+    why = f.run_invalid({"fault_confirmed": True})
+    assert why and "storm process was busy or not measured (level 2: 80.0%" in why
+    busy_levels(f, 27.0, None, 40.0)
+    assert "level 1: None%" in (f.run_invalid({"fault_confirmed": True}) or "")
+    busy_levels(f, 27.0, 90.0, 95.0)                          # busy explains a shortfall too: said first
+    assert "storm process was busy" in (f.run_invalid({"fault_confirmed": False}) or "")
+    f.ctx.facts["storm_levels"] = []
+    assert f.run_invalid({"fault_confirmed": True}) is None
+
+
 def test_a_cap_below_every_pilot_step_makes_the_storm_invalid(tmp_path):
-    f = storm_ready(tmp_path, {"max_rate_per_s": 300.0, "in_flight": 3,
+    f = storm_ready(tmp_path, {"max_rate_per_s": 300.0, "in_flight": 3, "cpu_measure": "process",
                                "steps": [{"in_flight": 3, "rate_per_s": 300.0, "cpu_busy_pct": 40, "wrong": 0}]})
     with pytest.raises(PhaseAbort, match="at most 2 attempts in flight, and the pilot has no usable step"):
         asyncio.run(f.after_inject({"in_flight_cap": 2, "login": "leaky_role", "application_name": "resilience-leak"}))
@@ -855,6 +884,9 @@ class IdleLeak(LeakMixin):
     def __init__(self, limit: int) -> None:
         self.limit, self.conns = limit, []
         self.node = SimpleNamespace(leak=SimpleNamespace(user="leaky_role"), idle_leak=SimpleNamespace(user="idle_leaky_role"))
+
+    async def _start_storm(self, login: Any, cap: int) -> int:
+        return 4242                                              # no storm process here (test_leak_storm_schedule)
 
     async def _attempt(self, endpoint: Any = None) -> tuple[dict[str, Any], Any]:
         if sum(1 for c in self.conns if not c.closed) >= self.limit:

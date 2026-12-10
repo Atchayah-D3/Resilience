@@ -821,7 +821,9 @@ class ConnectionLeakSupport:
     async def leak_state(self) -> dict[str, Any]:
         """The leak so far: every attempt (outcome, SQLSTATE, message, seconds), the leaked
         transactions (pid, districts, transaction id, when it went idle, when it was gone and who
-        ended it), the storm's levels, the samples taken while it ran."""
+        ended it), the storm's levels (each with the storm process's own CPU, % of a core:
+        proc_cpu_pct_mean / proc_cpu_pct_max, and loop_lag_max_s; None when not recorded), the
+        samples taken while it ran."""
         return {"started": False}
 
     async def stop_leak(self) -> dict[str, Any]:
@@ -852,7 +854,7 @@ class ConnectionLeakSupport:
                           cpu_busy: Any) -> list[dict[str, Any]]:
         """Pilot of the storm: fill the limit, then for each in-flight count make attempts as fast as
         allowed for `step_s`, recording {in_flight, attempts, rate_per_s, cpu_busy_pct, wrong}; close
-        everything. `cpu_busy()` returns the harness host's CPU busy % since its previous call."""
+        everything. `cpu_busy()` returns the pilot process's own CPU (% of one core) since its previous call."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
 

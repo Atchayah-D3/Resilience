@@ -1,12 +1,16 @@
-"""Pilot for NL-N-I02c (the connection storm): the highest rate of logins the harness host can make
-against the leak login at its full limit, with its own CPU below 80% -- so in the real run the
+"""Pilot for NL-N-I02c (the connection storm): the highest rate of logins one harness process can make
+against the leak login at its full limit, with that process's own CPU below 80% of a core -- so in
+the real run, where the storm has a process of its own (adapters/postgresql/leak_storm.py), the
 harness is never the limit. The storm's levels are shares of this rate.
 
     python -m resilience_tests.control.leak_pilot --env e2-u22-3
 
 Fills the leak login's limit, then raises the attempts in flight from 1 up to the cap (the free
 slots left once the leak is full and the probe is counted, minus 2) for --step-s each, records the
-rate reached and the harness host's CPU, closes everything, and stores the answer per node in
+rate reached and this process's own CPU (100% = one core: an event loop cannot use more, and a
+host-wide figure hides one full core among several idle ones -- on 9 December the host showed 41%
+while the one thread doing the work was near full), closes everything, and stores the answer per
+node in
 <driver_host.run_dir>/connection-leak-pilot.json. Nothing is changed on the target; if this command
 is interrupted, its sessions (tagged resilience-leak) are ended by the next run's preflight check
 or by a fresh start of this command.
@@ -23,7 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from resilience_tests.adapters.base import adapter_for
-from resilience_tests.control.faults.connection_leak import PILOT_CPU_MAX_PCT, PILOT_FILE, pilot_rate, read_json
+from resilience_tests.control.faults.connection_leak import (PILOT_CPU_MAX_PCT, PILOT_CPU_MEASURE, PILOT_FILE,
+                                                             pilot_rate, read_json)
 from resilience_tests.control.profile import load_profile
 from resilience_tests.execution.injectors.connection_leak import as_int, free_after_leak, storm_cap
 
@@ -31,23 +36,17 @@ STEP_S = 10.0
 FREE_SLOTS_MIN = 5
 
 
-class LocalCpu:
-    """The harness host's CPU busy % between two calls, from /proc/stat."""
+class ProcessCpu:
+    """This process's CPU between two calls, in % of one core (all its threads)."""
 
-    def __init__(self, stat: Path = Path("/proc/stat")) -> None:
-        self.stat = stat
-        self._last = self._read()
-
-    def _read(self) -> tuple[int, int]:
-        fields = [int(x) for x in self.stat.read_text().splitlines()[0].split()[1:]]
-        idle = fields[3] + (fields[4] if len(fields) > 4 else 0)
-        return sum(fields), idle
+    def __init__(self) -> None:
+        self._last = (time.process_time(), time.monotonic())
 
     def __call__(self) -> float:
-        total, idle = self._read()
-        dt, di = total - self._last[0], idle - self._last[1]
-        self._last = (total, idle)
-        return 100.0 * (dt - di) / dt if dt > 0 else 0.0
+        cpu, wall = time.process_time(), time.monotonic()
+        d_cpu, d_wall = cpu - self._last[0], wall - self._last[1]
+        self._last = (cpu, wall)
+        return 100.0 * d_cpu / d_wall if d_wall > 0 else 0.0
 
 
 async def run_pilot(env: str, step_s: float = STEP_S) -> dict[str, Any]:
@@ -71,12 +70,12 @@ async def run_pilot(env: str, step_s: float = STEP_S) -> dict[str, Any]:
         cap = storm_cap(free)
         try:
             steps = await adapter.storm_pilot(limit=limit, in_flight=list(range(1, cap + 1)), step_s=step_s,
-                                              cpu_busy=LocalCpu())
+                                              cpu_busy=ProcessCpu())
         finally:
             await adapter.revert_leak()
         best = pilot_rate(steps)
         out[node.name] = {"steps": steps, "cap": cap, "limit": limit, "measured_wall": time.time(),
-                          "cpu_max_pct": PILOT_CPU_MAX_PCT,
+                          "cpu_max_pct": PILOT_CPU_MAX_PCT, "cpu_measure": PILOT_CPU_MEASURE,
                           **({"max_rate_per_s": best["rate_per_s"], "in_flight": best["in_flight"],
                               "cpu_busy_pct": best["cpu_busy_pct"]} if best else {"max_rate_per_s": None})}
     return out
@@ -95,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     for name, r in result.items():
         for s in r["steps"]:
-            print(f"{name}: {s['in_flight']} in flight -> {s['rate_per_s']} logins/s, harness CPU {s['cpu_busy_pct']}%, "
+            print(f"{name}: {s['in_flight']} in flight -> {s['rate_per_s']} logins/s, pilot process CPU {s['cpu_busy_pct']}% of a core, "
                   f"wrong refusals {s['wrong']}, slowest {s['max_s']} s")
         print(f"{name}: storm maximum {r.get('max_rate_per_s')} logins/s (stored in {path})")
     return 0 if all(r.get("max_rate_per_s") for r in result.values()) else 1

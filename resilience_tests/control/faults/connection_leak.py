@@ -28,10 +28,13 @@ cannot log in, has no limit or is a superuser (a superuser ignores CONNECTION LI
 login is a superuser (it could use the reserved slots and never be refused); fewer than
 `free_slots_min` slots are free once the leak's limit and the probe are counted (the leak would
 then fill the server, which is NL-R-04's question, not this one); the baseline missed the planned
-rate; 2b's layout blocks too many clerks; 2c has no pilot; 2a's idle-session timeout would end the
-leaked connections before the refusals were tested, or too late to be seen within the hold; and, after the fault, when 2c's storm did
-not run every level or a level's attempts stayed below RATE_REACHED of its target (the harness did
-not deliver the planned load: the measures are kept, no verdict). During the fault, a moment with
+rate; 2b's layout blocks too many clerks; 2c has no pilot, or one that measured the whole host's
+CPU instead of its own process's; 2a's idle-session timeout would end the leaked connections before
+the refusals were tested, or too late to be seen within the hold; and, after the fault, when 2c's
+storm did not run every level, a level's attempts stayed below RATE_REACHED of its target, or the
+storm's own process averaged STORM_PROC_CPU_MAX_PCT of a core or more in a level (or was not
+measured): the harness did not deliver, or may not have delivered, the planned load -- the
+measures are kept, no verdict. During the fault, a moment with
 no free slot fails `free_slots_min >= 1`.
 
 The clerks abandon a transaction only after the TPC-C workload's TPCC_TXN_TIMEOUT_S (120 s), longer
@@ -81,7 +84,9 @@ LOCKING_TYPES = (contract.NEW_ORDER, contract.PAYMENT)   # the clerks' transacti
 JOURNAL_LOOKBACK_S = 30.0             # a transaction started this long before the window may end in it
 CONTROL_FILE = "connection-leak-control.json"
 PILOT_FILE = "connection-leak-pilot.json"
-PILOT_CPU_MAX_PCT = 80.0              # the pilot's rate is the highest with the harness host's CPU below this
+PILOT_CPU_MAX_PCT = 80.0              # the pilot's rate is the highest with its own process's CPU below this
+PILOT_CPU_MEASURE = "process"         # what the pilot's CPU is: its own process, 100% = one core
+STORM_PROC_CPU_MAX_PCT = PILOT_CPU_MAX_PCT   # 2c: a level whose storm process averaged this much is invalid
 ROLE_KEYS = ("role_exists", "role_can_login", "role_superuser", "role_connection_limit",
              "role_idle_in_transaction_session_timeout", "role_idle_session_timeout", "role_statement_timeout",
              "role_lock_timeout")
@@ -229,8 +234,8 @@ def resumed_after_s(started: dict[str, tuple[str, float]], acked: list[dict[str,
 
 
 def pilot_rate(results: list[dict[str, Any]], cpu_max_pct: float = PILOT_CPU_MAX_PCT) -> dict[str, Any] | None:
-    """The pilot's answer: the highest attempt rate with the harness host's CPU below `cpu_max_pct` and
-    every refusal the role's own; None when no step qualifies."""
+    """The pilot's answer: the highest attempt rate with the pilot process's own CPU below `cpu_max_pct`
+    (of one core) and every refusal the role's own; None when no step qualifies."""
     ok = [r for r in results if r.get("cpu_busy_pct", 100.0) < cpu_max_pct and not r.get("wrong")
           and r.get("rate_per_s", 0) > 0]
     return max(ok, key=lambda r: r["rate_per_s"]) if ok else None
@@ -445,6 +450,11 @@ class ConnectionLeakFault(HeldFault):
             if not pilot.get("max_rate_per_s"):
                 raise PhaseAbort(f"invalid run: no storm pilot for {ctx.node.name} in {self._pilot_path()}; run "
                                  "`python -m resilience_tests.control.leak_pilot --env <profile>` first")
+            if pilot.get("cpu_measure") != PILOT_CPU_MEASURE:
+                raise PhaseAbort(f"invalid run: the storm pilot for {ctx.node.name} in {self._pilot_path()} measured the "
+                                 "whole harness host's CPU, which cannot show one busy core; its rate may be more than "
+                                 "one process can deliver. Run `python -m resilience_tests.control.leak_pilot --env "
+                                 "<profile>` again (it now measures its own process)")
             self._pilot = pilot
             ctx.facts["leak_pilot"] = pilot
 
@@ -603,14 +613,18 @@ class ConnectionLeakFault(HeldFault):
                                  f"no usable step with that few (pilot steps: {[s.get('in_flight') for s in pilot.get('steps') or []]})")
             self._storm_max = {"rate_per_s": float(best["rate_per_s"]), "in_flight": best["in_flight"],
                                "cpu_busy_pct": best.get("cpu_busy_pct"), "run_cap": cap,
+                               "storm_pid": detail.get("storm_pid"),
                                "pilot_max_rate_per_s": pilot.get("max_rate_per_s"),
                                "pilot_in_flight": pilot.get("in_flight")}
             self.ctx.facts["storm_max"] = self._storm_max
             d.append(f"Storm: levels {list(plan.storm_levels)} of {best['rate_per_s']} logins/s, the pilot's rate with "
-                     f"{best['in_flight']} attempts in flight (harness CPU {best.get('cpu_busy_pct')}%), as this run may "
-                     f"have at most {cap} in flight (the pilot's best: {pilot.get('max_rate_per_s')} logins/s with "
-                     f"{pilot.get('in_flight')}); {plan.storm_level_s:g} s each after {plan.storm_fill_s:g} s to fill "
-                     "the limit.")
+                     f"{best['in_flight']} attempts in flight (pilot process CPU {best.get('cpu_busy_pct')}% of a core), "
+                     f"as this run may have at most {cap} in flight (the pilot's best: {pilot.get('max_rate_per_s')} "
+                     f"logins/s with {pilot.get('in_flight')}); {plan.storm_level_s:g} s each after "
+                     f"{plan.storm_fill_s:g} s to fill the limit. The attempts are made by a harness process of their "
+                     f"own (pid {detail.get('storm_pid')}), apart from the probe, samplers and log reader; it records its "
+                     f"own CPU every second, and a level where it averaged {STORM_PROC_CPU_MAX_PCT:g}% of a core or more "
+                     "makes the run invalid (the harness, not the database, may have been the limit).")
         d.append(f"Back to normal (rto_to_slo_s): TPS >= {NORMAL_TPS_FRACTION:.0%} of the baseline and p99 <= "
                  f"{rto_decomposer.SLO_P99_MULTIPLIER:g}x for {rto_decomposer.SLO_SUSTAIN_S:g} s straight, counted from "
                  "the moment the leak was ended. Every threshold of this scenario is NEEDS SIGN-OFF (not a Framework row).")
@@ -619,7 +633,12 @@ class ConnectionLeakFault(HeldFault):
         """2c: the storm the run planned was not delivered -- a level missing, or one whose attempts
         stayed below RATE_REACHED of its target. That is the harness's shortfall, not the database's:
         the run is invalid. (A leak that could not fill its limit stays a failed fault_confirmed.)"""
-        if self.plan.mode != "storm" or measured.get("fault_confirmed") is not False:
+        if self.plan.mode != "storm":
+            return None
+        busy = self._storm_process_busy()
+        if busy:
+            return busy
+        if measured.get("fault_confirmed") is not False:
             return None
         c = self.ctx.facts.get("fault_confirmation") or {}
         limit = int(c.get("limit") or self.limit() or 0)
@@ -630,6 +649,22 @@ class ConnectionLeakFault(HeldFault):
                 f"{len(self.plan.storm_levels)} levels ran; share of each level's target reached: {reached}, at least "
                 f"{RATE_REACHED:.0%} needed), so this run says nothing about the database; its measures are kept as "
                 "evidence")
+
+    def _storm_process_busy(self) -> str | None:
+        """2c: a level the storm process could not be shown to have delivered with room to spare -- its
+        own CPU averaged STORM_PROC_CPU_MAX_PCT of a core or more, or was not recorded. Its timings then
+        may be the harness's, not the database's."""
+        table = self.ctx.facts.get("storm_levels")
+        if not table:
+            return None                      # no level ran: fault_confirmed says so
+        busy = [f"level {lv['level']}: {lv.get('storm_proc_cpu_pct_mean')}%" for lv in table
+                if not isinstance(lv.get("storm_proc_cpu_pct_mean"), (int, float))
+                or lv["storm_proc_cpu_pct_mean"] >= STORM_PROC_CPU_MAX_PCT]
+        if not busy:
+            return None
+        return (f"invalid run: the storm process was busy or not measured ({'; '.join(busy)} of a core, limit "
+                f"{STORM_PROC_CPU_MAX_PCT:g}%), so the harness may have been the limit; this run says nothing about the "
+                "database; its measures are kept as evidence")
 
     # --- validate --------------------------------------------------------------------------------
 
@@ -909,8 +944,14 @@ class ConnectionLeakFault(HeldFault):
                                            if started else None),
                           "tps": lv["load"].tps, "p99_ms": lv["load"].p99_ms, "tps_ratio": ratios.get("oltp_tps_ratio"),
                           "p99_ratio": ratios.get("oltp_p99_ratio"), "cpu_s_per_1000": cpu,
-                          "target_cpu_busy_pct": None if busy is None else round(busy, 1)})
+                          "target_cpu_busy_pct": None if busy is None else round(busy, 1),
+                          "storm_proc_cpu_pct_mean": counters.get("proc_cpu_pct_mean"),
+                          "storm_proc_cpu_pct_max": counters.get("proc_cpu_pct_max"),
+                          "storm_loop_lag_max_s": counters.get("loop_lag_max_s")})
         ctx.facts["storm_levels"] = table
+        storm = state.get("storm") or {}
+        ctx.facts["storm_process"] = {"pid": storm.get("pid"), "load": list(storm.get("load") or []),
+                                      **({"error": storm["error"]} if storm.get("error") else {})}
         if not table or any(not isinstance(v, (int, float)) for v in tps):
             out.update(self._not("storm_tps_ratio_min", "a storm level has no TPS ratio"))
         else:
@@ -1044,7 +1085,9 @@ class ConnectionLeakFault(HeldFault):
                          f"{lv.get('late_mean_ms')} ms max {lv.get('late_max_s')} s, refused {lv['refused']}, "
                          f"customers TPS ratio {lv['tps_ratio']} p99 ratio "
                          f"{lv['p99_ratio']}, target CPU {lv['target_cpu_busy_pct']}%, CPU s per 1,000 refusals "
-                         f"{lv['cpu_s_per_1000']}")
+                         f"{lv['cpu_s_per_1000']}; storm process CPU mean {lv.get('storm_proc_cpu_pct_mean')}% max "
+                         f"{lv.get('storm_proc_cpu_pct_max')}% of a core, its loop late by at most "
+                         f"{lv.get('storm_loop_lag_max_s')} s")
         lines.append(f"  customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  connections "
                      f"dropped {m.get('dropped_connections')}  reconnects failed {m.get('connect_failures')}  back to "
                      f"normal {m.get('rto_to_slo_s')} s  write prober longest gap {m.get('writer_max_gap_s')} s  left: "

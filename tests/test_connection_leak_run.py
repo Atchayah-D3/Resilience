@@ -51,6 +51,7 @@ class Leak:
     refusal = ("role_limit", 0.02)
     probe_ok = True
     reach = 1.0                       # share of each storm level's scheduled attempts that started
+    storm_cpu: float | None = 40.0    # the storm process's own CPU in each level, % of a core
     calls: list[str] = []
     login = ""
     idle_life_s = 2.1                 # 2a: how long after its login the database ends each idle connection
@@ -64,7 +65,7 @@ def reset_leak() -> None:
     Leak.settings["role_idle_session_timeout"] = "2s"        # read only for the idle leak's login (2a)
     Leak.login, Leak.idle_life_s, Leak.ended_by, Leak.relogin, Leak.timeout_lines = "", 2.1, "server", "opened", 20
     Leak.attempts, Leak.levels, Leak.sessions, Leak.calls, Leak.reach = [], [], 20, [], 1.0
-    Leak.refusal, Leak.probe_ok = ("role_limit", 0.02), True
+    Leak.refusal, Leak.probe_ok, Leak.storm_cpu = ("role_limit", 0.02), True, 40.0
 
 
 @register_adapter
@@ -111,7 +112,8 @@ class LeakEngine(OutageAdapter):
             started = int(due * Leak.reach)
             kind, seconds = Leak.refusal
             last.update(due=due, started=started, skipped=due - started, attempts=started, refused={kind: started},
-                        max_s=seconds)
+                        max_s=seconds, proc_cpu_pct_mean=Leak.storm_cpu, proc_cpu_pct_max=Leak.storm_cpu,
+                        loop_lag_max_s=0.002)
         if rate_per_s > 0:
             Leak.levels.append({"level": level, "rate_target": rate_per_s, "started_mono_ns": now, "ended_mono_ns": None,
                                 "due": 0, "skipped": 0, "attempts": 0, "refused": {}, "opened": 0, "errors": 0,
@@ -303,7 +305,8 @@ def test_a_superuser_leak_login_makes_the_run_invalid_at_init(leak_env):
 
 def storm(leak_env) -> dict[str, Any]:
     (leak_env.driver_host.run_dir and open(f"{leak_env.driver_host.run_dir}/{behaviour_mod.PILOT_FILE}", "w")).write(
-        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 2, "cpu_busy_pct": 50, "steps": [
+        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 2, "cpu_busy_pct": 50,
+                                             "cpu_measure": "process", "steps": [
             {"in_flight": 1, "rate_per_s": 25.0, "cpu_busy_pct": 40, "wrong": 0},
             {"in_flight": 2, "rate_per_s": 40.0, "cpu_busy_pct": 50, "wrong": 0}]}}))
     return run(leak_env, short("NL-N-I02c", storm_fill_s=1.0, storm_level_s=2.0))
@@ -328,6 +331,15 @@ def test_2c_whose_storm_fell_short_is_invalid_with_its_measures_kept(leak_env):
     m = results["measured"]
     assert m["fault_confirmed"] is False and m["leak_refusals_wrong"] == 0 and m["rpo_txn"] == 0
     assert not [e for e in ledger_for(leak_env).outstanding() if e.run_id == results["run_id"]]
+
+
+def test_2c_whose_storm_process_was_busy_is_invalid_with_its_measures_kept(leak_env):
+    Leak.storm_cpu = 90.0             # as the main loop was at level 3 on 9 Dec 2026, now the storm's own process
+    results = storm(leak_env)
+    assert results["status"] == "aborted", why(results)
+    assert "invalid run: the storm process was busy or not measured" in str(results["error"])
+    assert results["verdict"] is None and results["measured"]["fault_confirmed"] is True
+    assert [lv["storm_proc_cpu_pct_mean"] for lv in results["facts"]["storm_levels"]] == [90.0] * 3
 
 
 def test_2c_without_a_pilot_is_invalid(leak_env):
