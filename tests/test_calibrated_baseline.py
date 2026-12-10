@@ -127,10 +127,13 @@ def pre_fault(record, first, again=None, file_limit=3000):
     async def wait():
         calls["waited"] += 1
 
+    async def settle():
+        calls["settled"] = calls.get("settled", 0) + 1
+
     async def measure():
         calls["measured"] += 1
         o.baseline = again
-    o._await_back_to_normal, o._measure_baseline = wait, measure
+    o._await_back_to_normal, o._measure_baseline, o._await_inside_edge = wait, measure, settle
     return o, calls
 
 
@@ -151,7 +154,7 @@ def test_a_baseline_three_times_normal_is_measured_once_more_then_aborted():
     with pytest.raises(PhaseAbort, match="baseline normal against the calibration c1.*above the calibrated high-normal 88.0 ms"):
         run_pre_fault(o)
     assert calls["waited"] == 1 and calls["measured"] == 1        # once more, never twice
-    assert "measured it again" in o.disclosures[0] and o.facts["baseline_not_normal_first"]["check"]["outcome"] == "not_normal"
+    assert "measured it once more" in o.disclosures[0] and o.facts["baseline_not_normal_first"]["check"]["outcome"] == "not_normal"
 
 
 def test_a_second_baseline_that_is_normal_is_used():
@@ -239,3 +242,71 @@ def test_a_baseline_between_the_edge_and_one_and_a_half_times_it_is_no_longer_le
     o, _ = pre_fault({"id": "c1", "normal": normal}, window(8.5, tps=1600.0), again=window(8.5, tps=1600.0))
     with pytest.raises(PhaseAbort, match="under the calibrated low-normal 1888 TPS"):     # -19% TPS: not normal now
         run_pre_fault(o)
+
+
+
+# --- the wait inside the edge of normal before measuring again ----------------------------------------
+
+def samples_for(now, seconds_p99, tps=1180):
+    """1-second samples ending at `now`, oldest first: 2% of each second's transactions take the given ms."""
+    from resilience_tests.execution.workload.histogram import latency_histogram
+    out = []
+    for i, p99 in enumerate(seconds_p99):
+        t = now - len(seconds_p99) + i + 1
+        out.append({"t_wall": t, "interval_s": 1.0, "commits": tps,
+                    "latency_hist": latency_histogram([2.0] * (tps - tps // 50) + [p99] * (tps // 50))})   # 2% slow
+    return out
+
+
+def settling(record, feeds):
+    """An orchestrator whose workload shows `feeds` (one list of samples per look)."""
+    import time as _time
+    looks = {"n": 0}
+
+    def recent_samples(tail_bytes):
+        i = min(looks["n"], len(feeds) - 1)
+        looks["n"] += 1
+        return feeds[i](_time.time())
+    events = []
+    o = SimpleNamespace(calibration=record, facts={}, disclosures=[],
+                        scenario=SimpleNamespace(steady_state=SimpleNamespace(duration_s=120)),
+                        attached=SimpleNamespace(recent_samples=recent_samples),
+                        stream=SimpleNamespace(emit=lambda *a, **k: events.append(k)))
+    return o, looks
+
+
+def test_the_baseline_is_measured_again_only_once_the_workload_is_inside_the_edge():
+    """10 Dec 2026, 3b: the first baseline fell in the tail of 3a's validate phase (p99 97 ms, 1,418
+    TPS); measured again at once it was still disturbed (123 ms). Now the re-measure waits until the
+    workload's own last 120 s are inside the calibrated edge."""
+    disturbed = lambda now: samples_for(now, [300.0] * 120)                    # p99 300 ms > 88
+    settled = lambda now: samples_for(now, [5.0] * 120)
+    o, looks = settling({"id": "c1", "normal": NORMAL}, [disturbed, disturbed, settled])
+    asyncio.run(TestOrchestrator._await_inside_edge(o, wait_s=30.0, poll_s=0.0))
+    assert looks["n"] == 3 and o.facts["inside_edge_before_measuring_again"]["outcome"] == "normal"
+    assert "inside the calibrated edge of normal" in o.disclosures[-1]
+
+
+def test_a_workload_that_never_settles_is_not_measured_again_and_the_run_stops():
+    o, _ = settling({"id": "c1", "normal": NORMAL}, [lambda now: samples_for(now, [300.0] * 120)])
+    with pytest.raises(PhaseAbort, match="did not return inside the calibrated edge.*not measured again"):
+        asyncio.run(TestOrchestrator._await_inside_edge(o, wait_s=0.05, poll_s=0.0))
+
+
+def test_a_gap_in_the_samples_is_never_read_as_a_settled_workload():
+    o, _ = settling({"id": "c1", "normal": NORMAL}, [lambda now: samples_for(now, [5.0] * 40)])   # 40 of 120 s
+    with pytest.raises(PhaseAbort, match="only 40 s of samples in the last 120 s"):
+        asyncio.run(TestOrchestrator._await_inside_edge(o, wait_s=0.05, poll_s=0.0))
+
+
+def test_the_last_window_is_computed_from_the_workloads_own_samples():
+    now = 1000.0
+    w = cal.last_window(samples_for(now, [5.0] * 118 + [300.0, 300.0], tps=100), now, 120)
+    assert w["complete"] and w["tps"] == 100.0 and w["p99_ms"] < 10       # 4 slow of 12,000: under 1%
+    assert not cal.last_window(samples_for(now, [5.0] * 60), now, 120)["complete"]
+
+
+def test_pre_fault_waits_inside_the_edge_before_measuring_again():
+    o, calls = pre_fault({"id": "c1", "normal": NORMAL}, window(264.0), again=window(70.0))
+    run_pre_fault(o)
+    assert calls.get("settled") == 1 and calls["waited"] == 1 and calls["measured"] == 1

@@ -506,6 +506,19 @@ def normal_for(record: Mapping[str, Any], window_s: float) -> dict[str, Any] | N
     return (record.get("normal") or {}).get(_key(window_s))
 
 
+def last_window(samples: Sequence[Mapping[str, Any]], now: float, window_s: float) -> dict[str, Any]:
+    """The workload's last `window_s` seconds from its 1-second samples: p99 from the merged
+    histograms and TPS from commits over the seconds covered. `complete` only when the samples
+    cover the whole window (a gap is never read as a quiet stretch)."""
+    inside = [s for s in samples if now - window_s < float(s["t_wall"]) <= now]
+    seconds = sum(float(s.get("interval_s") or 0.0) for s in inside)
+    complete = seconds >= window_s - MAX_SAMPLE_INTERVAL_S and all("latency_hist" in s for s in inside)
+    p99 = hist_percentile(merge_histograms(s.get("latency_hist") for s in inside), 0.99) if complete else None
+    return {"window_s": window_s, "seconds": round(seconds, 3), "complete": complete,
+            "p99_ms": None if p99 is None else round(float(p99), 3),
+            "tps": round(sum(int(s.get("commits", 0)) for s in inside) / seconds, 3) if complete and seconds else None}
+
+
 def check_window(record: Mapping[str, Any], window_s: float, p99_ms: float | None, tps: float | None,
                  what: str) -> dict[str, Any]:
     """The baseline check: one window compared with the calibrated edge of normal for its length

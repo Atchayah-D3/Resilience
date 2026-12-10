@@ -112,6 +112,12 @@ SERVER_SETTINGS_EXTENSION_S = 400.0
 # (common_workload.HEALTH_WAIT_S), and how often to look
 BACK_TO_NORMAL_WAIT_S = 600.0
 BACK_TO_NORMAL_POLL_S = 5.0
+# A baseline not normal against the calibration: before it is measured again, the workload's own
+# last baseline-length window must lie inside the calibrated edge of normal, waited for this long
+# (as long as the back-to-normal wait). The 1-second samples are read from the end of the file:
+# about 4-6 KB each, so this many bytes per second of the window.
+INSIDE_EDGE_WAIT_S = 600.0
+SAMPLE_BYTES_PER_S = 8 * 1024
 ABORT_POLL_S = 1.0
 RECOVERY_EXIT_MARGIN_S = 5.0  # leave the recovery loop before its phase timeout fires
 # A kill attempt that changed nothing (the targeted process ended first) is retried this many
@@ -858,9 +864,11 @@ class TestOrchestrator:
                 # never judged on a baseline that is not normal: wait until normal, measure once more
                 self.facts["baseline_not_normal_first"] = {"check": result, "baseline": asdict(self.baseline)}
                 self.disclosures.append("The first baseline was not normal against the calibration ("
-                                        + "; ".join(result["problems"]) + "): waited until normal and measured it again.")
-                self._extend_phase(BACK_TO_NORMAL_WAIT_S + float(ss.duration_s) + recovered.WINDOW_S,
+                                        + "; ".join(result["problems"]) + "): waited until the workload was inside the "
+                                        "edge of normal again and measured it once more.")
+                self._extend_phase(INSIDE_EDGE_WAIT_S + BACK_TO_NORMAL_WAIT_S + float(ss.duration_s) + recovered.WINDOW_S,
                                    "the baseline was not normal: wait until normal, then measure it once more")
+                await self._await_inside_edge()
                 await self._await_back_to_normal()
                 await self._measure_baseline()
                 checks[f"tps >= {tps_min:g}"] = self.baseline.tps >= tps_min
@@ -1443,6 +1451,40 @@ class TestOrchestrator:
             f"is p99 up to {n.get('high_normal_p99_ms')} ms (high-normal) and at least {n.get('low_normal_tps')} TPS "
             f"(low-normal). The baseline must lie inside that edge of normal ({calibration.BASELINE_RULE}); "
             f"the wait before it and back to normal use the {calibration.CITATION}.")
+
+    async def _await_inside_edge(self, wait_s: float = INSIDE_EDGE_WAIT_S, poll_s: float = BACK_TO_NORMAL_POLL_S) -> None:
+        """After a baseline that was not normal: wait until the workload's own last window of the
+        baseline's length lies inside the calibrated edge of normal (the rule the baseline itself
+        must meet), so the baseline is measured again on a database that has settled -- e.g. after
+        the previous scenario's validate phase -- not straight into the same disturbance. Bounded;
+        if it does not settle, the baseline is not measured again and the run stops, never judged.
+        Waiting only delays: the measured-again baseline is still checked on its own."""
+        assert self.attached is not None and self.calibration is not None and self.stream is not None
+        window_s = float(self.scenario.steady_state.duration_s)
+        tail = max(1024 * 1024, int(window_s * SAMPLE_BYTES_PER_S))
+        t = time.monotonic()
+        deadline = t + wait_s
+        while True:
+            w = calibration.last_window(self.attached.recent_samples(tail_bytes=tail), time.time(), window_s)
+            if w["complete"]:
+                result = calibration.check_window(self.calibration, window_s, w["p99_ms"], w["tps"],
+                                                  "the workload's last window before measuring the baseline again")
+            else:
+                result = {"outcome": "not_measured", "window_s": window_s, "p99_ms": None, "tps": None,
+                          "problems": [f"only {w['seconds']:.0f} s of samples in the last {window_s:g} s"]}
+            if result["outcome"] == "normal" or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(poll_s)
+        waited = round(time.monotonic() - t, 1)
+        result = {**result, "waited_s": waited}
+        self.facts["inside_edge_before_measuring_again"] = result
+        self.stream.emit("orchestrator", "inside_edge_check", **result)
+        if result["outcome"] != "normal":
+            raise PhaseAbort(f"the workload did not return inside the calibrated edge of normal within {waited:.0f} s, "
+                             f"so the baseline was not measured again: {'; '.join(result['problems'])}")
+        self.disclosures.append(f"Before measuring the baseline again, waited {waited:.0f} s until the workload's last "
+                                f"{window_s:g} s were inside the calibrated edge of normal (p99 {result['p99_ms']} ms, "
+                                f"{result['tps']} TPS).")
 
     def _calibration_check(self, what: str) -> dict[str, Any]:
         assert self.calibration is not None and self.baseline is not None

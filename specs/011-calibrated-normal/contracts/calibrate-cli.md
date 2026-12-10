@@ -5,6 +5,7 @@ python -m resilience_tests.control.calibrate --env ENV --config WORKLOAD.yaml [-
                                              [--with-settings-of SCENARIO_ID]
 python -m resilience_tests.control.calibrate --env ENV --list
 python -m resilience_tests.control.calibrate --env ENV --approve RECORD_ID
+python -m resilience_tests.control.calibrate --env ENV --withdraw RECORD_ID --reason TEXT
 ```
 
 | Option | Meaning |
@@ -15,6 +16,7 @@ python -m resilience_tests.control.calibrate --env ENV --approve RECORD_ID
 | `--with-settings-of` | apply this scenario's speed-affecting server settings for the span (ledgered, restored after) and store a record for them |
 | `--list` | the stored records: id, status, workload, span, 60 s normal values |
 | `--approve` | turn a `flagged` record into `approved` after a person reviewed it |
+| `--withdraw`, `--reason` | take a record a person found wrong out of use (status `withdrawn`, kept as evidence); the reason is required |
 
 **Behaviour**: attaches to the running common workload when it runs the configured file; otherwise
 starts it, waits past its warm-up, and stops it at the end. Refuses before measuring when the node

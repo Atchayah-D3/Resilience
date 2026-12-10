@@ -211,8 +211,9 @@ exists purely to earn the right to continue.
 - **Attached to the common workload, the ceiling is the calibrated normal** (see *Calibrated
   normal* in §9), not the scenario file's own p99 limit: p99 ≤ the calibration's high-normal and
   TPS ≥ its low-normal for the baseline's window length (the edge of normal itself; NEEDS
-  SIGN-OFF), plus the rate floor. A baseline that is not normal is never judged: the harness waits until normal,
-  measures it once more, and aborts if it still is not.
+  SIGN-OFF), plus the rate floor. A baseline that is not normal is never judged: the harness waits until the
+  workload's own last window of that length is inside the edge of normal (up to 10 min), measures
+  it once more, and aborts if it still is not.
 - Can the tool act right now? Service running, process id file present, service set to restart
   itself. → `execution/injectors/process.py`
   [Note:  --stop-before-fault skips the injector preflight (it records "not run").]
@@ -468,6 +469,7 @@ changes on the target. Design and reviews: `docs/normal-calibration-proposal.md`
 .venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --config workloads/oltp-common.yaml
 .venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --list
 .venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --approve <id>   # a flagged one, after review
+.venv/bin/python -m resilience_tests.control.calibrate --env e2-u22-3 --withdraw <id> --reason "..."   # one found wrong
 
 # or let the session calibrate when none fits, and re-calibrate under guards when the data grew past its range
 .venv/bin/pytest resilience_tests/test_scenarios.py --env e2-u22-3 --common-workload workloads/oltp-common.yaml \

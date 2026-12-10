@@ -127,7 +127,7 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
   - **pre_fault**: when calibrated, the hand-written p99 limit no longer decides; the baseline must
     have p99 ≤ high-normal and TPS ≥ low-normal for its window length (the edge of normal itself; changed
     on 9 Dec 2026 from 1.5× / 80%, which counted the tolerance twice: with one re-measure a healthy baseline
-    is wrongly aborted about 0.25% of the time), plus the existing rate floor. If not: wait until normal (existing bounded wait), measure the baseline once more
+    is wrongly aborted about 0.25% of the time), plus the existing rate floor. If not: wait until the workload's own last baseline-length window is inside the edge of normal (bounded, 10 min; added 10 Dec 2026), then the existing back-to-normal wait, measure the baseline once more
     (the measuring part of the baseline phase, extracted), check again, abort if it fails.
   - **verdict**: the recovery is judged against an **effective baseline**: TPS = max(baseline,
     low-normal), p99 = min(baseline, high-normal) for the baseline's length, so "back to normal"

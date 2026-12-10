@@ -263,8 +263,12 @@ the baseline's other load next to the calibration's.
   9 Dec 2026 from 1.5× / 80%, which counted the tolerance twice; NEEDS SIGN-OFF) -- plus the existing
   floor of 75% of the configured rate. The wait before the baseline, the health check and the
   back-to-normal verdict keep the Framework §6.2 multiples (1.5×, 80%).
-- **FR-015**: A baseline that fails FR-014 MUST NOT be judged: the harness MUST wait until normal,
-  measure the baseline once more, and abort the scenario if the second baseline also fails.
+- **FR-015**: A baseline that fails FR-014 MUST NOT be judged: the harness MUST wait until normal --
+  until the workload's own last window of the baseline's length lies inside the calibrated edge of
+  normal (bounded, 10 min; not settled: abort without measuring again) -- measure the baseline once
+  more, and abort the scenario if the second baseline also fails. (10 Dec 2026: measured again at
+  once, NL-N-I03b's second baseline fell into the same disturbance, the tail of the previous
+  scenario's validate phase.)
 - **FR-016**: The scenario's impact measures MUST remain computed against its own baseline.
 - **FR-017**: A scenario's "back to normal" verdict MUST require recovery within the Framework §6.2
   bounds of both its own baseline and the calibration.

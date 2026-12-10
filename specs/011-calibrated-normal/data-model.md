@@ -23,7 +23,9 @@ One measurement of normal for one database state. Stored as one JSON file (forma
 
 **States**: `refused` (acceptance failed; kept on disk for evidence, never used) · `flagged` (drift
 beyond the guard; never used automatically) · `accepted` (usable) · `approved` (a flagged record a
-person approved with `--approve`; usable). Only `accepted` and `approved` are ever loaded for checks.
+person approved with `--approve`; usable) · `withdrawn` (a record a person found wrong, e.g. measured on a disturbed
+database, taken out of use with `--withdraw ID --reason`; kept with who, when, why and its former status;
+never loaded or compared with again). Only `accepted` and `approved` are ever loaded for checks.
 
 ## NormalValues (per window length)
 
