@@ -94,6 +94,10 @@ class Node(_Model):
     # role the operator created with a CONNECTION LIMIT. Its password comes from ~/.pgpass. Required
     # when the profile lists the infrastructure feature `leak_login`.
     leak: DbEndpoint | None = None
+    # The idle leak's own login (NL-N-I02a): as `leak`, and the operator also set idle_session_timeout
+    # on it, so the database ends its idle connections; a separate login, so the other runs' leak
+    # connections are never ended by that timeout. Required with the infrastructure feature `idle_leak_login`.
+    idle_leak: DbEndpoint | None = None
 
 
 class DriverHost(_Model):
@@ -249,6 +253,8 @@ class EnvProfile(_Model):
             raise ValueError("infra analytics_login needs every node's `analytics` endpoint (the report login)")
         if "leak_login" in self.infra and any(n.leak is None for n in self.nodes):
             raise ValueError("infra leak_login needs every node's `leak` endpoint (the leaking module's login)")
+        if "idle_leak_login" in self.infra and any(n.idle_leak is None for n in self.nodes):
+            raise ValueError("infra idle_leak_login needs every node's `idle_leak` endpoint (the idle leak's login)")
         return self
 
     def node(self, name: str) -> Node:

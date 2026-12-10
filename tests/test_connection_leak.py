@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,12 +15,15 @@ import pytest
 from pydantic import ValidationError
 
 from catalog.schema import ConnectionLeak, Scenario, load_scenario
-from resilience_tests.adapters.postgresql.leak import districts_of, refusal_kind
+from resilience_tests.adapters.postgresql.leak import LeakMixin, districts_of, refusal_kind
 from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
+from resilience_tests.analysis.threshold_eval import evaluate
+from resilience_tests.control.faults import connection_leak as leak_mod
 from resilience_tests.control.faults.base import PhaseAbort
 from resilience_tests.control.faults.connection_leak import (CONTROL_FILE, PILOT_FILE, ConnectionLeakFault,
-                                                             culprit_visible, journal_index, leak_timeout_s,
-                                                             pilot_rate, pilot_rate_within, refusals, resumed_after_s,
+                                                             culprit_visible, idle_endings, idle_session_timeout_s,
+                                                             journal_index, leak_timeout_s, pilot_rate,
+                                                             pilot_rate_within, refusals, resumed_after_s,
                                                              slot_figures, storm_refusals, warehouse_rates)
 from resilience_tests.execution.injectors.connection_leak import (choose_warehouse, confirm_leak, free_after_leak,
                                                                  storm_cap)
@@ -285,11 +289,15 @@ class Adapter:
         self.status = status
         self.state = state or {"started": False}
 
-    async def observe_leak_settings(self) -> dict[str, Any]:
+    async def observe_leak_settings(self, login: str = "leak") -> dict[str, Any]:
+        self.login = login
         return dict(self.settings)
 
     async def leak_slots(self) -> dict[str, int]:
         return dict(self.slots)
+
+    def idle_session_timeout_log_patterns(self):
+        return (r"terminating connection due to idle-session timeout",)
 
     def tpcc_layout(self) -> dict[str, Any]:
         return dict(self.layout)
@@ -324,7 +332,8 @@ def ctx(tmp_path: Path, mode: str = "idle", adapter: Adapter | None = None, **pl
     return SimpleNamespace(scenario=scenario, facts={}, not_measured={}, disclosures=[], run_dir=run_dir,
                            baseline=SimpleNamespace(tps=1490.0, p99_ms=10.0), adapter=adapter or Adapter(),
                            phase_timeout_s=lambda phase: 300.0, attached_rate_tps=1500.0, t0_ns=100 * S,
-                           node=SimpleNamespace(name="shaktidb-standalone"), stream=Stream())
+                           node=SimpleNamespace(name="shaktidb-standalone"), stream=Stream(),
+                           emit=lambda kind, **data: None)
 
 
 def behaviour(tmp_path: Path, mode: str = "idle", adapter: Adapter | None = None, **plan: Any) -> ConnectionLeakFault:
@@ -659,3 +668,254 @@ def test_the_probe_stores_its_login_time_to_the_microsecond(monkeypatch):
     monkeypatch.setattr(leak_mod, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     out = asyncio.run(Probe().probe_connect())
     assert out == {"ok": True, "connect_s": 0.012346}
+
+
+# --- 2a: the database ends the idle leak itself (its login's idle_session_timeout) ---------------------
+
+IDLE_SETTINGS = {**SETTINGS, "leak_login": "idle_leaky_role", "role_idle_session_timeout": "180s"}
+OPENED = {"outcome": "opened", "seconds": 0.02}
+GOOD_2A = {"fault_confirmed": True, "leak_over_limit": 0, "leak_refusals_wrong": 0, "leak_refusal_max_s": 0.03,
+           "culprit_visible": True, "idle_ended_by_db": True, "idle_relogin_ok": True, "probe_refusals": 0,
+           "probe_connect_max_s": 0.02, "probe_connect_p99_ratio": 1.2, "free_slots_min": 6, "oltp_tps_ratio": 0.99,
+           "dropped_connections": 0, "connect_failures": 0, "rto_to_slo_s": 0.0, "writer_max_gap_s": 0.4,
+           "server_crash_restarts": 0, "role_settings_unchanged": True, "leak_sessions_left": 0,
+           "settings_unchanged": True, "rpo_txn": 0, "corruption_count": 0, "structural_integrity_errors": 0,
+           "partial_commits": 0, "tpcc_consistency_violations": 0, "aborted_markers_present": 0}
+
+
+def test_2a_runs_on_its_own_login_and_judges_the_timeout_and_the_customers_connections():
+    sc = load_scenario(CATALOG / "NL-N-I02a.yaml")
+    leak = sc.fault.connection_leak
+    assert leak.login == "idle_leak" and sc.needs_infra == ["idle_leak_login"]
+    assert (leak.idle_end_early_s, leak.idle_end_late_s) == (1.0, 2.0)
+    for rule in ("idle_ended_by_db == true", "idle_relogin_ok == true", "dropped_connections == 0",
+                 "connect_failures == 0"):
+        assert rule in sc.accept
+    for x in "bcd":                    # the other runs keep leaky_role, which has no idle-session timeout
+        other = load_scenario(CATALOG / f"NL-N-I02{x}.yaml")
+        assert other.fault.connection_leak.login == "leak" and other.needs_infra == ["leak_login"]
+
+
+def test_2a_fails_on_a_dropped_customer_connection_a_failed_reconnect_or_no_timeout():
+    accept = load_scenario(CATALOG / "NL-N-I02a.yaml").accept
+    assert evaluate(accept, GOOD_2A).passed
+    for name in ("dropped_connections", "connect_failures"):
+        assert [r.predicate for r in evaluate(accept, {**GOOD_2A, name: 1}).failures] == [f"{name} == 0"]
+    failed = evaluate(accept, {**GOOD_2A, "idle_ended_by_db": NOT_APPLICABLE}).failures
+    assert [(r.predicate, r.outcome) for r in failed] == [("idle_ended_by_db == true", "not_applicable")]
+
+
+def test_the_idle_leak_login_is_its_own_infrastructure_and_for_the_idle_leak_only():
+    raw = load_scenario(CATALOG / "NL-N-I02a.yaml").model_dump(by_alias=True)
+    raw["needs_infra"] = ["leak_login"]
+    with pytest.raises(ValidationError, match=r"needs_infra: \[idle_leak_login\]"):
+        Scenario.model_validate(raw)
+    raw = scenario_with()
+    raw["fault"]["connection_leak"]["login"], raw["needs_infra"] = "idle_leak", ["idle_leak_login"]
+    with pytest.raises(ValidationError, match="idle leak's own login"):
+        Scenario.model_validate(raw)
+
+
+@pytest.mark.parametrize("role, server, expected", [("180s", "0", 180.0), (None, "5min", 300.0), (None, "0", None),
+                                                    ("0", "5min", None)])
+def test_the_leak_logins_own_idle_session_timeout_wins_over_the_servers(role, server, expected):
+    assert idle_session_timeout_s({"role_idle_session_timeout": role, "idle_session_timeout": server}) == expected
+
+
+def held(life_s: float, ended_by: str | None = "server", n: int = 20) -> list[dict[str, Any]]:
+    return [{"attempt": i + 1, "pid": 300 + i, "idle_mono_ns": 100 * S,
+             "gone_mono_ns": None if ended_by is None else int((100 + life_s) * S), "ended_by": ended_by}
+            for i in range(n)]
+
+
+@pytest.mark.parametrize("life, inside", [(179.0, True), (182.0, True), (178.9, False), (182.1, False)])
+def test_the_window_runs_from_1_s_before_to_2_s_after_the_timeout(life, inside):
+    assert idle_endings(held(life), 180.0, 1.0, 2.0)["in_window"] == (20 if inside else 0)
+
+
+def test_only_an_end_by_the_database_counts():
+    figures = idle_endings(held(180.5, "harness"), 180.0, 1.0, 2.0)
+    assert figures["in_window"] == 0 and figures["by"] == {"harness": 20}
+    assert idle_endings(held(0.0, None), 180.0, 1.0, 2.0)["all_ended"] is False
+
+
+def idle_behaviour(tmp_path: Path, timeout: str | None = "180s", adapter: Adapter | None = None) -> ConnectionLeakFault:
+    return behaviour(tmp_path, adapter=adapter or Adapter({**IDLE_SETTINGS, "role_idle_session_timeout": timeout}),
+                     login="idle_leak")
+
+
+def test_the_idle_leak_reads_its_own_login(tmp_path):
+    f = idle_behaviour(tmp_path)
+    assert f.ctx.adapter.login == "idle_leak" and "idle_timeout_off" not in f.ctx.facts
+
+
+def test_an_idle_timeout_too_short_or_too_long_for_the_run_makes_it_invalid(tmp_path):
+    asyncio.run(idle_behaviour(tmp_path).before_inject())            # 180 s fits the 600 s hold
+    with pytest.raises(PhaseAbort, match="before the last refused login"):
+        asyncio.run(idle_behaviour(tmp_path, "60s").before_inject())  # 59 s <= 58 s + 5 s
+    with pytest.raises(PhaseAbort, match="of the 600 s hold"):
+        asyncio.run(idle_behaviour(tmp_path, "10min").before_inject())
+
+
+def idle_lines(n: int = 20) -> list[Any]:
+    return [ev("log_tailer", "log_line", 300, line="FATAL:  terminating connection due to idle-session timeout")] * n
+
+
+def test_the_database_must_end_every_idle_connection_itself_in_its_window_and_give_the_slots_back(tmp_path):
+    f = prepared(idle_behaviour(tmp_path))
+
+    def run(leaked: list[dict[str, Any]], lines: list[Any] | None = None, relogin: Any = OPENED) -> dict[str, Any]:
+        return f._idle_ended({"leaked": leaked, "relogin": relogin}, idle_lines() if lines is None else lines)
+
+    assert run(held(180.4)) == {"idle_ended_by_db": True, "idle_relogin_ok": True, "idle_end_min_s": 180.4,
+                                "idle_end_max_s": 180.4}
+    assert run(held(175.0))["idle_ended_by_db"] is False                    # too early
+    assert run(held(183.0))["idle_ended_by_db"] is False                    # too late
+    assert run(held(600.0, "harness"))["idle_ended_by_db"] is False         # the harness closed them at the end
+    never = run(held(0.0, None))                                            # still open when measured
+    assert never["idle_ended_by_db"] is False and never["idle_end_max_s"] is NOT_MEASURED
+    assert run(held(180.4), idle_lines(19))["idle_ended_by_db"] is False    # a 57P05 line missing
+    assert run(held(180.4), [])["idle_ended_by_db"] is NOT_MEASURED         # the log never reached the harness
+    assert "log did not reach" in f.ctx.not_measured["idle_ended_by_db"]
+    assert run(held(180.4), relogin={"outcome": "refused", "kind": "role_limit"})["idle_relogin_ok"] is False
+    assert run(held(180.4), relogin=None)["idle_relogin_ok"] is NOT_MEASURED
+
+
+def test_no_idle_session_timeout_is_a_finding_and_the_database_rules_do_not_apply(tmp_path):
+    f = prepared(idle_behaviour(tmp_path, timeout=None))
+    assert "no idle-session timeout" in f.ctx.facts["idle_timeout_off"]
+    asyncio.run(f.before_inject())                                    # not invalid: the run shows the finding
+    out = f._idle_ended({"leaked": held(600.0, "harness"), "relogin": OPENED}, idle_lines())
+    assert all(out[n] is NOT_APPLICABLE for n in ("idle_ended_by_db", "idle_relogin_ok"))
+
+
+class IdleAdapter(Adapter):
+    """The leak's state as the re-login sees it: every connection gone, or none."""
+
+    def __init__(self, gone: bool = True) -> None:
+        super().__init__(dict(IDLE_SETTINGS))
+        self.gone, self.relogins = gone, 0
+
+    async def leak_state(self) -> dict[str, Any]:
+        return {"started": True, "attempts": [OPENED] * 20 + [{"outcome": "refused", "kind": "role_limit"}] * 10,
+                "leaked": held(180.4, "server" if self.gone else None)}
+
+    async def leak_relogin(self) -> dict[str, Any]:
+        self.relogins += 1
+        return {"outcome": "opened", "seconds": 0.01}
+
+
+def test_the_relogin_waits_until_every_leaked_connection_is_gone(tmp_path, monkeypatch):
+    monkeypatch.setattr(leak_mod, "RELOGIN_SETTLE_S", 0.0)
+    monkeypatch.setattr(leak_mod, "RELOGIN_POLL_S", 0.01)
+    a = IdleAdapter()
+    f = idle_behaviour(tmp_path, adapter=a)
+    f.ctx.t0_ns = time.monotonic_ns()
+    asyncio.run(f._relogin_when_freed(180.0))
+    assert a.relogins == 1 and f.ctx.facts["idle_relogin"]["after_all_ended"] is True
+    # none ended: it tries anyway once the last one is overdue (here: in 50 ms), and says so
+    a = IdleAdapter(gone=False)
+    f = idle_behaviour(tmp_path, adapter=a)
+    f.ctx.t0_ns = time.monotonic_ns() - int((19 * 2 + 180 + 2 + leak_mod.RELOGIN_SLACK_S - 0.05) * S)
+    asyncio.run(f._relogin_when_freed(180.0))
+    assert a.relogins == 1 and f.ctx.facts["idle_relogin"]["after_all_ended"] is False
+
+
+# --- 2a in the PostgreSQL leak code (adapters/postgresql/leak.py), without a database --------------------
+
+class FakeConn:
+    def __init__(self, pid: int) -> None:
+        self.pid, self.closed, self.listeners = pid, False, []
+
+    def get_server_pid(self) -> int:
+        return self.pid
+
+    def add_termination_listener(self, callback: Any) -> None:
+        self.listeners.append(callback)
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def end(self) -> None:
+        if not self.closed:
+            self.closed = True
+            for callback in self.listeners:
+                callback(self)
+
+    async def close(self) -> None:
+        self.end()
+
+    def terminate(self) -> None:
+        self.end()
+
+
+class IdleLeak(LeakMixin):
+    """The idle leak against a role limit of `limit`, every login answered at once."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit, self.conns = limit, []
+        self.node = SimpleNamespace(leak=SimpleNamespace(user="leaky_role"), idle_leak=SimpleNamespace(user="idle_leaky_role"))
+
+    async def _attempt(self, endpoint: Any = None) -> tuple[dict[str, Any], Any]:
+        if sum(1 for c in self.conns if not c.closed) >= self.limit:
+            return {"outcome": "refused", "kind": "role_limit", "sqlstate": "53300", "seconds": 0.001}, None
+        conn = FakeConn(1000 + len(self.conns))
+        self.conns.append(conn)
+        return {"outcome": "opened", "seconds": 0.001}, conn
+
+
+def test_each_idle_leak_connection_is_recorded_with_who_ended_it_and_the_relogin_with_it():
+    async def scenario() -> dict[str, Any]:
+        leak = IdleLeak(limit=3)
+        detail = await leak.start_leak(mode="idle", limit=3, step_s=0.0, extra_attempts=2, sessions=1, warehouse=None,
+                                       in_flight_cap=1, login="idle_leak")
+        await asyncio.gather(*leak._leak_tasks)
+        assert detail["login"] == "idle_leaky_role"
+        leak.conns[0].end()                                      # the database ends the first one
+        assert (await leak.leak_relogin())["outcome"] == "opened"
+        await leak.stop_leak()                                   # the harness closes the rest
+        return await leak.leak_state()
+    state = asyncio.run(scenario())
+    assert state["login"] == "idle_leak" and state["relogin"]["outcome"] == "opened"
+    assert [r["ended_by"] for r in state["leaked"]] == ["server", "harness", "harness"]
+    assert all(r["gone_mono_ns"] >= r["idle_mono_ns"] for r in state["leaked"])
+    assert [a["outcome"] for a in state["attempts"]] == ["opened"] * 3 + ["refused"] * 2
+
+
+def test_the_storm_fill_keeps_no_leaked_records_and_the_logins_are_found_by_name():
+    leak = IdleLeak(limit=2)
+    assert leak._leak_endpoint("idle_leak").user == "idle_leaky_role" and leak._leak_endpoint("leak").user == "leaky_role"
+
+    async def fill() -> dict[str, Any]:
+        await leak.start_leak(mode="storm", limit=2, step_s=0.0, extra_attempts=1, sessions=1, warehouse=None,
+                              in_flight_cap=1)
+        await asyncio.sleep(0.05)
+        await leak.stop_leak()
+        return await leak.leak_state()
+    assert asyncio.run(fill())["leaked"] == []
+
+
+class SampleConn:
+    """The sampler's connection: while its query runs, a new leak connection opens."""
+
+    def __init__(self, leak: IdleLeak) -> None:
+        self.leak = leak
+
+    def is_closed(self) -> bool:
+        return False
+
+    async def fetchval(self, *args: Any, **kwargs: Any) -> str:
+        self.leak._leak["leaked"].append({"pid": 2, "idle_mono_ns": time.monotonic_ns(), "gone_mono_ns": None,
+                                          "ended_by": None})
+        return json.dumps({"client_backends": 70, "usable": 97, "leak": [], "blocked": 0})
+
+
+def test_a_connection_that_opened_during_a_sample_is_not_taken_for_ended():
+    leak = IdleLeak(limit=20)
+    leak._leak = {"stopped": False, "samples": [], "leaked": [{"pid": 1, "idle_mono_ns": 1, "gone_mono_ns": None,
+                                                               "ended_by": None}]}
+    leak._leak_sample_conn = SampleConn(leak)
+    asyncio.run(leak.leak_sample())
+    old, new = leak._leak["leaked"]
+    assert old["ended_by"] == "server" and old["gone_mono_ns"]       # open before the query, missing from it
+    assert new["ended_by"] is None and new["gone_mono_ns"] is None   # opened while the query ran

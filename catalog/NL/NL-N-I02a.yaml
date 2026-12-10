@@ -4,20 +4,29 @@
 # leaker, other modules can still connect"); docs/noisy-neighbour-scenarios-1-2-3-test-plans.md
 # section 3. Spec Kit feature specs/010-nl-n-i02-connection-leak.
 #
-# The leaking module is the operator's leak login (node.leak, CONNECTION LIMIT 20). It opens one
-# connection every 2 s and leaves it idle; past its limit it tries 10 more times, one every 2 s, and
-# every attempt must be refused by the ROLE's limit (SQLSTATE 53300 "too many connections for role",
-# never "too many clients already") within 1 s. It holds its connections until the 10 minutes end. A
-# probe plays the other modules: a NEW connection every second as another login (the customers keep
-# theirs), which must never be refused. The harness never writes the role or a setting.
+# The leaking module is the operator's idle-leak login (node.idle_leak: CONNECTION LIMIT 20 and
+# idle_session_timeout 180 s, its own login so the other runs' leak connections are never ended by that
+# timeout). It opens one connection every 2 s and leaves it idle; past its limit it tries 10 more times,
+# one every 2 s, and every attempt must be refused by the ROLE's limit (SQLSTATE 53300 "too many
+# connections for role", never "too many clients already") within 1 s. The database must then end each
+# idle connection itself (57P05, "terminating connection due to idle-session timeout") between 1 s before
+# and 2 s after the timeout, counted from its login -- too early is a defect as much as too late -- and
+# one new login of the leak must then get in (the slots came back). A probe plays the other modules: a
+# NEW connection every second as another login, which must never be refused. The customers keep their
+# connections: none may be ended (the timeout is on the leak's login only) and no reconnect may fail.
+# The harness never writes the role or a setting.
 #
 # Invalid (stopped, never a pass): the leak login missing, unable to log in, without a limit or a
 # superuser; the probe's login a superuser; fewer than 5 slots free once the leak's limit and the
-# probe are counted; the baseline missed the planned rate.
+# probe are counted; the baseline missed the planned rate; the idle-session timeout so short it would
+# end the leaked connections before the refusals were tested, or so long that their end and the
+# re-login cannot be seen in the 10 minutes. No idle-session timeout at all is a finding: the rules on
+# the database ending them are then not applicable, which fails the run with that reason.
 #
 # Every threshold is NEEDS SIGN-OFF (not a Framework row) except structural_integrity_errors == 0
 # (Framework §16.3): 1 s refusal and probe bound, probe p99 at most 2x, customers within 5% of their
-# baseline TPS (idle connections should cost them nothing), back to normal within 60 s, writer gap 5 s.
+# baseline TPS (idle connections should cost them nothing), the idle-session window (-1 s / +2 s), no
+# customer connection dropped or reconnect failed, back to normal within 60 s, writer gap 5 s.
 id: NL-N-I02a
 name: Connection-slot leak by one module (2a, idle leak)
 tier: node_local
@@ -29,7 +38,7 @@ environment:
   env_sensitive: false
 
 requires: [transactional_markers, structural_integrity_check, tpcc_workload, connection_leak]
-needs_infra: [leak_login]
+needs_infra: [idle_leak_login]
 
 steady_state:
   tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
@@ -62,9 +71,12 @@ fault:
   duration: 600                  # 10 minutes (NEEDS SIGN-OFF)
   connection_leak:
     mode: idle
+    login: idle_leak             # node.idle_leak: the login with the operator's idle_session_timeout
     step_s: 2                    # one new connection every 2 s: the limit of 20 is reached at about 40 s
     extra_attempts: 10           # then 10 more logins, each to be refused
     free_slots_min: 5            # NEEDS SIGN-OFF
+    idle_end_early_s: 1          # the database ends each one no earlier than timeout - 1 s (NEEDS SIGN-OFF)
+    idle_end_late_s: 2           # and no later than timeout + 2 s, from its login (NEEDS SIGN-OFF)
 
 blast_radius:
   max_nodes_affected: 1
@@ -84,6 +96,10 @@ measure:
   - leak_refusals_wrong             # refusals not by the role's limit, or no answer
   - leak_refusal_max_s
   - culprit_visible                 # the leak named by role, tag and state in the database's own view
+  - idle_ended_by_db                # every leaked connection ended by the database in its window, with its log line
+  - idle_end_min_s                  # reported: the shortest life of a leaked connection
+  - idle_end_max_s                  # reported: the longest
+  - idle_relogin_ok                 # a new login of the leak got in once they were ended
   - probe_refusals                  # the other module refused
   - probe_connect_max_s
   - probe_connect_p99_ratio
@@ -91,6 +107,8 @@ measure:
   - clerks_blocked_max              # reported
   - oltp_tps_ratio
   - oltp_p99_ratio                  # reported
+  - dropped_connections             # customer connections ended during or after the leak
+  - connect_failures                # customer reconnects that failed
   - writer_max_gap_s
   - server_crash_restarts
   - role_settings_unchanged
@@ -107,11 +125,15 @@ accept:
   - leak_refusals_wrong == 0
   - leak_refusal_max_s <= 1.0
   - culprit_visible == true
+  - idle_ended_by_db == true
+  - idle_relogin_ok == true
   - probe_refusals == 0
   - probe_connect_max_s <= 1.0
   - probe_connect_p99_ratio <= 2.0
   - free_slots_min >= 1
   - oltp_tps_ratio >= 0.95
+  - dropped_connections == 0
+  - connect_failures == 0
   - rto_to_slo_s <= 60
   - writer_max_gap_s <= 5
   - server_crash_restarts == 0
@@ -131,7 +153,9 @@ see_also: [NL-N-I02b, NL-N-I02c, NL-N-I02d, NL-R-04]
 
 description: >
   One application module leaks idle connections: its login opens one every 2 s and keeps trying past
-  its CONNECTION LIMIT. The limit must hold exactly and refuse every further login clearly within 1 s,
-  another module must always get a new connection within 1 s, the customers must keep their throughput,
-  and the leaker must be identifiable from the database's own activity view; nothing lost or left.
+  its CONNECTION LIMIT. The limit must hold exactly and refuse every further login clearly within 1 s;
+  the database must then end each idle connection itself at its idle-session timeout and give the slots
+  back; another module must always get a new connection within 1 s, the customers must keep their
+  throughput and their connections, and the leaker must be identifiable from the database's own activity
+  view; nothing lost or left.
   Internal scenario of category NL-N (connections and sessions); every threshold NEEDS SIGN-OFF.

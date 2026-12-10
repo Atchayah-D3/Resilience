@@ -52,10 +52,17 @@ class Leak:
     probe_ok = True
     reach = 1.0                       # share of each storm level's scheduled attempts that started
     calls: list[str] = []
+    login = ""
+    idle_life_s = 2.1                 # 2a: how long after its login the database ends each idle connection
+    ended_by = "server"
+    relogin = "opened"
+    timeout_lines = 20                # 2a: the engine's log lines for those ends
 
 
 def reset_leak() -> None:
     Leak.settings, Leak.in_use, Leak.running, Leak.mode, Leak.started_ns = dict(SETTINGS), 70, False, "", 0
+    Leak.settings["role_idle_session_timeout"] = "2s"        # read only for the idle leak's login (2a)
+    Leak.login, Leak.idle_life_s, Leak.ended_by, Leak.relogin, Leak.timeout_lines = "", 2.1, "server", "opened", 20
     Leak.attempts, Leak.levels, Leak.sessions, Leak.calls, Leak.reach = [], [], 20, [], 1.0
     Leak.refusal, Leak.probe_ok = ("role_limit", 0.02), True
 
@@ -71,14 +78,22 @@ class LeakEngine(OutageAdapter):
     def crash_restart_log_patterns(self) -> tuple[str, ...]:
         return (r"server process \(PID \d+\) was terminated by signal", r"all server processes terminated")
 
-    async def observe_leak_settings(self) -> dict[str, Any]:
-        return dict(Leak.settings)
+    def idle_session_timeout_log_patterns(self) -> tuple[str, ...]:
+        return (r"terminating connection due to idle-session timeout",)
+
+    async def observe_leak_settings(self, login: str = "leak") -> dict[str, Any]:
+        settings = dict(Leak.settings)
+        if login != "idle_leak":
+            settings["role_idle_session_timeout"] = None
+        return settings
 
     async def leak_slots(self) -> dict[str, int]:
         return {"usable": 97, "client_backends": Leak.in_use}
 
-    async def start_leak(self, *, mode, limit, step_s, extra_attempts, sessions, warehouse, in_flight_cap):
+    async def start_leak(self, *, mode, limit, step_s, extra_attempts, sessions, warehouse, in_flight_cap,
+                         login="leak"):
         Leak.calls.append("start")
+        Leak.login = login
         Leak.running, Leak.mode, Leak.started_ns = True, mode, time.monotonic_ns()
         kind, seconds = Leak.refusal
         Leak.attempts = [{"outcome": "opened", "seconds": 0.01}] * limit
@@ -112,8 +127,25 @@ class LeakEngine(OutageAdapter):
         if not Leak.started_ns:
             return {"started": False}
         return {"started": True, "mode": Leak.mode, "limit": 20, "opened": 20, "attempts": list(Leak.attempts),
-                "stopped": not Leak.running, "started_mono_ns": Leak.started_ns, "leaked": [], "warehouse": None,
-                "samples": [], "storm": {"cap": 4, "levels": [dict(lv) for lv in Leak.levels]}}
+                "stopped": not Leak.running, "started_mono_ns": Leak.started_ns, "leaked": self._leaked(),
+                "warehouse": None, "samples": [], "storm": {"cap": 4, "levels": [dict(lv) for lv in Leak.levels]},
+                "login": Leak.login, "relogin": next(({"outcome": Leak.relogin} for c in Leak.calls if c == "relogin"),
+                                                     None)}
+
+    @staticmethod
+    def _leaked() -> list[dict[str, Any]]:
+        """2a: the idle connections, each gone once its life has passed (or the leak was stopped)."""
+        if Leak.mode != "idle":
+            return []
+        gone_at = Leak.started_ns + int(Leak.idle_life_s * 1e9)
+        gone = time.monotonic_ns() >= gone_at or not Leak.running
+        return [{"attempt": i + 1, "pid": 100 + i, "idle_mono_ns": Leak.started_ns,
+                 "gone_mono_ns": gone_at if gone else None, "ended_by": Leak.ended_by if gone else None}
+                for i in range(20)]
+
+    async def leak_relogin(self) -> dict[str, Any]:
+        Leak.calls.append("relogin")
+        return {"outcome": Leak.relogin, "seconds": 0.01}
 
     async def stop_leak(self) -> dict[str, Any]:
         Leak.running = False
@@ -134,14 +166,39 @@ class LeakEngine(OutageAdapter):
                 "refusal": "server_full"}
 
 
+class IdleTimeoutTail(QuietTail):
+    """The engine's log: nothing about a crash, and in 2a one idle-session timeout line per connection
+    the database ended, written when it ended them."""
+
+    def start(self) -> None:
+        super().start()
+        self._task = asyncio.create_task(self._idle_ends())
+
+    async def _idle_ends(self) -> None:
+        while not (Leak.mode == "idle" and Leak.started_ns and Leak.ended_by == "server"
+                   and time.monotonic_ns() >= Leak.started_ns + int(Leak.idle_life_s * 1e9)):
+            await asyncio.sleep(0.05)
+        for _ in range(Leak.timeout_lines):
+            self.stream.emit("log_tailer", "log_line", line="FATAL:  terminating connection due to idle-session timeout")
+
+    async def stop(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+        await super().stop()
+
+
 @pytest.fixture
 def leak_env(env, monkeypatch):
     reset_leak()
-    node = env.nodes[0].model_copy(update={"leak": DbEndpoint(host="127.0.0.1", port=5432, dbname="x", user="leaky_role")})
+    login = lambda user: DbEndpoint(host="127.0.0.1", port=5432, dbname="x", user=user)   # noqa: E731
+    node = env.nodes[0].model_copy(update={"leak": login("leaky_role"), "idle_leak": login("idle_leaky_role")})
     profile = env.model_copy(update={"database": env.database.model_copy(update={"engine": "orch-leak-fake"}),
-                                     "infra": ["leak_login"], "nodes": [node]})
+                                     "infra": ["leak_login", "idle_leak_login"], "nodes": [node]})
     monkeypatch.setattr(driver_mod, "RemoteHost", ActiveService)
-    monkeypatch.setattr(orch, "LogTailer", QuietTail)
+    monkeypatch.setattr(orch, "LogTailer", IdleTimeoutTail)
+    for name, value in (("IDLE_REFUSAL_MARGIN_S", 0.1), ("RELOGIN_WATCH_S", 0.5), ("RELOGIN_SLACK_S", 1.0),
+                        ("RELOGIN_SETTLE_S", 0.05), ("RELOGIN_POLL_S", 0.05)):
+        monkeypatch.setattr(behaviour_mod, name, value)
     monkeypatch.setattr(behaviour_mod.LeakSampler, "interval_s", 0.2)
     monkeypatch.setattr(behaviour_mod.ProbeSampler, "interval_s", 0.2)
     monkeypatch.setattr(behaviour_mod, "PROBE_BASELINE_MIN", 5)
@@ -152,6 +209,9 @@ def leak_env(env, monkeypatch):
 
 
 def short(sid: str, **plan: Any) -> Any:
+    """Shortened; 2a also on a 2 s idle-session timeout, ended between 0.2 s before and 0.5 s after it."""
+    if sid == "NL-N-I02a":
+        plan = {"step_s": 0.05, "idle_end_early_s": 0.2, "idle_end_late_s": 0.5, **plan}
     sc = scenario(sid)
     marker = scenario("NL-C-01").workload.model_copy(update={"latency_from": "intended_start"})
     leak = sc.fault.connection_leak.model_copy(update=plan)
@@ -175,10 +235,27 @@ def test_2a_the_limit_contains_the_leak_and_the_other_module_still_connects(leak
     assert m["fault_confirmed"] is True and m["leak_refusals"] == 10 and m["leak_refusals_wrong"] == 0
     assert m["leak_over_limit"] == 0 and m["free_slots_min"] == 7 and m["probe_refusals"] == 0
     assert m["culprit_visible"] is True and m["leak_sessions_left"] == 0
-    assert Leak.calls[0] == "start" and "revert" in Leak.calls
+    assert m["idle_ended_by_db"] is True and m["idle_relogin_ok"] is True and m["idle_end_max_s"] == 2.1
+    assert m["dropped_connections"] == 0 and m["connect_failures"] == 0
+    assert Leak.login == "idle_leak" and Leak.calls[0] == "start" and "revert" in Leak.calls
+    assert Leak.calls.index("relogin") < Leak.calls.index("revert")          # during the hold
     assert not [e for e in ledger_for(leak_env).outstanding() if e.run_id == results["run_id"]]
     with open(f"{results['evidence_dir']}/summary.txt") as summary:
         assert "connection leak (NL-N-I02a, mode idle)" in summary.read()
+
+
+def test_idle_connections_the_database_ended_too_early_fail_the_run(leak_env):
+    Leak.idle_life_s = 1.0                                   # 2 s timeout: ended a second early
+    results = run(leak_env, short("NL-N-I02a"))
+    assert results["status"] == "failed", why(results)
+    assert outcomes(results)["idle_ended_by_db == true"] == "fail"
+
+
+def test_slots_that_did_not_come_back_fail_the_run(leak_env):
+    Leak.relogin = "refused"
+    results = run(leak_env, short("NL-N-I02a"))
+    assert results["status"] == "failed", why(results)
+    assert outcomes(results)["idle_relogin_ok == true"] == "fail"
 
 
 def test_a_refusal_by_a_full_server_instead_of_the_role_fails_the_run(leak_env):

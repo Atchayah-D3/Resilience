@@ -1,7 +1,7 @@
 """OS/SSH-section driver for a leaking application module (fault type connection_leak, NL-N-I02).
 
 The fault lives inside the database: it is applied and reverted through the run's database adapter,
-as the environment's leak login (node.leak), and every leak connection carries an application_name,
+as the environment's leak login the plan names (node.leak, or node.idle_leak for 2a), and every leak connection carries an application_name,
 so the kill switch can end them from a fresh process after a harness crash. The catalog's
 fault.connection_leak states the rules; the numbers come from the target:
 
@@ -37,6 +37,11 @@ CONFIRM_WITHIN_S = 10.0       # 2b/2d: every leaked session seen holding its row
 RATE_REACHED = 0.90           # 2c: each level's attempt rate at least this share of its target (NEEDS SIGN-OFF)
 PROBE_SLOTS = 1               # the new-connection probe holds one slot while it connects
 CAP_MARGIN = 2                # storm in flight at most the free slots minus this
+
+
+def leak_endpoint(node: Node, login: str) -> Any:
+    """The node's leak login by the plan's name: `leak` (node.leak) or `idle_leak` (node.idle_leak)."""
+    return node.leak if login == "leak" else node.idle_leak
 
 
 def as_int(value: Any) -> int | None:
@@ -138,8 +143,10 @@ class OsSshConnectionLeakDriver(FaultInjector):
     async def preflight(self, node: Node) -> dict[str, Any]:
         if self.plan is None:
             raise DriverNotAvailable("connection_leak needs the scenario's fault.connection_leak")
-        if node.leak is None:
-            raise DriverNotAvailable(f"{node.name}: the environment names no leak login (node.leak)")
+        endpoint = leak_endpoint(node, self.plan.login)
+        if endpoint is None:
+            raise DriverNotAvailable(f"{node.name}: the environment names no leak login {self.plan.login!r} "
+                                     f"(node.{self.plan.login})")
         async with RemoteHost(node.ssh) as host:
             active = (await host.run(f"systemctl is-active {q(node.service)}",
                                      timeout_s=SSH_TIMEOUT_S, check=False)).stdout.strip()
@@ -149,17 +156,17 @@ class OsSshConnectionLeakDriver(FaultInjector):
         left = await adapter.leak_leftovers()
         if left.get("sessions"):
             raise DriverNotAvailable(f"{left['sessions']} leak session(s) of an earlier run are still open")
-        settings = await adapter.observe_leak_settings()
+        settings = await adapter.observe_leak_settings(login=self.plan.login)
         limit = as_int(settings.get("role_connection_limit"))
         if limit is None or limit < 1:
-            raise DriverNotAvailable(f"the leak login {node.leak.user!r} has no connection limit "
+            raise DriverNotAvailable(f"the leak login {endpoint.user!r} has no connection limit "
                                      f"({settings.get('role_connection_limit')!r})")
         self.limit = limit
         if self.plan.mode == "open_transactions":
             self.warehouse = choose_warehouse(self.plan, adapter.tpcc_layout())
             if self.warehouse is None:
                 raise DriverNotAvailable(f"connection_leak: the TPC-C layout has no {self.plan.warehouse} warehouse")
-        return {"service": node.service, "login": node.leak.user, "limit": limit, "plan": self.plan.model_dump(),
+        return {"service": node.service, "login": endpoint.user, "limit": limit, "plan": self.plan.model_dump(),
                 "warehouse": self.warehouse}
 
     async def inject(self, node: Node) -> dict[str, Any]:
@@ -170,7 +177,8 @@ class OsSshConnectionLeakDriver(FaultInjector):
         free = free_after_leak(slots, self.limit)
         detail = dict(await adapter.start_leak(
             mode=self.plan.mode, limit=self.limit, step_s=self.plan.step_s, extra_attempts=self.plan.extra_attempts,
-            sessions=self.plan.sessions, warehouse=self.warehouse, in_flight_cap=storm_cap(free)))
+            sessions=self.plan.sessions, warehouse=self.warehouse, in_flight_cap=storm_cap(free),
+            login=self.plan.login))
         if not detail.get("supported"):
             raise FaultNotLanded(f"leak not started: {detail.get('error')}", detail)
         detail.setdefault("t0_mono_ns", time.monotonic_ns())

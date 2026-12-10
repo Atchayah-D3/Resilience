@@ -8,7 +8,10 @@ a second, from the baseline to the end, it opens a NEW connection as another log
 open theirs once and keep them, so only a new login shows whether the leak took the free slots.
 
   2a idle               the leak fills its limit with idle connections and keeps trying: every
-                        attempt past the limit must be refused by the ROLE's limit, within 1 s
+                        attempt past the limit must be refused by the ROLE's limit, within 1 s. On its
+                        own login (node.idle_leak) the operator also set idle_session_timeout: the
+                        database must end each idle connection itself, in a window around the timeout
+                        counted from its login, and a new login of the leak must then succeed
   2b open transactions  five sessions lock all ten district rows of one warehouse the clerks use
                         and go silent; the database must end them (idle_in_transaction_session_timeout),
                         undo their updates and let that warehouse's clerks continue; the other clerks
@@ -25,7 +28,8 @@ cannot log in, has no limit or is a superuser (a superuser ignores CONNECTION LI
 login is a superuser (it could use the reserved slots and never be refused); fewer than
 `free_slots_min` slots are free once the leak's limit and the probe are counted (the leak would
 then fill the server, which is NL-R-04's question, not this one); the baseline missed the planned
-rate; 2b's layout blocks too many clerks; 2c has no pilot; and, after the fault, when 2c's storm did
+rate; 2b's layout blocks too many clerks; 2c has no pilot; 2a's idle-session timeout would end the
+leaked connections before the refusals were tested, or too late to be seen within the hold; and, after the fault, when 2c's storm did
 not run every level or a level's attempts stayed below RATE_REACHED of its target (the harness did
 not deliver the planned load: the measures are kept, no verdict). During the fault, a moment with
 no free slot fails `free_slots_min >= 1`.
@@ -82,6 +86,11 @@ ROLE_KEYS = ("role_exists", "role_can_login", "role_superuser", "role_connection
              "role_idle_in_transaction_session_timeout", "role_idle_session_timeout", "role_statement_timeout",
              "role_lock_timeout")
 IDLE_STATES = ("idle", "idle in transaction")
+IDLE_REFUSAL_MARGIN_S = 5.0           # 2a: the first leaked connection must outlive the last refused login by this
+RELOGIN_SLACK_S = 10.0                # 2a: the re-login waits at most this past the last expected end
+RELOGIN_SETTLE_S = 1.0                # 2a: and this long after every leaked connection is gone
+RELOGIN_POLL_S = 0.5
+RELOGIN_WATCH_S = 30.0                # 2a: room the hold must leave after the last expected end
 
 
 def round_up(value: float, digits: int = 4) -> float:
@@ -100,6 +109,32 @@ def leak_timeout_s(observed: dict[str, Any] | None) -> float | None:
     o = observed or {}
     own = o.get("role_idle_in_transaction_session_timeout")
     return duration_s(own if own is not None else o.get("idle_in_transaction_session_timeout"))
+
+
+def idle_session_timeout_s(observed: dict[str, Any] | None) -> float | None:
+    """The idle-session timeout in force for the leak login's connections (2a): its own role setting
+    when set, else the server's; None when off (0) or unreadable."""
+    o = observed or {}
+    own = o.get("role_idle_session_timeout")
+    return duration_s(own if own is not None else o.get("idle_session_timeout"))
+
+
+def idle_endings(leaked: list[dict[str, Any]], timeout_s: float, early_s: float, late_s: float) -> dict[str, Any]:
+    """2a: how the leaked idle connections ended. A connection's life runs from its login to when it
+    was gone; it ended right when the database ended it (not the harness) with a life between
+    timeout - early_s and timeout + late_s -- too early is a defect as much as too late."""
+    lives = [(r["gone_mono_ns"] - r["idle_mono_ns"]) / 1e9 for r in leaked
+             if r.get("gone_mono_ns") and r.get("idle_mono_ns")]
+    low, high = timeout_s - early_s, timeout_s + late_s
+    in_window = sum(1 for r in leaked if r.get("ended_by") == "server" and r.get("gone_mono_ns") and r.get("idle_mono_ns")
+                    and low <= (r["gone_mono_ns"] - r["idle_mono_ns"]) / 1e9 <= high)
+    by: dict[str, int] = {}
+    for r in leaked:
+        key = str(r.get("ended_by") or "not ended")
+        by[key] = by.get(key, 0) + 1
+    return {"sessions": len(leaked), "in_window": in_window, "timeout_s": timeout_s, "window_s": [low, high],
+            "by": by, "life_min_s": round(min(lives), 3) if lives else None,
+            "life_max_s": round(max(lives), 3) if lives else None, "all_ended": len(lives) == len(leaked)}
 
 
 def p99(values: list[float]) -> float | None:
@@ -304,7 +339,7 @@ class ConnectionLeakFault(HeldFault):
     async def observe_settings(self) -> dict[str, str]:
         """Read only, at init and again in validate (settings_unchanged); the first reading also
         refuses a target on which the test could not be valid."""
-        observed = await self.ctx.adapter.observe_leak_settings()
+        observed = await self.ctx.adapter.observe_leak_settings(login=self.plan.login)
         if self._observed is None:
             self._observed = dict(observed)
             self._check_target(observed)
@@ -331,6 +366,11 @@ class ConnectionLeakFault(HeldFault):
             if missing:
                 raise PhaseAbort(f"invalid run: the leak login {login!r} lacks {', '.join(missing)}, so its "
                                  "transactions could not lock the district rows (the operator grants them)")
+        if self.plan.mode == "idle" and idle_session_timeout_s(o) is None:
+            self.ctx.facts["idle_timeout_off"] = (
+                "the leak login's connections have no idle-session timeout (role and server 0): the database "
+                "cannot give the leaked slots back by itself, so the harness closes them at fault.duration; "
+                "recorded as a finding")
         if self.plan.mode == "open_transactions" and leak_timeout_s(o) is None:
             self.ctx.facts["leak_timeout_off"] = (
                 "the leak login's sessions have no idle-in-transaction timeout (role and server 0): the database "
@@ -398,6 +438,8 @@ class ConnectionLeakFault(HeldFault):
                              "what this scenario tests (raise max_connections, or end other sessions)")
         if plan.mode == "open_transactions":
             self._check_layout(ctx.adapter.tpcc_layout())
+        if plan.mode == "idle":
+            self._check_idle_timeout(limit)
         if plan.mode == "storm":
             pilot = (read_json(self._pilot_path()).get(ctx.node.name) or {})
             if not pilot.get("max_rate_per_s"):
@@ -405,6 +447,25 @@ class ConnectionLeakFault(HeldFault):
                                  "`python -m resilience_tests.control.leak_pilot --env <profile>` first")
             self._pilot = pilot
             ctx.facts["leak_pilot"] = pilot
+
+    def _check_idle_timeout(self, limit: int) -> None:
+        """2a: the idle-session timeout must leave every leaked connection open until the last refused
+        login was made, and end the last one early enough to be seen, with the re-login, in the hold."""
+        plan, timeout = self.plan, idle_session_timeout_s(self._observed)
+        if timeout is None:
+            return
+        last_attempt_s = (limit + plan.extra_attempts - 1) * plan.step_s
+        if timeout - plan.idle_end_early_s <= last_attempt_s + IDLE_REFUSAL_MARGIN_S:
+            raise PhaseAbort(f"invalid run: the leak login's idle-session timeout ({timeout:g} s) would end the first "
+                             f"leaked connections before the last refused login at about {last_attempt_s:g} s (+ "
+                             f"{IDLE_REFUSAL_MARGIN_S:g} s): the limit could not be tested with all {limit} held "
+                             "(the operator sets a longer timeout)")
+        hold = float(self.ctx.scenario.fault.duration)
+        needed = (limit - 1) * plan.step_s + timeout + plan.idle_end_late_s + RELOGIN_WATCH_S
+        if needed > hold:
+            raise PhaseAbort(f"invalid run: with an idle-session timeout of {timeout:g} s the last leaked connection "
+                             f"ends at about {(limit - 1) * plan.step_s + timeout:g} s, and its end and the re-login "
+                             f"need {needed:g} s of the {hold:g} s hold (a shorter timeout, or a longer fault.duration)")
 
     def _check_layout(self, layout: dict[str, Any] | None) -> None:
         plan, layout = self.plan, layout or {}
@@ -428,9 +489,45 @@ class ConnectionLeakFault(HeldFault):
                                  f"warehouse, more than {plan.blocked_share_max:.0%} of max_connections ({max_conn})")
 
     async def hold_and_release(self) -> dict[str, Any]:
-        if self.plan.mode != "storm":
+        if self.plan.mode == "storm":
+            return await self._storm_hold()
+        timeout = idle_session_timeout_s(self._observed) if self.plan.mode == "idle" else None
+        if timeout is None:
             return await super().hold_and_release()
-        return await self._storm_hold()
+        relogin = asyncio.create_task(self._relogin_when_freed(timeout), name="leak-relogin")
+        try:
+            return await super().hold_and_release()
+        finally:
+            if not relogin.done():
+                relogin.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await relogin
+
+    async def _relogin_when_freed(self, timeout: float) -> None:
+        """2a, during the hold: once every leaked connection is gone (or a little past the moment the
+        last one should have been ended), one new login as the leak login -- the slots came back."""
+        ctx, plan = self.ctx, self.plan
+        limit = self.limit() or 0
+        start = ctx.t0_ns or time.monotonic_ns()
+        deadline = start + int(((limit - 1) * plan.step_s + timeout + plan.idle_end_late_s + RELOGIN_SLACK_S) * 1e9)
+        all_gone = False
+        try:
+            while time.monotonic_ns() < deadline:
+                state = await ctx.adapter.leak_state()
+                leaked = list(state.get("leaked") or [])
+                done = len(state.get("attempts") or []) >= limit + plan.extra_attempts
+                if done and leaked and all(r.get("gone_mono_ns") for r in leaked):
+                    all_gone = True
+                    break
+                await asyncio.sleep(RELOGIN_POLL_S)
+            await asyncio.sleep(RELOGIN_SETTLE_S)
+            rec = await ctx.adapter.leak_relogin()
+            ctx.facts["idle_relogin"] = {**rec, "after_all_ended": all_gone}
+            ctx.emit("idle_relogin", outcome=rec.get("outcome"), refusal=rec.get("kind"), after_all_ended=all_gone)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- recorded; idle_relogin_ok is then not measured
+            ctx.facts["idle_relogin"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
 
     async def _storm_hold(self) -> dict[str, Any]:
         """The storm: the limit fills, then each level for storm_level_s with its own load window; then
@@ -485,6 +582,19 @@ class ConnectionLeakFault(HeldFault):
             d.append(f"The clerks abandon a transaction after {TPCC_TXN_TIMEOUT_S:g} s (asking the server to stop it "
                      "first), so a locked warehouse's clerk that waits longer sees a time-out; their wait is judged by "
                      "when they resume (w_clerks_resumed).")
+        if plan.mode == "idle":
+            t = idle_session_timeout_s(o)
+            if t is None:
+                d.append("The leak login has no idle-session timeout (role and server 0): the database cannot end its "
+                         "idle connections, so the harness closes them at the end; recorded as a finding.")
+            else:
+                d.append(f"Idle-session timeout in force for the leak login's connections: {t:g} s (role setting "
+                         f"{o.get('role_idle_session_timeout')!r}, server {o.get('idle_session_timeout')!r}), set by the "
+                         f"operator. The database must end each leaked connection itself between "
+                         f"{t - plan.idle_end_early_s:g} and {t + plan.idle_end_late_s:g} s after its login (NEEDS "
+                         "SIGN-OFF), and one new login as the leak login must then succeed. It is set on the leaking "
+                         "login only: the same timeout would also close an application's pooled connections that sit "
+                         "idle that long.")
         if plan.mode == "storm":
             pilot, cap = self._pilot or {}, int(detail.get("in_flight_cap") or 0)
             best = pilot_rate_within(pilot, cap)
@@ -554,6 +664,7 @@ class ConnectionLeakFault(HeldFault):
             ctx.facts["culprit_not_visible"] = why
         if plan.mode == "idle":
             m.update(self._refusals(*refusals(list(state.get("attempts") or []))))
+            m.update(self._idle_ended(state, events))
         elif plan.mode == "storm":
             m.update(self._refusals(*storm_refusals(list((state.get("storm") or {}).get("levels") or []))))
             m.update(self._storm(events, state))
@@ -606,6 +717,45 @@ class ConnectionLeakFault(HeldFault):
         else:
             self.ctx.facts["leak_probe"].update(baseline_p99_s=round(base_p99, 6), after_p99_s=round(after_p99, 6))
             out["probe_connect_p99_ratio"] = round_up(after_p99 / base_p99)
+        return out
+
+    def _idle_ended(self, state: dict[str, Any], events: list[Any]) -> dict[str, Any]:
+        """2a: the database ended every leaked idle connection itself, in the window around its
+        idle-session timeout, for that reason (its log line); and a new login of the leak got in."""
+        ctx, plan = self.ctx, self.plan
+        timeout = idle_session_timeout_s(self._observed)
+        names = ("idle_ended_by_db", "idle_relogin_ok", "idle_end_min_s", "idle_end_max_s")
+        if timeout is None:
+            ctx.facts["idle_not_applicable"] = ctx.facts.get("idle_timeout_off") or "no idle-session timeout"
+            return {n: NOT_APPLICABLE for n in names}
+        leaked = list(state.get("leaked") or [])
+        if not leaked:
+            return {k: v for n in names for k, v in self._not(n, "no leak connection opened").items()}
+        figures = idle_endings(leaked, timeout, plan.idle_end_early_s, plan.idle_end_late_s)
+        patterns = [re.compile(p) for p in ctx.adapter.idle_session_timeout_log_patterns()]
+        t0 = ctx.t0_ns or 0
+        lines = [e for e in events if e.kind == "log_line" and e.t_mono_ns >= t0
+                 and any(p.search(e.data.get("line", "")) for p in patterns)]
+        figures["log_lines"] = len(lines)
+        ctx.facts["idle_endings"] = figures
+        out: dict[str, Any] = {}
+        if figures["all_ended"]:
+            out.update(idle_end_min_s=figures["life_min_s"], idle_end_max_s=figures["life_max_s"])
+        else:
+            why = "a leaked connection's end was not recorded"
+            out.update({**self._not("idle_end_min_s", why), **self._not("idle_end_max_s", why)})
+        if not patterns or not any(e.kind == "log_line" for e in events):
+            out.update(self._not("idle_ended_by_db", "the engine's log did not reach the harness (or this engine names "
+                                                     "no idle-session timeout line), so why the connections ended "
+                                                     "cannot be shown"))
+        else:
+            out["idle_ended_by_db"] = figures["in_window"] == len(leaked) and len(lines) >= len(leaked)
+        relogin = state.get("relogin") or {}
+        if not relogin.get("outcome"):
+            why = (ctx.facts.get("idle_relogin") or {}).get("error") or "no new login was made after the leak's end"
+            out.update(self._not("idle_relogin_ok", why))
+        else:
+            out["idle_relogin_ok"] = relogin["outcome"] == "opened"
         return out
 
     async def _leaked(self, state: dict[str, Any], events: list[Any]) -> dict[str, Any]:
@@ -819,7 +969,7 @@ class ConnectionLeakFault(HeldFault):
         name = "role_settings_unchanged"
         before = self._observed or {}
         try:
-            after = await self.ctx.adapter.observe_leak_settings()
+            after = await self.ctx.adapter.observe_leak_settings(login=self.plan.login)
         except Exception as exc:  # noqa: BLE001
             return self._not(name, f"the leak login's settings could not be read again: {type(exc).__name__}: {exc}")
         if not before:
@@ -866,6 +1016,14 @@ class ConnectionLeakFault(HeldFault):
         if "leak_refusals" in m:
             lines.append(f"  refusals: {m.get('leak_refusals')}, wrong (not the role's limit, or no answer) "
                          f"{m.get('leak_refusals_wrong')}, slowest {m.get('leak_refusal_max_s')} s")
+        if state.get("mode") == "idle" and "idle_ended_by_db" in m:
+            e, relogin = facts.get("idle_endings") or {}, state.get("relogin") or {}
+            lines.append(f"  idle-session timeout {e.get('timeout_s')} s: ended by the database in its window "
+                         f"{e.get('window_s')} {e.get('in_window')} of {e.get('sessions')} (by {e.get('by')}, log lines "
+                         f"{e.get('log_lines')}), lives {m.get('idle_end_min_s')}-{m.get('idle_end_max_s')} s -> "
+                         f"{m.get('idle_ended_by_db')}; new login afterwards {relogin.get('outcome')} "
+                         f"{relogin.get('kind') or ''}-> {m.get('idle_relogin_ok')}"
+                         + (f"; {facts['idle_not_applicable']}" if facts.get("idle_not_applicable") else ""))
         if state.get("mode") == "open_transactions":
             endings = facts.get("leaked_endings") or {}
             rates = facts.get("leak_rates") or {}
@@ -887,7 +1045,8 @@ class ConnectionLeakFault(HeldFault):
                          f"customers TPS ratio {lv['tps_ratio']} p99 ratio "
                          f"{lv['p99_ratio']}, target CPU {lv['target_cpu_busy_pct']}%, CPU s per 1,000 refusals "
                          f"{lv['cpu_s_per_1000']}")
-        lines.append(f"  customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  back to "
+        lines.append(f"  customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  connections "
+                     f"dropped {m.get('dropped_connections')}  reconnects failed {m.get('connect_failures')}  back to "
                      f"normal {m.get('rto_to_slo_s')} s  write prober longest gap {m.get('writer_max_gap_s')} s  left: "
                      f"{m.get('leak_sessions_left')} leak sessions")
         return lines

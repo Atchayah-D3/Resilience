@@ -773,8 +773,8 @@ class ConnectionLeakSupport:
     storm of logins past the login's CONNECTION LIMIT. An engine declares Capability.CONNECTION_LEAK
     only when it implements all of it; the defaults refuse, so a scenario never runs without it."""
 
-    async def observe_leak_settings(self) -> dict[str, str | None]:
-        """Read only, stable values (compared again after the run): max_connections,
+    async def observe_leak_settings(self, login: str = "leak") -> dict[str, str | None]:
+        """For the leak login `login` (`leak`: node.leak; `idle_leak`: node.idle_leak). Read only, stable values (compared again after the run): max_connections,
         superuser_reserved_connections, reserved_connections, idle_in_transaction_session_timeout,
         idle_session_timeout, log_lock_waits, deadlock_timeout; leak_login, role_exists,
         role_can_login, role_superuser, role_connection_limit, role_<setting> for the role's own
@@ -789,13 +789,24 @@ class ConnectionLeakSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
     async def start_leak(self, *, mode: str, limit: int, step_s: float, extra_attempts: int, sessions: int,
-                         warehouse: int | None, in_flight_cap: int) -> dict[str, Any]:
-        """Start the leak as the leak login, every connection tagged: `idle` opens one connection every
-        `step_s` until limit + extra_attempts attempts were made and holds what opened; `open_transactions`
+                         warehouse: int | None, in_flight_cap: int, login: str = "leak") -> dict[str, Any]:
+        """Start the leak as the leak login `login`, every connection tagged: `idle` opens one connection every
+        `step_s` until limit + extra_attempts attempts were made and holds what opened (each one recorded
+        among the leaked: pid, when it went idle, when it was gone and who ended it); `open_transactions`
         opens `sessions` sessions, each updating its share of `warehouse`'s district rows inside a
         transaction left open (returns once all hold their rows); `storm` fills the limit, then
         waits for set_storm_rate. {supported: True, t0_mono_ns, ...} or {supported: False, error}."""
         return {"supported": False, "error": f"{type(self).__name__} cannot run a connection leak"}
+
+    async def leak_relogin(self) -> dict[str, Any]:
+        """One more login as the running leak's login, closed at once if it opens: {outcome: opened /
+        refused / error, sqlstate, kind, seconds, t_mono_ns} -- whether the leak's slots came back."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
+
+    def idle_session_timeout_log_patterns(self) -> tuple[str, ...]:
+        """Regexes matching the line this engine logs when it ends a session that sat idle (not in a
+        transaction) longer than its idle-session timeout. () when the engine logs none."""
+        return ()
 
     async def set_storm_rate(self, rate_per_s: float, level: int) -> None:
         """Storm: from now on, login attempts at this rate (never more in flight than the cap),

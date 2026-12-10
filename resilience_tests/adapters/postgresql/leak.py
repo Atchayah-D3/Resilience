@@ -1,11 +1,15 @@
 """PostgreSQL side of NL-N-I02, a leaking application module (fault type connection_leak).
 
-The leak logs in as the environment's leak login (node.leak), a role the operator created with a
+The leak logs in as one of the environment's leak logins -- node.leak, or node.idle_leak for the idle
+leak (2a), which also carries the operator's idle_session_timeout -- a role the operator created with a
 CONNECTION LIMIT; every one of its connections carries application_name = 'resilience-leak', so
 cleanup and the kill switch end exactly them. The harness never writes the role or a setting.
 
   idle               one new connection every step, left idle; past the role's limit every login is
-                     refused, and each refusal is recorded with its SQLSTATE, message and time
+                     refused, and each refusal is recorded with its SQLSTATE, message and time. Every
+                     connection that opened is kept as a leaked record (pid, when it went idle, when
+                     it was gone and who ended it), so the run can tell whether the database ended
+                     it (idle_session_timeout) and when; leak_relogin then shows the slots came back
   open_transactions  each session starts a transaction, updates its own share of one warehouse's
                      district rows (d_ytd + 1) and sends nothing more: the rows stay locked until
                      the database ends the session (idle_in_transaction_session_timeout) or the
@@ -58,6 +62,7 @@ TOO_MANY_CONNECTIONS = "53300"
 ROLE_LIMIT_TEXT = "too many connections for role"
 SERVER_FULL_TEXT = "too many clients already"
 RESERVED_TEXT = "connection slots are reserved"
+IDLE_SESSION_TIMEOUT_TEXT = r"terminating connection due to idle-session timeout"     # 57P05
 
 CONNECT_TIMEOUT_S = 10.0         # an attempt answered later than this counts as an error (hang)
 STATEMENT_TIMEOUT_S = 10.0       # the leaked UPDATE waits at most this long for a clerk's row lock
@@ -155,10 +160,17 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
     _leak_stop: asyncio.Event | None = None
     _leak_sample_conn: asyncpg.Connection | None = None
 
+    def _leak_endpoint(self, login: str = "leak") -> Any:
+        """The environment's leak login by name: `leak` (node.leak) or `idle_leak` (node.idle_leak)."""
+        return {"leak": self.node.leak, "idle_leak": getattr(self.node, "idle_leak", None)}.get(login)
+
+    def idle_session_timeout_log_patterns(self) -> tuple[str, ...]:
+        return (IDLE_SESSION_TIMEOUT_TEXT,)
+
     # --- reading -------------------------------------------------------------------------------
 
-    async def observe_leak_settings(self) -> dict[str, str | None]:
-        login = self.node.leak
+    async def observe_leak_settings(self, login: str = "leak") -> dict[str, str | None]:
+        login = self._leak_endpoint(login)
         out: dict[str, str | None] = {"leak_login": login.user if login else None, "probe_login": self.node.db.user}
         conn = await self._connect(timeout_s=CONNECT_TIMEOUT_S)
         try:
@@ -206,6 +218,7 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         if conn is None or conn.is_closed():
             conn = self._leak_sample_conn = await self._connect(timeout_s=5.0, server_settings={
                 "application_name": SAMPLER_APPLICATION_NAME})
+        asked = time.monotonic_ns()       # a connection that opened after this cannot be in the sample
         try:
             sample = json.loads(await conn.fetchval(SAMPLE_SQL, LEAK_APPLICATION_NAME, DISTRICT_TABLE, timeout=5.0))
         except Exception:
@@ -218,7 +231,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         if leak is not None and not leak["stopped"]:
             present = {int(s["pid"]) for s in sample["leak"]}
             for rec in leak["leaked"]:
-                if rec.get("gone_mono_ns") is None and not rec.get("closing") and rec["pid"] not in present:
+                if (rec.get("gone_mono_ns") is None and not rec.get("closing") and rec["pid"] not in present
+                        and int(rec.get("idle_mono_ns") or 0) < asked):
                     rec["gone_mono_ns"] = now                   # gone before the harness closed it
                     rec["ended_by"] = "server"
             leak["samples"].append(dict(sample))
@@ -263,9 +277,10 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
 
     # --- the leak --------------------------------------------------------------------------------
 
-    async def _attempt(self) -> tuple[dict[str, Any], asyncpg.Connection | None]:
-        """One login as the leak login: opened, refused (with what refused it) or an error."""
-        login = self.node.leak
+    async def _attempt(self, endpoint: Any = None) -> tuple[dict[str, Any], asyncpg.Connection | None]:
+        """One login as the leak login (the running leak's, else node.leak): opened, refused (with what
+        refused it) or an error."""
+        login = endpoint or (self._leak or {}).get("endpoint") or self.node.leak
         assert login is not None
         rec: dict[str, Any] = {"t_mono_ns": time.monotonic_ns()}
         t = time.monotonic()
@@ -286,16 +301,17 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         self._leak_conns = (*self._leak_conns, conn)
 
     async def start_leak(self, *, mode: str, limit: int, step_s: float, extra_attempts: int, sessions: int,
-                         warehouse: int | None, in_flight_cap: int) -> dict[str, Any]:
-        login = self.node.leak
+                         warehouse: int | None, in_flight_cap: int, login: str = "leak") -> dict[str, Any]:
+        name, login = login, self._leak_endpoint(login)
         if login is None:
-            return {"supported": False, "error": "the environment names no leak login (node.leak)"}
+            return {"supported": False, "error": f"the environment names no leak login {name!r} (node.{name})"}
         if mode not in ("idle", "open_transactions", "storm"):
             return {"supported": False, "error": f"unknown connection_leak mode {mode!r}"}
         if mode == "open_transactions" and warehouse is None:
             return {"supported": False, "error": "open transactions need a warehouse"}
         await self.stop_leak()            # a leak of an earlier start of this adapter is never left behind
-        self._leak = {"mode": mode, "limit": limit, "started_mono_ns": time.monotonic_ns(), "stopped": False,
+        self._leak = {"mode": mode, "limit": limit, "endpoint": login, "login": name, "relogin": None,
+                      "started_mono_ns": time.monotonic_ns(), "stopped": False,
                       "stopped_mono_ns": None, "attempts": [], "opened": 0, "leaked": [], "samples": [],
                       "warehouse": warehouse, "storm": {"rate": 0.0, "level": None, "cap": max(1, in_flight_cap),
                                                          "levels": [], "kept": 0, "waiting": collections.deque(),
@@ -312,7 +328,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
                                                      f"{type(exc).__name__}: {exc}"[:400]}
             detail["warehouse"] = warehouse
         elif mode == "idle":
-            self._leak_tasks = (asyncio.create_task(self._fill(limit + extra_attempts, step_s), name="leak-idle"),)
+            self._leak_tasks = (asyncio.create_task(self._fill(limit + extra_attempts, step_s, record=True),
+                                                    name="leak-idle"),)
         else:
             self._leak_tasks = (asyncio.create_task(self._fill(limit, step_s), name="leak-fill"),
                                 asyncio.create_task(self._storm_loop(), name="leak-storm"))
@@ -322,10 +339,10 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
 
     async def _open_transactions(self, sessions: int, warehouse: int) -> list[dict[str, Any]]:
         leak = self._leak
-        assert leak is not None and self.node.leak is not None
+        assert leak is not None and leak["endpoint"] is not None
         for i in range(1, sessions + 1):
             districts = districts_of(i, sessions)
-            conn = await self._connect(endpoint=self.node.leak, timeout_s=CONNECT_TIMEOUT_S, command_timeout=None,
+            conn = await self._connect(endpoint=leak["endpoint"], timeout_s=CONNECT_TIMEOUT_S, command_timeout=None,
                                        server_settings={"application_name": LEAK_APPLICATION_NAME})
             self._keep(conn)
             await conn.execute("BEGIN")
@@ -344,8 +361,9 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
             rec["gone_mono_ns"] = time.monotonic_ns()
             rec["ended_by"] = "harness" if rec.get("closing") else "server"
 
-    async def _fill(self, attempts: int, step_s: float) -> None:
-        """One login every step_s; what opens is kept open (idle)."""
+    async def _fill(self, attempts: int, step_s: float, record: bool = False) -> None:
+        """One login every step_s; what opens is kept open (idle) and, with `record`, kept among the
+        leaked: when it went idle (its login returned), when it was gone and who ended it."""
         leak, stop = self._leak, self._leak_stop
         assert leak is not None and stop is not None
         for n in range(1, attempts + 1):
@@ -355,6 +373,11 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
             if conn is not None:
                 self._keep(conn)
                 leak["opened"] += 1
+                if record:
+                    held = {"attempt": n, "pid": int(conn.get_server_pid()), "idle_mono_ns": time.monotonic_ns(),
+                            "gone_mono_ns": None, "ended_by": None}
+                    leak["leaked"].append(held)
+                    conn.add_termination_listener(lambda c, held=held: self._leaked_gone(held))
             leak["attempts"].append(rec)
             if n == attempts:
                 return
@@ -362,6 +385,17 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
                 await asyncio.wait_for(stop.wait(), max(0.0, step_s - (time.monotonic() - started)))
             if stop.is_set():
                 return
+
+    async def leak_relogin(self) -> dict[str, Any]:
+        leak = self._leak
+        if leak is None:
+            raise RuntimeError("no leak was started in this process")
+        rec, conn = await self._attempt()
+        if conn is not None:              # it only shows the slot is free again: closed at once
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(conn.close(), STOP_TIMEOUT_S)
+        leak["relogin"] = dict(rec)
+        return rec
 
     async def set_storm_rate(self, rate_per_s: float, level: int) -> None:
         leak = self._leak
@@ -456,7 +490,7 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         results: list[dict[str, Any]] = []
         try:
             for _ in range(limit):
-                rec, conn = await self._attempt()
+                rec, conn = await self._attempt(self.node.leak)
                 if conn is None:
                     raise RuntimeError(f"the pilot could not fill the leak login's limit: {rec.get('error')}")
                 held.append(conn)
@@ -466,7 +500,7 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
 
                 async def worker() -> None:
                     while time.monotonic() < end:
-                        rec, conn = await self._attempt()
+                        rec, conn = await self._attempt(self.node.leak)
                         if conn is not None:
                             await conn.close()
                         counts["attempts"] += 1
@@ -493,7 +527,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         if leak is None:
             return {"started": False}
         storm = leak["storm"]
-        return {"started": True, "mode": leak["mode"], "limit": leak["limit"], "stopped": leak["stopped"],
+        return {"started": True, "mode": leak["mode"], "login": leak["login"], "limit": leak["limit"],
+                "stopped": leak["stopped"], "relogin": None if leak["relogin"] is None else dict(leak["relogin"]),
                 "started_mono_ns": leak["started_mono_ns"], "stopped_mono_ns": leak["stopped_mono_ns"],
                 "opened": leak["opened"], "attempts": list(leak["attempts"]),
                 "leaked": [dict(r) for r in leak["leaked"]], "warehouse": leak["warehouse"],

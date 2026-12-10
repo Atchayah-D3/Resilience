@@ -63,6 +63,8 @@ InfraFeature = Literal[
                                     # temp_file_limit, statement_timeout); the node names it
     "leak_login",                   # a login playing a leaking application module, created by the
                                     # operator with CONNECTION LIMIT (NL-N-I02); the node names it
+    "idle_leak_login",              # a second such login for the idle leak (NL-N-I02a), with the
+                                    # operator's idle_session_timeout as well; the node names it
 ]
 
 # Framework §9 -- the 21 categories.
@@ -413,8 +415,14 @@ class ConnectionLeak(_Model):
     environment's leak login (node.leak), whose CONNECTION LIMIT the operator set, each tagged so
     cleanup and the kill switch end exactly them. Every number is NEEDS SIGN-OFF (not a Framework row).
 
+    `login`: which of the environment's leak logins plays the module -- `leak` (node.leak) or
+    `idle_leak` (node.idle_leak, 2a's own login, which also carries idle_session_timeout).
+
     `idle` (2a): one new connection every `step_s`, left idle; after the role's limit it tries
-    `extra_attempts` more, one every `step_s`, then holds what it has until fault.duration ends.
+    `extra_attempts` more, one every `step_s`, then holds what it has until fault.duration ends. When
+    the login has an idle_session_timeout, the database must end each connection itself between
+    `idle_end_early_s` before and `idle_end_late_s` after the timeout, counted from its login, and a
+    new login must then succeed (the slots came back).
     `open_transactions` (2b, 2d): `sessions` sessions each start a transaction, update their own share
     of the district rows of one warehouse (`active`: one the clerks use; `unused`: one no clerk uses,
     the control run) and send nothing more; the database's idle-in-transaction timeout should end
@@ -428,6 +436,7 @@ class ConnectionLeak(_Model):
     one warehouse (which 2b blocks) as a share of max_connections."""
 
     mode: Literal["idle", "open_transactions", "storm"]
+    login: Literal["leak", "idle_leak"] = "leak"
     step_s: float = Field(default=2.0, gt=0)
     extra_attempts: int = Field(default=10, ge=1)
     sessions: int = Field(default=5, ge=1)
@@ -438,6 +447,8 @@ class ConnectionLeak(_Model):
     free_slots_min: int = Field(default=5, ge=1)
     wait_grace_s: float = Field(default=5.0, ge=0)
     blocked_share_max: float = Field(default=0.20, gt=0, le=1.0)
+    idle_end_early_s: float = Field(default=1.0, ge=0)
+    idle_end_late_s: float = Field(default=2.0, ge=0)
 
     @model_validator(mode="after")
     def _consistent(self) -> ConnectionLeak:
@@ -651,8 +662,12 @@ class Scenario(_Model):
             # the leaker logs in as its own login with a connection limit; 2b locks rows the clerks use
             if "connection_leak" not in self.requires:
                 raise ValueError("connection_leak needs requires: [connection_leak]")
-            if "leak_login" not in self.needs_infra:
-                raise ValueError("connection_leak needs needs_infra: [leak_login] (the operator's leaking login)")
+            login = "leak_login" if leak.login == "leak" else "idle_leak_login"
+            if login not in self.needs_infra:
+                raise ValueError(f"connection_leak login {leak.login} needs needs_infra: [{login}] (the operator's "
+                                 "leaking login)")
+            if leak.login == "idle_leak" and leak.mode != "idle":
+                raise ValueError("connection_leak login idle_leak is the idle leak's own login (mode idle)")
             if leak.mode == "open_transactions" and self.workload.profile != "tpcc":
                 raise ValueError("connection_leak open_transactions needs workload.profile tpcc: it locks district rows")
             if (leak.mode == "open_transactions" and leak.warehouse == "unused"
