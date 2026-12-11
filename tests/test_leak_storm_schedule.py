@@ -12,7 +12,8 @@ import time
 from typing import Any
 
 from resilience_tests.adapters.postgresql import leak_storm
-from resilience_tests.adapters.postgresql.leak_storm import ProcessLoad, StormProcess, StormRunner
+from resilience_tests.adapters.postgresql.leak_storm import (ProcessLoad, StormProcess, StormRunner, burst,
+                                                             merge_levels, merge_states, pilot_step)
 
 
 def refusing(seconds: list[float], spin: bool = False) -> Any:
@@ -124,6 +125,75 @@ async def fake_login(seconds: float) -> dict[str, Any]:
     await asyncio.sleep(seconds)
     return {"t_mono_ns": time.monotonic_ns(), "outcome": "refused", "kind": "role_limit", "sqlstate": "53300",
             "seconds": seconds}
+
+
+async def spin_login(seconds: float) -> dict[str, Any]:
+    """As fake_login, but burning the CPU the whole time (a login whose cost is all on this side)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pass
+    await asyncio.sleep(0)
+    return {"t_mono_ns": time.monotonic_ns(), "outcome": "refused", "kind": "role_limit", "sqlstate": "53300",
+            "seconds": seconds}
+
+
+def test_a_burst_makes_attempts_back_to_back_and_counts_the_wrong_ones():
+    outcomes = itertools.cycle([{"outcome": "refused", "kind": "role_limit", "seconds": 0.001},
+                                {"outcome": "refused", "kind": "server_full", "seconds": 0.002},
+                                {"outcome": "opened", "seconds": 0.003}])
+
+    async def attempt() -> dict[str, Any]:
+        await asyncio.sleep(0.001)
+        return next(outcomes)
+    out = asyncio.run(burst(attempt, 2, 0.2))
+    assert out["attempts"] > 10 and out["rate_per_s"] > 50 and out["pid"] == os.getpid()
+    assert out["wrong"] >= out["attempts"] // 3 and out["max_s"] == 0.003     # a full server or one opened is wrong
+    assert out["cpu_pct"] < 80.0                                              # waiting costs no CPU
+
+
+def test_the_pilot_burst_runs_in_the_storm_process():
+    async def scenario() -> dict[str, Any]:
+        proc = StormProcess(fake_login, (0.002,), cap=1)
+        await proc.start()
+        try:
+            return await proc.burst(2, 0.3)
+        finally:
+            await proc.stop()
+    out = asyncio.run(scenario())
+    assert out["pid"] != os.getpid() and out["attempts"] > 20 and out["wrong"] == 0
+
+
+def level(lv: int = 0, **over: Any) -> dict[str, Any]:
+    return {"level": lv, "rate_target": 100.0, "started_mono_ns": 1_000, "ended_mono_ns": 181_000, "due": 18000,
+            "skipped": 0, "started": 18000, "attempts": 18000, "refused": {"role_limit": 18000}, "opened": 0,
+            "errors": 0, "max_s": 0.02, "late_max_s": 0.05, "late_sum_s": 9.0, "load_samples": 180,
+            "proc_cpu_pct_mean": 40.0, "proc_cpu_pct_max": 60.0, "loop_lag_max_s": 0.004, **over}
+
+
+def test_the_levels_of_several_storm_processes_add_up():
+    a = [level(), level(1, rate_target=200.0)]
+    b = [level(started_mono_ns=900, ended_mono_ns=181_500, refused={"role_limit": 17990, "server_full": 10},
+               proc_cpu_pct_mean=55.0, max_s=0.08), level(1, rate_target=200.0, ended_mono_ns=None)]
+    l0, l1 = merge_levels([a, b])
+    assert (l0["processes"], l0["rate_target"], l0["started"], l0["due"]) == (2, 200.0, 36000, 36000)
+    assert (l0["started_mono_ns"], l0["ended_mono_ns"]) == (900, 181_500)        # first start to last end
+    assert l0["refused"] == {"role_limit": 35990, "server_full": 10} and l0["max_s"] == 0.08
+    assert l0["proc_cpu_pct_mean"] == 55.0 and l0["proc_cpu_pct_each"] == [40.0, 55.0]   # the busiest process
+    assert l1["ended_mono_ns"] is None and l1["rate_target"] == 400.0          # still open in one process
+    unmeasured = merge_levels([[level()], [level(proc_cpu_pct_mean=None)]])[0]
+    assert unmeasured["proc_cpu_pct_mean"] is None                          # never taken as light
+    state = merge_states([{"pid": 11, "levels": a, "attempts": [{"outcome": "refused"}], "load": [{"cpu_pct": 1}]},
+                          {"pid": 12, "levels": b, "attempts": [], "load": [{"cpu_pct": 2}]}])
+    assert state["pids"] == [11, 12] and state["attempts"] == [{"outcome": "refused", "pid": 11}]
+    assert [x["pid"] for x in state["load"]] == [11, 12] and len(state["levels"]) == 2
+
+
+def test_a_pilot_step_adds_the_rates_and_keeps_the_busiest_process():
+    step = pilot_step(3, 1, [{"attempts": 2300, "rate_per_s": 230.0, "cpu_pct": 51.0, "wrong": 0, "max_s": 0.01},
+                             {"attempts": 2280, "rate_per_s": 228.0, "cpu_pct": 56.4, "wrong": 0, "max_s": 0.03},
+                             {"attempts": 2310, "rate_per_s": 231.0, "cpu_pct": 50.2, "wrong": 1, "max_s": 0.02}])
+    assert step == {"processes": 3, "per_process": 1, "in_flight": 3, "attempts": 6890, "rate_per_s": 689.0,
+                    "cpu_busy_pct": 56.4, "cpu_each_pct": [51.0, 56.4, 50.2], "wrong": 1, "max_s": 0.03}
 
 
 def test_the_storm_runs_in_a_process_of_its_own_and_reports_its_levels():

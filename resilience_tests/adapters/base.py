@@ -789,13 +789,16 @@ class ConnectionLeakSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
     async def start_leak(self, *, mode: str, limit: int, step_s: float, extra_attempts: int, sessions: int,
-                         warehouse: int | None, in_flight_cap: int, login: str = "leak") -> dict[str, Any]:
+                         warehouse: int | None, in_flight_cap: int, login: str = "leak",
+                         storm_caps: Sequence[int] | None = None) -> dict[str, Any]:
         """Start the leak as the leak login `login`, every connection tagged: `idle` opens one connection every
         `step_s` until limit + extra_attempts attempts were made and holds what opened (each one recorded
         among the leaked: pid, when it went idle, when it was gone and who ended it); `open_transactions`
         opens `sessions` sessions, each updating its share of `warehouse`'s district rows inside a
-        transaction left open (returns once all hold their rows); `storm` fills the limit, then
-        waits for set_storm_rate. {supported: True, t0_mono_ns, ...} or {supported: False, error}."""
+        transaction left open (returns once all hold their rows); `storm` fills the limit and starts one
+        storm process per entry of `storm_caps` (its share of `in_flight_cap`; default one process with
+        all of it), then waits for set_storm_rate. {supported: True, t0_mono_ns, ...} (storm: storm_pids,
+        storm_caps) or {supported: False, error}."""
         return {"supported": False, "error": f"{type(self).__name__} cannot run a connection leak"}
 
     async def leak_relogin(self) -> dict[str, Any]:
@@ -809,8 +812,8 @@ class ConnectionLeakSupport:
         return ()
 
     async def set_storm_rate(self, rate_per_s: float, level: int) -> None:
-        """Storm: from now on, login attempts at this rate (never more in flight than the cap),
-        counted under `level`; 0 stops the attempts."""
+        """Storm: from now on, login attempts at this rate in all (each storm process an equal share,
+        never more in flight than its cap), counted under `level`; 0 stops the attempts."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
     async def leak_sample(self) -> dict[str, Any]:
@@ -851,12 +854,13 @@ class ConnectionLeakSupport:
         connect_s, sqlstate, error, refusal} (no key named `kind`: the result is recorded as an event's data)."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
-    async def storm_pilot(self, *, limit: int, in_flight: Sequence[int], step_s: float,
-                          cpu_busy: Any, stop: Any = None) -> list[dict[str, Any]]:
-        """Pilot of the storm: fill the limit, then for each in-flight count make attempts as fast as
-        allowed for `step_s`, recording {in_flight, attempts, rate_per_s, cpu_busy_pct, wrong}; close
-        everything. `cpu_busy()` returns the pilot process's own CPU (% of one core) since its previous
-        call; `stop(steps so far)`, when given, ends the pilot after the step on which it returns True."""
+    async def storm_pilot(self, *, limit: int, steps: Sequence[tuple[int, int]], step_s: float,
+                          stop: Any = None) -> list[dict[str, Any]]:
+        """Pilot of the storm: fill the limit, then for each (processes, in flight per process) step that
+        many storm processes make attempts as fast as allowed for `step_s`, at the same time, recording
+        {processes, per_process, in_flight, attempts, rate_per_s, cpu_busy_pct (the busiest process's, %
+        of one core), cpu_each_pct, wrong, max_s}; close everything. `stop(steps so far)`, when given,
+        ends the pilot after the step on which it returns True."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
 

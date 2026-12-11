@@ -10,6 +10,9 @@ fault.connection_leak states the rules; the numbers come from the target:
              first one no clerk uses -- from the TPC-C layout the workload handed to the adapter
   cap        storm (2c): login attempts in flight at most the free slots left once the leak's
              limit and the probe are counted, minus 2
+  processes  storm (2c): one storm process per harness CPU but CORES_KEPT (the workload driver and the
+             harness keep those), never more than the cap: each needs one attempt in flight. The cap is
+             shared between them as evenly as it goes (split_cap)
 
   preflight  the service is running, the login is named and limited, no leak session of an earlier
              run is left
@@ -20,6 +23,7 @@ fault.connection_leak states the rules; the numbers come from the target:
 
 from __future__ import annotations
 
+import os
 import shlex
 import time
 from collections.abc import Mapping
@@ -37,6 +41,7 @@ CONFIRM_WITHIN_S = 10.0       # 2b/2d: every leaked session seen holding its row
 RATE_REACHED = 0.90           # 2c: each level's attempt rate at least this share of its target (NEEDS SIGN-OFF)
 PROBE_SLOTS = 1               # the new-connection probe holds one slot while it connects
 CAP_MARGIN = 2                # storm in flight at most the free slots minus this
+CORES_KEPT = 1                # harness CPUs the storm leaves to the workload driver and the harness itself
 
 
 def leak_endpoint(node: Node, login: str) -> Any:
@@ -58,6 +63,24 @@ def free_after_leak(slots: Mapping[str, Any], limit: int) -> int:
 
 def storm_cap(free: int) -> int:
     return max(1, free - CAP_MARGIN)
+
+
+def harness_cpus() -> int:
+    """The harness host's CPUs (the storm processes run here, beside the workload driver)."""
+    return os.cpu_count() or 1
+
+
+def storm_processes(cpus: int, cap: int) -> int:
+    """2c: how many storm processes -- one per harness CPU but CORES_KEPT, each on a core of its own (an
+    event loop uses at most one), and never more than the attempts allowed in flight (each needs one)."""
+    return max(1, min(cpus - CORES_KEPT, cap))
+
+
+def split_cap(cap: int, processes: int) -> list[int]:
+    """The attempts in flight each storm process may have: the cap shared as evenly as it goes, so
+    together they never have more than the cap (4 among 3: [2, 1, 1])."""
+    base, extra = divmod(cap, processes)
+    return [base + (1 if i < extra else 0) for i in range(processes)]
 
 
 def choose_warehouse(plan: ConnectionLeak, layout: Mapping[str, Any] | None) -> int | None:
@@ -175,14 +198,17 @@ class OsSshConnectionLeakDriver(FaultInjector):
         adapter = self._database_adapter(node)
         slots = await adapter.leak_slots()
         free = free_after_leak(slots, self.limit)
+        cap = storm_cap(free)
+        caps = split_cap(cap, storm_processes(harness_cpus(), cap)) if self.plan.mode == "storm" else None
         detail = dict(await adapter.start_leak(
             mode=self.plan.mode, limit=self.limit, step_s=self.plan.step_s, extra_attempts=self.plan.extra_attempts,
-            sessions=self.plan.sessions, warehouse=self.warehouse, in_flight_cap=storm_cap(free),
-            login=self.plan.login))
+            sessions=self.plan.sessions, warehouse=self.warehouse, in_flight_cap=cap, login=self.plan.login,
+            **({"storm_caps": caps} if caps else {})))
         if not detail.get("supported"):
             raise FaultNotLanded(f"leak not started: {detail.get('error')}", detail)
         detail.setdefault("t0_mono_ns", time.monotonic_ns())
-        detail.update(action="connection_leak", slots_before=slots, free_after_leak=free)
+        detail.update(action="connection_leak", slots_before=slots, free_after_leak=free,
+                      **({"harness_cpus": harness_cpus()} if caps else {}))
         return detail
 
     async def confirm(self, node: Node, detail: Mapping[str, Any]) -> dict[str, Any]:

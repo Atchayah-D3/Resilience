@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from catalog.schema import ConnectionLeak, Scenario, load_scenario
 from resilience_tests.adapters.postgresql.leak import SAMPLE_SQL, LeakMixin, districts_of
-from resilience_tests.adapters.postgresql.leak_storm import refusal_kind
+from resilience_tests.adapters.postgresql.leak_storm import StormProcess, refusal_kind
 from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.analysis.threshold_eval import evaluate
 from resilience_tests.control.faults import connection_leak as leak_mod
@@ -25,10 +25,12 @@ from resilience_tests.control.faults.connection_leak import (CONTROL_FILE, PILOT
                                                              culprit_visible, harness_identity, idle_endings,
                                                              idle_session_timeout_s, journal_index, leak_timeout_s,
                                                              percentile_ratios, pilot_rate, pilot_rate_within,
-                                                             pilot_should_stop, refusals, resumed_after_s,
-                                                             slot_figures, storm_refusals, warehouse_rates)
+                                                             pilot_should_stop, pilot_steps, refusals,
+                                                             resumed_after_s, slot_figures, storm_refusals,
+                                                             warehouse_rates)
 from resilience_tests.execution.injectors.connection_leak import (choose_warehouse, confirm_leak, free_after_leak,
-                                                                 storm_cap)
+                                                                 split_cap, storm_cap, storm_processes)
+from tests.test_leak_storm_schedule import fake_login, spin_login
 
 CATALOG = Path(__file__).resolve().parents[1] / "catalog" / "NL"
 S = int(1e9)
@@ -246,6 +248,19 @@ def test_the_pilot_stops_after_three_steps_in_a_row_that_cannot_set_the_rate():
     assert pilot_should_stop(wrong)                  # wrong refusals cannot set the rate either
 
 
+def test_the_storm_has_one_process_per_harness_cpu_but_one_and_shares_the_cap():
+    # e2-u22-3: 4 CPUs on the harness VM, 6 slots free once the leak is full: 4 attempts in flight
+    assert storm_processes(4, 4) == 3 and split_cap(4, 3) == [2, 1, 1]
+    assert storm_processes(4, 2) == 2 and split_cap(2, 2) == [1, 1]          # each process needs an attempt
+    assert storm_processes(8, 4) == 4 and storm_processes(1, 4) == 1 and storm_processes(2, 72) == 1
+    assert sum(split_cap(72, 3)) == 72 and split_cap(72, 3) == [24, 24, 24]
+
+
+def test_the_pilot_measures_each_process_count_then_more_in_flight_each():
+    assert pilot_steps(3, 72)[:5] == [(1, 1), (2, 1), (3, 1), (3, 2), (3, 3)] and pilot_steps(3, 72)[-1] == (3, 24)
+    assert pilot_steps(3, 4) == [(1, 1), (2, 1), (3, 1)]                    # with the common workload connected
+
+
 # the 8 Dec 2026 pilot on e2-u22-3: the best rate needed 8 attempts in flight
 PILOT_8_DEC = {"max_rate_per_s": 459.53, "in_flight": 8, "cpu_busy_pct": 42.7, "cpu_measure": "process", "steps": [
     {"in_flight": n, "rate_per_s": r, "cpu_busy_pct": c, "wrong": 0} for n, r, c in
@@ -262,6 +277,22 @@ def test_the_storms_100_percent_is_the_pilots_rate_with_no_more_in_flight_than_t
     busy = {"steps": [{"in_flight": 1, "rate_per_s": 100, "cpu_busy_pct": 30, "wrong": 0},
                       {"in_flight": 2, "rate_per_s": 180, "cpu_busy_pct": 90, "wrong": 0}]}
     assert pilot_rate_within(busy, 2)["rate_per_s"] == 100                  # the 80% CPU rule still applies
+
+
+# a pilot with storm processes (rates as 3 x the 11 Dec one-process step; 2 in flight each over 80%)
+PILOT_3 = {"max_rate_per_s": 690.0, "in_flight": 3, "processes": 3, "per_process": 1, "cpu_measure": "process",
+           "steps": [{"processes": n, "per_process": k, "in_flight": n * k, "rate_per_s": r, "cpu_busy_pct": c,
+                      "wrong": 0} for n, k, r, c in [(1, 1, 234.0, 51.0), (2, 1, 466.0, 53.0), (3, 1, 690.0, 56.0),
+                                                     (3, 2, 1120.0, 85.0)]]}
+
+
+def test_the_storms_100_percent_is_the_pilots_step_with_the_runs_own_processes():
+    assert pilot_rate_within(PILOT_3, 4, processes=3, per_process=1)["rate_per_s"] == 690.0
+    assert pilot_rate_within(PILOT_3, 2, processes=2, per_process=1)["rate_per_s"] == 466.0
+    assert pilot_rate_within(PILOT_3, 4, processes=4, per_process=1) is None       # never measured with 4
+    assert pilot_rate_within(PILOT_8_DEC, 5, processes=3, per_process=1) is None   # an older one-process pilot
+    assert pilot_rate_within({**PILOT_3, "steps": [{**s, "cpu_busy_pct": 30.0} for s in PILOT_3["steps"]]}, 6,
+                             processes=3, per_process=1)["rate_per_s"] == 690.0    # 2 each: more than a share of 1
 
 
 # --- journals: the clerks per warehouse ---------------------------------------------------------------
@@ -525,8 +556,47 @@ def test_a_storm_level_whose_own_process_was_busy_or_not_measured_makes_the_run_
 def test_a_cap_below_every_pilot_step_makes_the_storm_invalid(tmp_path):
     f = storm_ready(tmp_path, {"max_rate_per_s": 300.0, "in_flight": 3, "cpu_measure": "process",
                                "steps": [{"in_flight": 3, "rate_per_s": 300.0, "cpu_busy_pct": 40, "wrong": 0}]})
-    with pytest.raises(PhaseAbort, match="at most 2 attempts in flight, and the pilot has no usable step"):
+    with pytest.raises(PhaseAbort, match=r"at most \[2\] attempts in flight \(2 in all\), and the pilot has no usable "
+                                         r"step with 1 process"):
         asyncio.run(f.after_inject({"in_flight_cap": 2, "login": "leaky_role", "application_name": "resilience-leak"}))
+
+
+STORM_3 = {"in_flight_cap": 4, "storm_caps": [2, 1, 1], "storm_pids": [11, 12, 13], "harness_cpus": 4,
+           "login": "leaky_role", "application_name": "resilience-leak"}
+
+
+def test_the_storm_runs_its_processes_at_the_pilots_rate_for_as_many(tmp_path):
+    f = storm_ready(tmp_path, PILOT_3)
+    asyncio.run(f.after_inject(STORM_3))
+    m = f.ctx.facts["storm_max"]
+    assert (m["rate_per_s"], m["processes"], m["per_process"], m["caps"]) == (690.0, 3, 1, [2, 1, 1])
+    assert any("made by 3 harness processes of their own (one per harness CPU but 1: 4 CPUs; at most [2, 1, 1]" in d
+               for d in f.ctx.disclosures)
+    assert any("The storm's 100% is the most 3 harness processes could send" in d for d in f.ctx.disclosures)
+    f = storm_ready(tmp_path, PILOT_8_DEC)              # a one-process pilot cannot set a three-process storm
+    with pytest.raises(PhaseAbort, match="no usable step with 3 process"):
+        asyncio.run(f.after_inject(STORM_3))
+
+
+def storm_table(f: ConnectionLeakFault, **over: Any) -> None:
+    f._storm_max = {"processes": 3}
+    f.ctx.facts["storm_driver_load"] = "reported"
+    f.ctx.facts["storm_levels"] = [{"level": i, "storm_proc_cpu_pct_mean": 50.0, "storm_processes": 3,
+                                    "driver_loop_lag_max_s": 0.002, **over} for i in range(3)]
+
+
+def test_a_level_short_of_storm_processes_or_with_a_late_workload_driver_makes_the_run_invalid(tmp_path):
+    f = behaviour(tmp_path, "storm")
+    storm_table(f)
+    assert f.run_invalid({"fault_confirmed": True}) is None
+    storm_table(f, storm_processes=2)                    # one process never got the level: part of its rate
+    assert "ran on fewer than its 3 storm processes" in (f.run_invalid({"fault_confirmed": True}) or "")
+    storm_table(f, driver_loop_lag_max_s=0.1)            # the clerks' starts were late: their p99 grew on the harness
+    assert "workload driver's event loop ran late" in (f.run_invalid({"fault_confirmed": True}) or "")
+    storm_table(f, driver_loop_lag_max_s=None)           # reported, but not seen in a level
+    assert "ran late or was not measured" in (f.run_invalid({"fault_confirmed": True}) or "")
+    f.ctx.facts["storm_driver_load"] = "not reported by this workload: not checked"
+    assert f.run_invalid({"fault_confirmed": True}) is None
 
 
 def test_each_storm_level_shows_its_p50_and_p95_against_the_baselines(tmp_path):
@@ -545,9 +615,13 @@ def test_each_storm_level_shows_its_p50_and_p95_against_the_baselines(tmp_path):
     state = {"started": True, "mode": "storm", "limit": 20, "opened": 20, "storm": {"levels": [
         {"started_mono_ns": 0, "ended_mono_ns": 180 * S, "rate_target": 10.0, "started": 1800,
          "refused": {"role_limit": 1800}}]}}
-    m = f._storm([], state)
+    driver = [ev("workload", "driver_load", t, cpu_share=[0.306, 0.299], loop_lag_s=[0.0, lag])
+              for t, lag in ((10.0, 0.001), (90.0, 0.004), (200.0, 0.9))]           # the last one after the level
+    m = f._storm(driver, state)
     lv = f.ctx.facts["storm_levels"][0]
     assert (lv["p99_ratio"], lv["p50_ratio"], lv["p95_ratio"]) == (0.8214, 2.0, 3.0)
+    assert (lv["driver_loop_lag_max_s"], lv["driver_cpu_share_max"]) == (0.004, 0.306)
+    assert f.ctx.facts["storm_driver_load"] == "reported"
     assert m["storm_p99_ratio_max"] == 0.8214                     # the rule, unchanged; p50/p95 are evidence
     lines = "\n".join(ConnectionLeakFault.summary_lines({"facts": {**f.ctx.facts, "connection_leak": state},
                                                          "measured": m}))
@@ -991,8 +1065,8 @@ class IdleLeak(LeakMixin):
         self.limit, self.conns = limit, []
         self.node = SimpleNamespace(leak=SimpleNamespace(user="leaky_role"), idle_leak=SimpleNamespace(user="idle_leaky_role"))
 
-    async def _start_storm(self, login: Any, cap: int) -> int:
-        return 4242                                              # no storm process here (test_leak_storm_schedule)
+    async def _start_storm(self, login: Any, caps: Any) -> list[int]:
+        return [4242] * len(caps)                                # no storm process here (test_leak_storm_schedule)
 
     async def _attempt(self, endpoint: Any = None) -> tuple[dict[str, Any], Any]:
         if sum(1 for c in self.conns if not c.closed) >= self.limit:
@@ -1034,22 +1108,66 @@ def test_the_storm_fill_keeps_no_leaked_records_and_the_logins_are_found_by_name
 
 
 class PilotLeak(IdleLeak):
-    """The pilot against a full limit: every attempt refused at once."""
+    """The pilot with real storm processes, whose logins are `login` (tests/test_leak_storm_schedule.py):
+    a full limit refuses them all."""
 
-    async def _attempt(self, endpoint: Any = None) -> tuple[dict[str, Any], Any]:
-        await asyncio.sleep(0.001)
-        return await super()._attempt(endpoint)
+    def __init__(self, limit: int, login: Any) -> None:
+        super().__init__(limit)
+        self.login = login
+
+    def _storm_process(self, login: Any, cap: int) -> StormProcess:
+        return StormProcess(self.login, (0.002,), cap)
 
 
-def test_the_pilot_loop_ends_on_the_step_it_is_told_to():
-    cpu = iter([0.0, 51.0, 0.0, 80.7, 0.0, 86.5, 0.0, 90.6] + [0.0, 99.0] * 70)   # (start, end) of each step
+def run_pilot_steps(login: Any, steps: list[tuple[int, int]]) -> list[dict[str, Any]]:
+    return asyncio.run(PilotLeak(2, login).storm_pilot(limit=2, steps=steps, step_s=0.3, stop=pilot_should_stop))
 
-    async def pilot(stop: Any) -> list[dict[str, Any]]:
-        return await PilotLeak(limit=2).storm_pilot(limit=2, in_flight=list(range(1, 73)), step_s=0.01,
-                                                     cpu_busy=lambda: next(cpu), stop=stop)
-    steps = asyncio.run(pilot(pilot_should_stop))
-    assert [s["in_flight"] for s in steps] == [1, 2, 3, 4] and [s["cpu_busy_pct"] for s in steps] == [51.0, 80.7, 86.5, 90.6]
-    assert all(s["wrong"] == 0 and s["attempts"] > 0 for s in steps)
+
+def test_the_pilot_runs_its_steps_on_that_many_storm_processes_at_once():
+    steps = run_pilot_steps(fake_login, [(1, 1), (2, 1), (3, 1), (3, 2)])        # waiting logins: no CPU
+    assert [(s["processes"], s["per_process"], s["in_flight"]) for s in steps] == [(1, 1, 1), (2, 1, 2), (3, 1, 3),
+                                                                                   (3, 2, 6)]
+    assert [len(s["cpu_each_pct"]) for s in steps] == [1, 2, 3, 3] and all(s["wrong"] == 0 for s in steps)
+    assert steps[2]["rate_per_s"] > 1.5 * steps[0]["rate_per_s"]                # three processes send more than one
+
+
+class StormLeak(PilotLeak):
+    """The run's storm with real storm processes (their logins fake)."""
+
+    _start_storm = LeakMixin._start_storm
+
+
+def test_the_runs_storm_processes_share_the_rate_and_their_counts_add_up():
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        leak = StormLeak(2, fake_login)
+        detail = await leak.start_leak(mode="storm", limit=2, step_s=0.0, extra_attempts=0, sessions=1,
+                                       warehouse=None, in_flight_cap=4, storm_caps=[2, 1, 1])
+        await leak.set_storm_rate(60.0, 0)                  # 20 a second each
+        await asyncio.sleep(1.5)
+        live = await leak.leak_state()
+        await leak.set_storm_rate(0.0, 1)
+        await leak.stop_leak()
+        return detail, live, await leak.leak_state()
+    detail, live, final = asyncio.run(scenario())
+    assert detail["storm_caps"] == [2, 1, 1] and len(set(detail["storm_pids"])) == 3
+    assert live["storm"]["levels"][0]["processes"] == 3                         # added up while they run
+    [lv] = final["storm"]["levels"]
+    assert lv["processes"] == 3 and lv["rate_target"] == 60.0 and lv["ended_mono_ns"] is not None
+    assert 0 < lv["due"] == lv["started"] + lv["skipped"] and lv["refused"] == {"role_limit": lv["attempts"]}
+    assert len(lv["proc_cpu_pct_each"]) == 3 and final["storm"]["pids"] == detail["storm_pids"]
+
+
+def test_storm_shares_over_the_cap_are_refused():
+    detail = asyncio.run(StormLeak(2, fake_login).start_leak(
+        mode="storm", limit=2, step_s=0.0, extra_attempts=0, sessions=1, warehouse=None, in_flight_cap=4,
+        storm_caps=[2, 2, 1]))
+    assert detail["supported"] is False and "add up to more than the cap 4" in detail["error"]
+
+
+def test_the_pilot_with_storm_processes_stops_after_three_busy_steps():
+    # logins whose cost is all on the harness side, as the 10 Dec pilot's: each process at a full core
+    steps = run_pilot_steps(spin_login, [(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)])
+    assert len(steps) == 3 and all(s["cpu_busy_pct"] >= 80.0 for s in steps)
 
 
 class SampleConn:

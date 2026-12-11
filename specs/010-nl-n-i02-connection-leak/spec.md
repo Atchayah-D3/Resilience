@@ -280,7 +280,10 @@ views while it ran.
   100% of that rate, 3 minutes each, never with more attempts in flight than the free slots minus 2;
   it records every attempt's outcome, SQLSTATE, message and time, and the achieved rate per level.
 - **FR-014**: The pilot measures the highest attempt rate the harness host sustains with its own CPU
-  below 80%, against the leaker at its limit, and stores it per environment.
+  below 80%, against the leaker at its limit, and stores it per environment. (Since 11 Dec 2026: with
+  the run's own storm processes, one per harness CPU but one and never more than the attempts allowed
+  in flight, each under 80% of its core; a level where the workload driver's loop runs 0.1 s late is
+  invalid, NEEDS SIGN-OFF.)
 - **FR-015**: Per level, the harness records the customers' TPS and p99 and the target's CPU time
   per 1,000 refused attempts.
 

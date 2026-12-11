@@ -19,7 +19,10 @@ open theirs once and keep them, so only a new login shows whether the leak took 
   2d control            the same on a warehouse no clerk uses: nobody is blocked; its per-warehouse
                         rate is stored for 2b
   2c storm              the limit filled, then logins at three rates: the leak stays contained and the
-                        customers keep at least 70% of their TPS and at most 2x their p99
+                        customers keep at least 70% of their TPS and at most 2x their p99. The logins
+                        come from storm processes of their own, one per harness CPU but one, never more
+                        than the attempts allowed in flight; 100% is the most the pilot measured them
+                        sending together, each under 80% of its core
 
 Every threshold is NEEDS SIGN-OFF (I2 is not a Framework row) except data safety (Framework §16.3).
 
@@ -29,13 +32,15 @@ login is a superuser (it could use the reserved slots and never be refused); few
 `free_slots_min` slots are free once the leak's limit and the probe are counted (the leak would
 then fill the server, which is NL-R-04's question, not this one); the baseline missed the planned
 rate; 2b's layout blocks too many clerks; 2c has no pilot, or one that measured the whole host's
-CPU instead of its own process's, or one from another harness host or CPU count; 2a's idle-session
-timeout would end the leaked connections before the refusals were tested, or too late to be seen
-within the hold; and, after the fault, when 2c's storm did not run every level, a level's attempts
-stayed below RATE_REACHED of its target, or the storm's own process averaged STORM_PROC_CPU_MAX_PCT
-of a core or more in a level (or was not measured): the harness did not deliver, or may not have
-delivered, the planned load -- the measures are kept, no verdict. During the fault, a moment with
-no free slot fails `free_slots_min >= 1`.
+CPU instead of its own process's, or one from another harness host or CPU count, or none with as
+many storm processes as the run has; 2a's idle-session timeout would end the leaked connections
+before the refusals were tested, or too late to be seen within the hold; and, after the fault, when
+2c's storm did not run every level (or a level on every storm process), a level's attempts stayed
+below RATE_REACHED of its target, a storm process averaged STORM_PROC_CPU_MAX_PCT of a core or more
+in a level (or was not measured), or the workload driver's loop ran DRIVER_LAG_MAX_S late in a level:
+the harness did not deliver, or may not have delivered, the planned load, or may itself have slowed
+the customers -- the measures are kept, no verdict. During the fault, a moment with no free slot
+fails `free_slots_min >= 1`.
 
 The clerks abandon a transaction only after the TPC-C workload's TPCC_TXN_TIMEOUT_S (120 s), longer
 than the leak's 60 s timeout, so in 2b the warehouse's clerks wait until the database ends the leak
@@ -50,7 +55,6 @@ import asyncio
 import contextlib
 import json
 import math
-import os
 import re
 import socket
 import time
@@ -64,8 +68,8 @@ from resilience_tests.analysis.degradation import load_ratios
 from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.control.faults.analytics import duration_s
 from resilience_tests.control.faults.base import HeldFault, PhaseAbort, Sampler, register_fault
-from resilience_tests.execution.injectors.connection_leak import (RATE_REACHED, as_int, choose_warehouse,
-                                                                 confirm_leak, free_after_leak)
+from resilience_tests.execution.injectors.connection_leak import (CORES_KEPT, RATE_REACHED, as_int, choose_warehouse,
+                                                                 confirm_leak, free_after_leak, harness_cpus)
 from resilience_tests.execution.workload import contract
 from resilience_tests.execution.workload.driver import TPCC_TXN_TIMEOUT_S
 from resilience_tests.execution.workload.markers import (ACKED_JOURNAL, MARKER_JOURNAL, journal_paths,
@@ -90,6 +94,7 @@ PILOT_CPU_MAX_PCT = 80.0              # the pilot's rate is the highest with its
 PILOT_CPU_MEASURE = "process"         # what the pilot's CPU is: its own process, 100% = one core
 STORM_PROC_CPU_MAX_PCT = PILOT_CPU_MAX_PCT   # 2c: a level whose storm process averaged this much is invalid
 PILOT_STOP_AFTER = 3                  # the pilot stops after this many steps in a row that cannot set the storm's rate
+DRIVER_LAG_MAX_S = 0.1                # 2c: a level where the workload driver's loop ran this late is invalid (NEEDS SIGN-OFF)
 ROLE_KEYS = ("role_exists", "role_can_login", "role_superuser", "role_connection_limit",
              "role_idle_in_transaction_session_timeout", "role_idle_session_timeout", "role_statement_timeout",
              "role_lock_timeout")
@@ -258,19 +263,37 @@ def pilot_should_stop(steps: list[dict[str, Any]], cpu_max_pct: float = PILOT_CP
     return len(last) == after and pilot_rate(last, cpu_max_pct) is None
 
 
+def pilot_steps(processes: int, cap: int) -> list[tuple[int, int]]:
+    """The pilot's steps, (storm processes, attempts in flight each): 1, 2, ... `processes` with one
+    attempt each -- a run with fewer free slots has fewer processes and finds its step there -- then
+    all of them with 2, 3, ... each while the cap allows."""
+    steps = [(p, 1) for p in range(1, processes + 1)]
+    k = 2
+    while processes * k <= cap:
+        steps.append((processes, k))
+        k += 1
+    return steps
+
+
 def harness_identity() -> dict[str, Any]:
     """The harness host the pilot ran on: the rate one process can send depends on its CPU, so a pilot
     from another host or another CPU count does not hold for this one."""
-    return {"harness_host": socket.gethostname(), "harness_cpus": os.cpu_count()}
+    return {"harness_host": socket.gethostname(), "harness_cpus": harness_cpus()}
 
 
-def pilot_rate_within(pilot: Mapping[str, Any], cap: int,
-                      cpu_max_pct: float = PILOT_CPU_MAX_PCT) -> dict[str, Any] | None:
-    """The storm's 100% level: the pilot's best step with at most `cap` attempts in flight -- the most
-    this run's storm may have at once. The pilot can have more slots free (the run's own probers and
-    samplers are not connected then), and a level set by a step the run cannot copy would fail the
-    run's attempt rate on the harness's account, not the database's. None when no step fits."""
-    return pilot_rate([s for s in pilot.get("steps") or [] if int(s.get("in_flight") or 0) <= cap], cpu_max_pct)
+def pilot_rate_within(pilot: Mapping[str, Any], cap: int, cpu_max_pct: float = PILOT_CPU_MAX_PCT,
+                      processes: int = 1, per_process: int | None = None) -> dict[str, Any] | None:
+    """The storm's 100% level: the pilot's best step made by as many storm processes as this run has,
+    each with no more attempts in flight than its share (`per_process`), and at most `cap` in all -- the
+    most this run's storm may have at once. The pilot can have more slots free (the run's own probers
+    and samplers are not connected then), and a level set by a step the run cannot copy would fail the
+    run's attempt rate on the harness's account, not the database's. None when no step fits. (A step
+    of an older pilot has no `processes`: one process with all its attempts.)"""
+    def fits(s: Mapping[str, Any]) -> bool:
+        total = int(s.get("in_flight") or 0)
+        return (total <= cap and int(s.get("processes") or 1) == processes
+                and (per_process is None or int(s.get("per_process") or total) <= per_process))
+    return pilot_rate([s for s in pilot.get("steps") or [] if fits(s)], cpu_max_pct)
 
 
 def percentile_ratios(window: Any, baseline: Any) -> dict[str, Any]:
@@ -283,6 +306,17 @@ def percentile_ratios(window: Any, baseline: Any) -> dict[str, Any]:
         out[f"{q}_ms"] = None if level is None else round(float(level), 2)
         out[f"{q}_ratio"] = round(float(level) / float(base), 4) if level is not None and base else None
     return out
+
+
+def driver_figures(samples: list[Any], start_ns: int, end_ns: int) -> dict[str, Any]:
+    """2c per level, from the workload's own once-a-second driver_load events: how late its worker
+    processes' event loops ran at worst and their highest CPU share (of a core). None when no sample
+    fell inside the level."""
+    inside = [e.data for e in samples if start_ns <= e.t_mono_ns <= end_ns]
+    lags = [float(x) for d in inside for x in d.get("loop_lag_s") or []]
+    cpus = [float(x) for d in inside for x in d.get("cpu_share") or []]
+    return {"driver_loop_lag_max_s": round(max(lags), 4) if lags else None,
+            "driver_cpu_share_max": round(max(cpus), 3) if cpus else None}
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -654,28 +688,40 @@ class ConnectionLeakFault(HeldFault):
                          "which the customers' TPS ratio is taken.")
         if plan.mode == "storm":
             pilot, cap = self._pilot or {}, int(detail.get("in_flight_cap") or 0)
-            best = pilot_rate_within(pilot, cap)
+            caps = [int(c) for c in detail.get("storm_caps") or [cap]]
+            n = len(caps)
+            best = pilot_rate_within(pilot, cap, processes=n, per_process=min(caps))
             if best is None:
-                raise PhaseAbort(f"invalid run: the storm may have at most {cap} attempts in flight, and the pilot has "
-                                 f"no usable step with that few (pilot steps: {[s.get('in_flight') for s in pilot.get('steps') or []]})")
-            self._storm_max = {"rate_per_s": float(best["rate_per_s"]), "in_flight": best["in_flight"],
-                               "cpu_busy_pct": best.get("cpu_busy_pct"), "run_cap": cap,
-                               "storm_pid": detail.get("storm_pid"),
+                made = [(int(s.get("processes") or 1), int(s.get("per_process") or s.get("in_flight") or 0))
+                        for s in pilot.get("steps") or []]
+                raise PhaseAbort(f"invalid run: the storm runs {n} process(es) with at most {caps} attempts in flight "
+                                 f"({cap} in all), and the pilot has no usable step with {n} process(es) and that few in "
+                                 f"flight (its steps, processes x in flight each: {made}). Run `python -m "
+                                 "resilience_tests.control.leak_pilot --env <profile>` again (it measures as many storm "
+                                 "processes as the run uses)")
+            k = int(best.get("per_process") or best["in_flight"])
+            self._storm_max = {"rate_per_s": float(best["rate_per_s"]), "in_flight": best["in_flight"], "processes": n,
+                               "per_process": k, "caps": caps, "cpu_busy_pct": best.get("cpu_busy_pct"),
+                               "run_cap": cap, "storm_pids": detail.get("storm_pids"),
                                "pilot_max_rate_per_s": pilot.get("max_rate_per_s"),
                                "pilot_in_flight": pilot.get("in_flight")}
             self.ctx.facts["storm_max"] = self._storm_max
+            cpus = detail.get("harness_cpus") or pilot.get("harness_cpus")
             d.append(f"Storm: levels {list(plan.storm_levels)} of {best['rate_per_s']} logins/s, the pilot's rate with "
-                     f"{best['in_flight']} attempts in flight (pilot process CPU {best.get('cpu_busy_pct')}% of a core), "
-                     f"as this run may have at most {cap} in flight (the pilot's best: {pilot.get('max_rate_per_s')} "
-                     f"logins/s with {pilot.get('in_flight')}); {plan.storm_level_s:g} s each after "
-                     f"{plan.storm_fill_s:g} s to fill the limit. The attempts are made by a harness process of their "
-                     f"own (pid {detail.get('storm_pid')}), apart from the probe, samplers and log reader; it records its "
-                     f"own CPU every second, and a level where it averaged {STORM_PROC_CPU_MAX_PCT:g}% of a core or more "
-                     "makes the run invalid (the harness, not the database, may have been the limit).")
+                     f"{best['in_flight']} attempts in flight ({n} process{'es' if n > 1 else ''} x {k}; busiest pilot "
+                     f"process CPU {best.get('cpu_busy_pct')}% of a core), as this run may have at most {cap} in flight "
+                     f"(the pilot's best: {pilot.get('max_rate_per_s')} logins/s with {pilot.get('in_flight')}); "
+                     f"{plan.storm_level_s:g} s each after {plan.storm_fill_s:g} s to fill the limit. The attempts are "
+                     f"made by {n} harness process{'es' if n > 1 else ''} of their own (one per harness CPU but "
+                     f"{CORES_KEPT}: {cpus} CPUs; at most {caps} in flight each; pids {detail.get('storm_pids')}), apart "
+                     f"from the probe, samplers and log reader; each records its own CPU every second, and a level where "
+                     f"one averaged {STORM_PROC_CPU_MAX_PCT:g}% of a core or more makes the run invalid, as does one where "
+                     f"the workload driver's loop ran {DRIVER_LAG_MAX_S:g} s late or more (NEEDS SIGN-OFF): the harness, "
+                     "not the database, may have been the limit.")
             measured = pilot.get("measured_wall")
             age = f", {(time.time() - float(measured)) / 3600:.1f} h before this run" if measured else ""
-            d.append(f"The storm's 100% is the most one harness process could send with its own CPU under "
-                     f"{PILOT_CPU_MAX_PCT:g}% of a core (the pilot on {pilot.get('harness_host')}, "
+            d.append(f"The storm's 100% is the most {n} harness process{'es' if n > 1 else ''} could send with each one's "
+                     f"own CPU under {PILOT_CPU_MAX_PCT:g}% of a core (the pilot on {pilot.get('harness_host')}, "
                      f"{pilot.get('harness_cpus')} CPUs{age}), not a limit of the database: every attempt logs in fully "
                      "before the role's limit refuses it, and that costs the harness CPU too. The database was not "
                      "driven to its own limit.")
@@ -689,9 +735,9 @@ class ConnectionLeakFault(HeldFault):
         the run is invalid. (A leak that could not fill its limit stays a failed fault_confirmed.)"""
         if self.plan.mode != "storm":
             return None
-        busy = self._storm_process_busy()
-        if busy:
-            return busy
+        harness = self._storm_process_busy() or self._storm_processes_missing() or self._driver_lagged()
+        if harness:
+            return harness
         if measured.get("fault_confirmed") is not False:
             return None
         c = self.ctx.facts.get("fault_confirmation") or {}
@@ -716,9 +762,37 @@ class ConnectionLeakFault(HeldFault):
                 or lv["storm_proc_cpu_pct_mean"] >= STORM_PROC_CPU_MAX_PCT]
         if not busy:
             return None
-        return (f"invalid run: the storm process was busy or not measured ({'; '.join(busy)} of a core, limit "
-                f"{STORM_PROC_CPU_MAX_PCT:g}%), so the harness may have been the limit; this run says nothing about the "
-                "database; its measures are kept as evidence")
+        return (f"invalid run: a storm process was busy or not measured ({'; '.join(busy)} of a core, the busiest "
+                f"process's mean; limit {STORM_PROC_CPU_MAX_PCT:g}%), so the harness may have been the limit; this run "
+                "says nothing about the database; its measures are kept as evidence")
+
+    def _storm_processes_missing(self) -> str | None:
+        """2c: a level that did not run on every storm process -- its target would then be only part of
+        the planned rate, and reaching it would say nothing."""
+        n = int((self._storm_max or {}).get("processes") or 1)
+        short = [f"level {lv['level']}: {lv.get('storm_processes')}" for lv in self.ctx.facts.get("storm_levels") or []
+                 if lv.get("storm_processes") is not None and int(lv["storm_processes"]) < n]
+        if not short:
+            return None
+        return (f"invalid run: a storm level ran on fewer than its {n} storm processes ({'; '.join(short)}), so its "
+                "planned rate was not sent; this run says nothing about the database; its measures are kept as evidence")
+
+    def _driver_lagged(self) -> str | None:
+        """2c: a level where the workload driver's event loop ran DRIVER_LAG_MAX_S late or more (or, when
+        the workload reports its load at all, was not seen). Latency counts from each transaction's
+        planned start, so a late driver adds its delay to the customers' p99 -- the harness host, shared
+        with the storm processes, not the database, would then be what slowed them."""
+        table = self.ctx.facts.get("storm_levels") or []
+        if not table or self.ctx.facts.get("storm_driver_load") != "reported":
+            return None
+        late = [f"level {lv['level']}: {lv.get('driver_loop_lag_max_s')} s" for lv in table
+                if not isinstance(lv.get("driver_loop_lag_max_s"), (int, float))
+                or lv["driver_loop_lag_max_s"] >= DRIVER_LAG_MAX_S]
+        if not late:
+            return None
+        return (f"invalid run: the workload driver's event loop ran late or was not measured ({'; '.join(late)}; limit "
+                f"{DRIVER_LAG_MAX_S:g} s, NEEDS SIGN-OFF): the harness host, shared with the storm processes, may have "
+                "slowed the customers; this run says nothing about the database; its measures are kept as evidence")
 
     # --- validate --------------------------------------------------------------------------------
 
@@ -982,6 +1056,8 @@ class ConnectionLeakFault(HeldFault):
         cores = as_int((self._observed or {}).get("cpu_cores"))
         b = self._baseline_ns
         busy_base = self._busy(events, b.get("start"), b.get("end"))
+        driver = [e for e in events if e.source == "workload" and e.kind == "driver_load"]
+        ctx.facts["storm_driver_load"] = "reported" if driver else "not reported by this workload: not checked"
         table: list[dict[str, Any]] = []
         tps, p99s = [], []
         for i, lv in enumerate(self._levels):
@@ -1006,12 +1082,16 @@ class ConnectionLeakFault(HeldFault):
                           "p99_ratio": ratios.get("oltp_p99_ratio"), **percentile_ratios(lv["load"], ctx.baseline),
                           "cpu_s_per_1000": cpu,
                           "target_cpu_busy_pct": None if busy is None else round(busy, 1),
+                          "storm_processes": counters.get("processes"),
                           "storm_proc_cpu_pct_mean": counters.get("proc_cpu_pct_mean"),
                           "storm_proc_cpu_pct_max": counters.get("proc_cpu_pct_max"),
-                          "storm_loop_lag_max_s": counters.get("loop_lag_max_s")})
+                          "storm_proc_cpu_pct_each": counters.get("proc_cpu_pct_each"),
+                          "storm_loop_lag_max_s": counters.get("loop_lag_max_s"),
+                          **driver_figures(driver, lv["start_mono_ns"], lv["end_mono_ns"])})
         ctx.facts["storm_levels"] = table
         storm = state.get("storm") or {}
-        ctx.facts["storm_process"] = {"pid": storm.get("pid"), "load": list(storm.get("load") or []),
+        ctx.facts["storm_process"] = {"pids": storm.get("pids"), "caps": storm.get("caps"),
+                                      "load": list(storm.get("load") or []),
                                       **({"error": storm["error"]} if storm.get("error") else {})}
         if not table or any(not isinstance(v, (int, float)) for v in tps):
             out.update(self._not("storm_tps_ratio_min", "a storm level has no TPS ratio"))
@@ -1151,9 +1231,13 @@ class ConnectionLeakFault(HeldFault):
                          f"customers TPS ratio {lv['tps_ratio']} p99 ratio {lv['p99_ratio']} (p50 ratio "
                          f"{lv.get('p50_ratio')}, p95 ratio {lv.get('p95_ratio')}), target CPU "
                          f"{lv['target_cpu_busy_pct']}%, CPU s per 1,000 refusals "
-                         f"{lv['cpu_s_per_1000']}; storm process CPU mean {lv.get('storm_proc_cpu_pct_mean')}% max "
-                         f"{lv.get('storm_proc_cpu_pct_max')}% of a core, its loop late by at most "
-                         f"{lv.get('storm_loop_lag_max_s')} s")
+                         f"{lv['cpu_s_per_1000']}; {lv.get('storm_processes')} storm process(es), the busiest's CPU mean "
+                         f"{lv.get('storm_proc_cpu_pct_mean')}% max {lv.get('storm_proc_cpu_pct_max')}% of a core (each: "
+                         f"{lv.get('storm_proc_cpu_pct_each')}), loops late by at most {lv.get('storm_loop_lag_max_s')} s; "
+                         f"workload driver loop late by at most {lv.get('driver_loop_lag_max_s')} s, CPU share max "
+                         f"{lv.get('driver_cpu_share_max')}")
+        if facts.get("storm_levels") and facts.get("storm_driver_load") not in (None, "reported"):
+            lines.append(f"  workload driver load: {facts['storm_driver_load']}")
         lines.append(f"  customers: TPS ratio {m.get('oltp_tps_ratio')}  p99 ratio {m.get('oltp_p99_ratio')}  connections "
                      f"dropped {m.get('dropped_connections')}  reconnects failed {m.get('connect_failures')}  back to "
                      f"normal {m.get('rto_to_slo_s')} s  write prober longest gap {m.get('writer_max_gap_s')} s  left: "

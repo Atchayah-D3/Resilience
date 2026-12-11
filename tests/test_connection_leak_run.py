@@ -53,6 +53,7 @@ class Leak:
     reach = 1.0                       # share of each storm level's scheduled attempts that started
     storm_cpu: float | None = 40.0    # the storm process's own CPU in each level, % of a core
     calls: list[str] = []
+    caps: list[int] = []              # 2c: the storm processes' shares of the attempts in flight
     login = ""
     idle_life_s = 2.1                 # 2a: how long after its login the database ends each idle connection
     ended_by = "server"
@@ -64,7 +65,7 @@ def reset_leak() -> None:
     Leak.settings, Leak.in_use, Leak.running, Leak.mode, Leak.started_ns = dict(SETTINGS), 70, False, "", 0
     Leak.settings["role_idle_session_timeout"] = "2s"        # read only for the idle leak's login (2a)
     Leak.login, Leak.idle_life_s, Leak.ended_by, Leak.relogin, Leak.timeout_lines = "", 2.1, "server", "opened", 20
-    Leak.attempts, Leak.levels, Leak.sessions, Leak.calls, Leak.reach = [], [], 20, [], 1.0
+    Leak.attempts, Leak.levels, Leak.sessions, Leak.calls, Leak.reach, Leak.caps = [], [], 20, [], 1.0, []
     Leak.refusal, Leak.probe_ok, Leak.storm_cpu = ("role_limit", 0.02), True, 40.0
 
 
@@ -92,8 +93,9 @@ class LeakEngine(OutageAdapter):
         return {"usable": 97, "client_backends": Leak.in_use}
 
     async def start_leak(self, *, mode, limit, step_s, extra_attempts, sessions, warehouse, in_flight_cap,
-                         login="leak"):
+                         login="leak", storm_caps=None):
         Leak.calls.append("start")
+        Leak.caps = list(storm_caps or [in_flight_cap])
         Leak.login = login
         Leak.running, Leak.mode, Leak.started_ns = True, mode, time.monotonic_ns()
         kind, seconds = Leak.refusal
@@ -101,7 +103,8 @@ class LeakEngine(OutageAdapter):
         if mode == "idle":
             Leak.attempts += [{"outcome": "refused", "sqlstate": "53300", "kind": kind, "seconds": seconds}] * extra_attempts
         return {"supported": True, "t0_mono_ns": Leak.started_ns, "mode": mode, "login": "leaky_role", "limit": limit,
-                "application_name": "resilience-leak", "in_flight_cap": in_flight_cap}
+                "application_name": "resilience-leak", "in_flight_cap": in_flight_cap, "storm_caps": Leak.caps,
+                "storm_pids": [9000 + i for i in range(len(Leak.caps))]}
 
     async def set_storm_rate(self, rate_per_s: float, level: int) -> None:
         now = time.monotonic_ns()
@@ -113,7 +116,7 @@ class LeakEngine(OutageAdapter):
             kind, seconds = Leak.refusal
             last.update(due=due, started=started, skipped=due - started, attempts=started, refused={kind: started},
                         max_s=seconds, proc_cpu_pct_mean=Leak.storm_cpu, proc_cpu_pct_max=Leak.storm_cpu,
-                        loop_lag_max_s=0.002)
+                        loop_lag_max_s=0.002, processes=len(Leak.caps))
         if rate_per_s > 0:
             Leak.levels.append({"level": level, "rate_target": rate_per_s, "started_mono_ns": now, "ended_mono_ns": None,
                                 "due": 0, "skipped": 0, "attempts": 0, "refused": {}, "opened": 0, "errors": 0,
@@ -204,6 +207,8 @@ def leak_env(env, monkeypatch):
     monkeypatch.setattr(behaviour_mod.LeakSampler, "interval_s", 0.2)
     monkeypatch.setattr(behaviour_mod.ProbeSampler, "interval_s", 0.2)
     monkeypatch.setattr(behaviour_mod, "PROBE_BASELINE_MIN", 5)
+    for mod in (driver_mod, behaviour_mod):              # a 4-CPU harness host, as e2-u22-3's: 3 storm processes
+        monkeypatch.setattr(mod, "harness_cpus", lambda: 4)
     monkeypatch.setattr(orch, "resolve", lambda fault, prof: OsSshConnectionLeakDriver(prof, fault.type))
     monkeypatch.setattr(killswitch, "resolve_by_name",
                         lambda section, driver, prof, fault_type="": OsSshConnectionLeakDriver(prof, fault_type))
@@ -305,10 +310,10 @@ def test_a_superuser_leak_login_makes_the_run_invalid_at_init(leak_env):
 
 def storm(leak_env) -> dict[str, Any]:
     (leak_env.driver_host.run_dir and open(f"{leak_env.driver_host.run_dir}/{behaviour_mod.PILOT_FILE}", "w")).write(
-        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 2, "cpu_busy_pct": 50,
+        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 3, "cpu_busy_pct": 50,
                                              "cpu_measure": "process", **behaviour_mod.harness_identity(), "steps": [
-            {"in_flight": 1, "rate_per_s": 25.0, "cpu_busy_pct": 40, "wrong": 0},
-            {"in_flight": 2, "rate_per_s": 40.0, "cpu_busy_pct": 50, "wrong": 0}]}}))
+            {"processes": 1, "per_process": 1, "in_flight": 1, "rate_per_s": 15.0, "cpu_busy_pct": 40, "wrong": 0},
+            {"processes": 3, "per_process": 1, "in_flight": 3, "rate_per_s": 40.0, "cpu_busy_pct": 50, "wrong": 0}]}}))
     return run(leak_env, short("NL-N-I02c", storm_fill_s=1.0, storm_level_s=2.0))
 
 
@@ -319,6 +324,7 @@ def test_2c_every_level_runs_with_its_own_window_and_the_run_passes(leak_env):
     assert m["fault_confirmed"] is True and isinstance(m["storm_tps_ratio_min"], float)
     levels = results["facts"]["storm_levels"]
     assert [lv["rate_target"] for lv in levels] == [10.0, 20.0, 40.0]
+    assert Leak.caps == [2, 1, 1] and results["facts"]["storm_max"]["processes"] == 3    # 4 CPUs, 4 in flight
     assert not [e for e in ledger_for(leak_env).outstanding() if e.run_id == results["run_id"]]
 
 
@@ -337,7 +343,7 @@ def test_2c_whose_storm_process_was_busy_is_invalid_with_its_measures_kept(leak_
     Leak.storm_cpu = 90.0             # as the main loop was at level 3 on 9 Dec 2026, now the storm's own process
     results = storm(leak_env)
     assert results["status"] == "aborted", why(results)
-    assert "invalid run: the storm process was busy or not measured" in str(results["error"])
+    assert "invalid run: a storm process was busy or not measured" in str(results["error"])
     assert results["verdict"] is None and results["measured"]["fault_confirmed"] is True
     assert [lv["storm_proc_cpu_pct_mean"] for lv in results["facts"]["storm_levels"]] == [90.0] * 3
 

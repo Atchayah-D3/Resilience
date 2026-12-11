@@ -6,11 +6,14 @@ of a core at the three levels (top -H on the harness host), so the 100% level fe
 on the harness's account, and the probe's login times grew with the storm because the probe waited
 for the same loop -- neither said anything about the database.
 
-So the storm runs here, in a process of its own (multiprocessing, spawn), with its own core and
-event loop: the main harness only tells it each level's rate and collects its counts at the end. It
-records its own load once a second -- its process CPU (100% = one core, the most an event loop can
-use) and how late its event loop ran a 0.1 s timer -- per level, so the run can tell when the storm
-process itself was the limit (control/faults/connection_leak.py makes such a run invalid).
+So the storm runs here, in processes of its own (multiprocessing, spawn), each with its own core and
+event loop: one per harness CPU but one (the workload driver and the harness keep that one), never
+more than the attempts the run may have in flight, which they share. The main harness only tells each
+its share of a level's rate and adds up their counts (merge_levels). Each records its own load once a
+second -- its process CPU (100% = one core, the most an event loop can use) and how late its event
+loop ran a 0.1 s timer -- per level, so the run can tell when a storm process itself was the limit
+(control/faults/connection_leak.py makes such a run invalid). The pilot uses the same processes
+(burst: as many attempts as `in_flight` allows, for a few seconds), so it measures what the run uses.
 
 The schedule is unchanged: one attempt due every 1/rate s goes into a waiting line, and the cap's
 workers take them in order. One that comes due while every worker is busy waits for the next free
@@ -116,6 +119,91 @@ class ProcessLoad:
         d_cpu, d_wall = cpu - self._last[0], wall - self._last[1]
         self._last = (cpu, wall)
         return 100.0 * d_cpu / d_wall if d_wall > 0 else 0.0
+
+
+def is_wrong(rec: dict[str, Any]) -> bool:
+    """Anything but the role's own refusal: past a full limit nothing may open, and a full server or
+    no answer is not the limit at work."""
+    return not (rec.get("outcome") == "refused" and rec.get("kind") == "role_limit")
+
+
+async def burst(attempt: Callable[[], Awaitable[dict[str, Any]]], in_flight: int, seconds: float) -> dict[str, Any]:
+    """The pilot's step in this process: `in_flight` workers making attempts back to back for `seconds`.
+    The attempts made and their rate, the wrong ones, the slowest, and this process's own CPU over the
+    step (% of one core)."""
+    counts: dict[str, Any] = {"attempts": 0, "wrong": 0, "max_s": 0.0}
+    end = time.monotonic() + seconds
+
+    async def worker() -> None:
+        while time.monotonic() < end:
+            rec = await attempt()
+            counts["attempts"] += 1
+            counts["max_s"] = max(counts["max_s"], float(rec.get("seconds") or 0.0))
+            counts["wrong"] += int(is_wrong(rec))
+
+    cpu = ProcessLoad()
+    t = time.monotonic()
+    await asyncio.gather(*(worker() for _ in range(max(1, in_flight))))
+    elapsed = time.monotonic() - t
+    return {**counts, "max_s": round(counts["max_s"], 4), "cpu_pct": round(cpu(), 1), "pid": os.getpid(),
+            "rate_per_s": round(counts["attempts"] / elapsed, 2) if elapsed > 0 else 0.0}
+
+
+def pilot_step(processes: int, per_process: int, bursts: list[dict[str, Any]]) -> dict[str, Any]:
+    """One pilot step over its processes' bursts, made at the same time: their rates added up, the
+    busiest process's CPU (the 80% rule is per process: each event loop has one core), each one's."""
+    return {"processes": processes, "per_process": per_process, "in_flight": processes * per_process,
+            "attempts": sum(int(b["attempts"]) for b in bursts),
+            "rate_per_s": round(sum(float(b["rate_per_s"]) for b in bursts), 2),
+            "cpu_busy_pct": max(float(b["cpu_pct"]) for b in bursts),
+            "cpu_each_pct": [float(b["cpu_pct"]) for b in bursts],
+            "wrong": sum(int(b["wrong"]) for b in bursts),
+            "max_s": max(float(b["max_s"]) for b in bursts)}
+
+
+LEVEL_SUMS = ("due", "skipped", "started", "attempts", "opened", "errors", "late_sum_s", "load_samples")
+LEVEL_MAXES = ("max_s", "late_max_s")
+LEVEL_LOADS = ("proc_cpu_pct_mean", "proc_cpu_pct_max", "loop_lag_max_s")
+
+
+def merge_levels(per_process: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The storm's levels over all its processes: the counts and targets added up; the level from the
+    first process's start to the last one's end (still open while any is open); the slowest and latest
+    attempt; the busiest process's CPU and loop delay -- None when any process did not record them, so
+    a level whose load is unknown is never taken as light. `processes` says how many ran the level."""
+    by_level: dict[int, list[dict[str, Any]]] = {}
+    for levels in per_process:
+        for lv in levels:
+            by_level.setdefault(int(lv["level"]), []).append(lv)
+    merged = []
+    for level, lvs in sorted(by_level.items()):
+        ends = [lv.get("ended_mono_ns") for lv in lvs]
+        refused: dict[str, int] = {}
+        for lv in lvs:
+            for kind, n in (lv.get("refused") or {}).items():
+                refused[kind] = refused.get(kind, 0) + int(n)
+        out: dict[str, Any] = {
+            "level": level, "processes": len(lvs),
+            "rate_target": round(sum(float(lv.get("rate_target") or 0.0) for lv in lvs), 3),
+            "started_mono_ns": min(int(lv["started_mono_ns"]) for lv in lvs),
+            "ended_mono_ns": None if any(e is None for e in ends) else max(int(e) for e in ends),
+            "refused": refused, **{k: sum(lv.get(k) or 0 for lv in lvs) for k in LEVEL_SUMS},
+            **{k: max(float(lv.get(k) or 0.0) for lv in lvs) for k in LEVEL_MAXES},
+            "proc_cpu_pct_each": [lv.get("proc_cpu_pct_mean") for lv in lvs]}
+        for k in LEVEL_LOADS:
+            values = [lv.get(k) for lv in lvs]
+            out[k] = None if any(v is None for v in values) else max(values)
+        merged.append(out)
+    return merged
+
+
+def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
+    """The storm processes' states as one: levels merged, attempts and load samples kept with the pid
+    of the process that made them."""
+    return {"levels": merge_levels([list(s.get("levels") or []) for s in states]),
+            "attempts": [{**a, "pid": s.get("pid")} for s in states for a in s.get("attempts") or []],
+            "load": [{**x, "pid": s.get("pid")} for s in states for x in s.get("load") or []],
+            "pids": [s.get("pid") for s in states]}
 
 
 class StormRunner:
@@ -300,6 +388,8 @@ async def _serve(pipe: Connection, attempt: Callable[..., Awaitable[dict[str, An
             if cmd[0] == "rate":
                 runner.set_rate(float(cmd[1]), int(cmd[2]))
                 reply(("ok", None))
+            elif cmd[0] == "burst":            # the pilot's step; no level runs meanwhile
+                reply(("ok", await burst(lambda: attempt(*attempt_args), int(cmd[1]), float(cmd[2]))))
             elif cmd[0] == "state":
                 reply(("ok", runner.state()))
             elif cmd[0] in ("stop", "gone"):
@@ -374,6 +464,10 @@ class StormProcess:
 
     async def set_rate(self, rate_per_s: float, level: int) -> None:
         await self.request("rate", rate_per_s, level)
+
+    async def burst(self, in_flight: int, seconds: float) -> dict[str, Any]:
+        """The pilot's step in this process (see burst())."""
+        return await self.request("burst", in_flight, seconds, timeout_s=seconds + CONNECT_TIMEOUT_S + REPLY_TIMEOUT_S)
 
     async def state(self) -> dict[str, Any]:
         if self.stopped:

@@ -18,9 +18,11 @@ cleanup and the kill switch end exactly them. The harness never writes the role 
   storm              the limit filled (here), then login attempts at the rate the run sets, never
                      more in flight than the cap (a login being refused still holds a slot while its
                      password is checked, so the storm must not take the last free ones). The
-                     attempts are made by a process of their own (leak_storm.py), so the harness's
-                     main event loop -- log reader, samplers, probe -- neither slows the storm nor is
-                     slowed by it; that process records its own CPU and loop delay per level.
+                     attempts are made by storm processes of their own (leak_storm.py), one per share
+                     of the cap the run gives (storm_caps) and each with its share of the rate, so the
+                     harness's main event loop -- log reader, samplers, probe -- neither slows the storm
+                     nor is slowed by it; each records its own CPU and loop delay per level, and their
+                     counts are added up (merge_states).
 
 A refusal is classified here, where the engine's messages are known: SQLSTATE 53300 is used both
 for the role's limit ("too many connections for role") and for a full server ("sorry, too many
@@ -43,7 +45,8 @@ import asyncpg
 
 from resilience_tests.adapters.base import ConnectionLeakSupport
 from resilience_tests.adapters.postgresql.leak_storm import (CONNECT_TIMEOUT_S, LEAK_APPLICATION_NAME, StormProcess,
-                                                             classify_login, refusal_kind, storm_login)
+                                                             classify_login, merge_states, pilot_step, refusal_kind,
+                                                             storm_login)
 from resilience_tests.execution.remote import RemoteHost
 from resilience_tests.execution.workload.contract import TPCC_SCHEMA
 
@@ -121,6 +124,18 @@ def districts_of(session: int, sessions: int, districts: int = 10) -> list[int]:
     return list(range((session - 1) * per + 1, session * per + 1))
 
 
+async def start_all(procs: Sequence[StormProcess]) -> list[int]:
+    """Start every storm process; every start has finished (ready, or killed) before one that failed is
+    raised, so stopping them afterwards never meets one still starting."""
+    started = await asyncio.gather(*(p.start() for p in procs), return_exceptions=True)
+    pids = []
+    for r in started:
+        if isinstance(r, BaseException):
+            raise r
+        pids.append(int(r))
+    return pids
+
+
 def parse_role_config(config: Sequence[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for entry in config:
@@ -138,7 +153,7 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
     _leak_tasks: tuple[asyncio.Task[None], ...] = ()
     _leak_stop: asyncio.Event | None = None
     _leak_sample_conn: asyncpg.Connection | None = None
-    _storm_proc: StormProcess | None = None
+    _storm_procs: tuple[StormProcess, ...] = ()
 
     def _leak_endpoint(self, login: str = "leak") -> Any:
         """The environment's leak login by name: `leak` (node.leak) or `idle_leak` (node.idle_leak)."""
@@ -270,7 +285,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         self._leak_conns = (*self._leak_conns, conn)
 
     async def start_leak(self, *, mode: str, limit: int, step_s: float, extra_attempts: int, sessions: int,
-                         warehouse: int | None, in_flight_cap: int, login: str = "leak") -> dict[str, Any]:
+                         warehouse: int | None, in_flight_cap: int, login: str = "leak",
+                         storm_caps: Sequence[int] | None = None) -> dict[str, Any]:
         name, login = login, self._leak_endpoint(login)
         if login is None:
             return {"supported": False, "error": f"the environment names no leak login {name!r} (node.{name})"}
@@ -282,8 +298,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         self._leak = {"mode": mode, "limit": limit, "endpoint": login, "login": name, "relogin": None,
                       "started_mono_ns": time.monotonic_ns(), "stopped": False,
                       "stopped_mono_ns": None, "attempts": [], "opened": 0, "leaked": [], "samples": [],
-                      "warehouse": warehouse, "storm": {"cap": max(1, in_flight_cap), "levels": [], "attempts": [],
-                                                         "load": [], "pid": None}}
+                      "warehouse": warehouse, "storm": {"cap": max(1, in_flight_cap), "caps": [], "levels": [],
+                                                         "attempts": [], "load": [], "pids": []}}
         self._leak_stop = asyncio.Event()
         detail: dict[str, Any] = {"supported": True, "mode": mode, "login": login.user, "limit": limit,
                                   "application_name": LEAK_APPLICATION_NAME}
@@ -299,14 +315,19 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
             self._leak_tasks = (asyncio.create_task(self._fill(limit + extra_attempts, step_s, record=True),
                                                     name="leak-idle"),)
         else:
+            caps = [max(1, int(c)) for c in (storm_caps or [self._leak["storm"]["cap"]])]
+            if sum(caps) > self._leak["storm"]["cap"]:
+                await self.stop_leak()
+                return {"supported": False, "error": f"the storm processes' shares {caps} of attempts in flight add up "
+                                                     f"to more than the cap {self._leak['storm']['cap']}"}
             try:
-                detail["storm_pid"] = await self._start_storm(login, self._leak["storm"]["cap"])
+                detail["storm_pids"] = await self._start_storm(login, caps)
             except Exception as exc:  # noqa: BLE001 -- reported; the fault then did not land
                 await self.stop_leak()
-                return {"supported": False, "error": f"the storm process did not start: {type(exc).__name__}: {exc}"[:400]}
-            self._leak["storm"]["pid"] = detail["storm_pid"]
+                return {"supported": False, "error": f"the storm processes did not start: {type(exc).__name__}: {exc}"[:400]}
+            self._leak["storm"].update(pids=list(detail["storm_pids"]), caps=caps)
             self._leak_tasks = (asyncio.create_task(self._fill(limit, step_s), name="leak-fill"),)
-            detail["in_flight_cap"] = self._leak["storm"]["cap"]
+            detail.update(in_flight_cap=self._leak["storm"]["cap"], storm_caps=caps)
         detail["t0_mono_ns"] = time.monotonic_ns()
         return detail
 
@@ -370,71 +391,65 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         leak["relogin"] = dict(rec)
         return rec
 
-    async def _start_storm(self, login: Any, cap: int) -> int:
-        """The storm process, idle until the run sets a rate; its pid."""
-        proc = StormProcess(storm_login, (login.host, int(login.port), login.dbname, login.user), cap)
-        await proc.start()
-        self._storm_proc = proc
-        return int(proc.pid or 0)
+    def _storm_process(self, login: Any, cap: int) -> StormProcess:
+        """One storm process logging in as `login`, with at most `cap` attempts in flight."""
+        return StormProcess(storm_login, (login.host, int(login.port), login.dbname, login.user), cap)
+
+    async def _start_storm(self, login: Any, caps: Sequence[int]) -> list[int]:
+        """The storm processes, one per share of the cap, idle until the run sets a rate; their pids. Kept
+        before they start, so a failed start stops those that did."""
+        procs = tuple(self._storm_process(login, cap) for cap in caps)
+        self._storm_procs = procs
+        return await start_all(procs)
 
     async def set_storm_rate(self, rate_per_s: float, level: int) -> None:
-        if self._leak is None or self._storm_proc is None:
+        """Each storm process an equal share of the rate (each has its own core)."""
+        procs = self._storm_procs
+        if self._leak is None or not procs:
             raise RuntimeError("no storm was started in this process")
-        await self._storm_proc.set_rate(rate_per_s, level)
+        await asyncio.gather(*(p.set_rate(rate_per_s / len(procs), level) for p in procs))
 
     async def _storm_finish(self) -> None:
-        """Stops the storm process (if any) and keeps its final counters in the leak's state."""
-        proc, self._storm_proc = self._storm_proc, None
-        if proc is None:
+        """Stops the storm processes (if any) and keeps their final counters, added up, in the leak's
+        state; when one could not report them, the counts so far stay and the state says so."""
+        procs, self._storm_procs = self._storm_procs, ()
+        if not procs:
             return
-        final = await proc.stop()
+        finals = await asyncio.gather(*(p.stop() for p in procs))
         leak = self._leak
         if leak is None:
             return
         storm = leak["storm"]
-        if final is None:
-            storm["error"] = "the storm process ended without reporting its counters"
+        missing = sum(1 for f in finals if f is None)
+        if missing:
+            storm["error"] = f"{missing} of {len(finals)} storm processes ended without reporting their counters"
             return
-        storm.update(levels=list(final.get("levels") or []), attempts=list(final.get("attempts") or []),
-                     load=list(final.get("load") or []), pid=final.get("pid"))
+        storm.update(merge_states([dict(f) for f in finals if f is not None]))
 
-    async def storm_pilot(self, *, limit: int, in_flight: Sequence[int], step_s: float,
-                          cpu_busy: Callable[[], float],
+    async def storm_pilot(self, *, limit: int, steps: Sequence[tuple[int, int]], step_s: float,
                           stop: Callable[[list[dict[str, Any]]], bool] | None = None) -> list[dict[str, Any]]:
-        """One step per entry of `in_flight`; after each, `stop(steps so far)` may end the pilot early."""
+        """Fill the limit, then for each (processes, attempts in flight per process) step that many storm
+        processes -- the run's own kind -- make attempts as fast as that allows for step_s, at the same
+        time (pilot_step). After each step `stop(steps so far)` may end the pilot."""
         held: list[asyncpg.Connection] = []
+        procs: list[StormProcess] = []
         results: list[dict[str, Any]] = []
+        login = self.node.leak
         try:
             for _ in range(limit):
-                rec, conn = await self._attempt(self.node.leak)
+                rec, conn = await self._attempt(login)
                 if conn is None:
                     raise RuntimeError(f"the pilot could not fill the leak login's limit: {rec.get('error')}")
                 held.append(conn)
-            for n in in_flight:
-                counts = {"attempts": 0, "wrong": 0, "max_s": 0.0}
-                end = time.monotonic() + step_s
-
-                async def worker() -> None:
-                    while time.monotonic() < end:
-                        rec, conn = await self._attempt(self.node.leak)
-                        if conn is not None:
-                            await conn.close()
-                        counts["attempts"] += 1
-                        counts["max_s"] = max(counts["max_s"], rec["seconds"])
-                        if not (rec["outcome"] == "refused" and rec.get("kind") == "role_limit"):
-                            counts["wrong"] += 1
-
-                cpu_busy()                                  # the reading starts here
-                t = time.monotonic()
-                await asyncio.gather(*(worker() for _ in range(n)))
-                elapsed = time.monotonic() - t
-                results.append({"in_flight": n, "attempts": counts["attempts"],
-                                "rate_per_s": round(counts["attempts"] / elapsed, 2) if elapsed > 0 else 0.0,
-                                "cpu_busy_pct": round(cpu_busy(), 1), "wrong": counts["wrong"],
-                                "max_s": round(counts["max_s"], 4)})
+            procs = [self._storm_process(login, 1) for _ in range(max((n for n, _ in steps), default=0))]
+            await start_all(procs)
+            for n, k in steps:
+                bursts = await asyncio.gather(*(p.burst(k, step_s) for p in procs[:n]))
+                results.append(pilot_step(n, k, list(bursts)))
                 if stop is not None and stop(results):
                     break
         finally:
+            await asyncio.gather(*(p.stop() for p in procs), return_exceptions=True)
             for c in held:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(c.close(), STOP_TIMEOUT_S)
@@ -444,11 +459,10 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
         leak = self._leak
         if leak is None:
             return {"started": False}
-        if self._storm_proc is not None and not leak["stopped"]:
-            with contextlib.suppress(Exception):      # while it runs: its counters so far
-                live = await self._storm_proc.state()
-                leak["storm"].update(levels=list(live.get("levels") or []), load=list(live.get("load") or []),
-                                     attempts=list(live.get("attempts") or []))
+        if self._storm_procs and not leak["stopped"]:
+            with contextlib.suppress(Exception):      # while they run: their counters so far, added up
+                lives = await asyncio.gather(*(p.state() for p in self._storm_procs))
+                leak["storm"].update(merge_states([dict(x) for x in lives]))
         storm = leak["storm"]
         return {"started": True, "mode": leak["mode"], "login": leak["login"], "limit": leak["limit"],
                 "stopped": leak["stopped"], "relogin": None if leak["relogin"] is None else dict(leak["relogin"]),
@@ -456,8 +470,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
                 "opened": leak["opened"], "attempts": list(leak["attempts"]),
                 "leaked": [dict(r) for r in leak["leaked"]], "warehouse": leak["warehouse"],
                 "samples": list(leak["samples"]),
-                "storm": {"cap": storm["cap"], "levels": [dict(lv) for lv in storm["levels"]],
-                          "attempts": list(storm["attempts"]), "load": list(storm["load"]), "pid": storm["pid"],
+                "storm": {"cap": storm["cap"], "caps": list(storm["caps"]), "levels": [dict(lv) for lv in storm["levels"]],
+                          "attempts": list(storm["attempts"]), "load": list(storm["load"]), "pids": list(storm["pids"]),
                           **({"error": storm["error"]} if storm.get("error") else {})}}
 
     async def stop_leak(self) -> dict[str, Any]:

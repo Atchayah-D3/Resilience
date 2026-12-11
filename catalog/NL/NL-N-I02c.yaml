@@ -4,19 +4,25 @@
 #
 # The leak login fills its CONNECTION LIMIT (one connection every 2 s, within the first minute), then
 # tries to log in again and again at three rates -- 25%, 50% and 100% of the highest rate the harness
-# host can make with its own CPU below 80% (the pilot: python -m resilience_tests.control.leak_pilot
-# --env <profile>, with the common workload running) -- 3 minutes each. The server checks the password
-# BEFORE the role's limit, so every refusal costs it a process start and a password check; a login
-# being refused also holds a slot while that happens, so the attempts in flight are capped at the free
-# slots minus 2. The 100% rate is the pilot's best step with at most that many in flight, so a level is
-# never set by more attempts at once than this run may have. The leak must
+# host can make (the pilot: python -m resilience_tests.control.leak_pilot --env <profile>, with the
+# common workload running) -- 3 minutes each. The attempts come from storm processes of their own, one
+# per harness CPU but one (the workload driver and the harness keep that core), each under 80% of its
+# core. The server checks the password BEFORE the role's limit, so every refusal costs it a process
+# start and a password check; a login being refused also holds a slot while that happens, so the
+# attempts in flight are capped at the free slots minus 2, shared between the processes (never more
+# processes than that cap). The 100% rate is the pilot's best step with as many processes as the run
+# has and no more in flight than each may have, so a level is never set by more attempts at once
+# than this run may have. The leak must
 # stay contained (never above its limit, every refusal the role's own within 1 s), the other module
 # must always connect, and the customers must keep at least 70% of their TPS and at most 2x their p99
 # at every level. The target's extra CPU per 1,000 refusals is recorded (no published figure exists).
 #
-# Invalid (stopped, never a pass): as NL-N-I02a, plus no pilot result for the node; and, after the
-# fault, a storm level that did not run or whose attempt rate stayed below 90% of its target (the
-# harness did not deliver the planned load; the measures are kept as evidence, no verdict). An attempt
+# Invalid (stopped, never a pass): as NL-N-I02a, plus no pilot result for the node (or none from this
+# harness host, or none with as many storm processes); and, after the fault, a storm level that did not
+# run (or not on every storm process), whose attempt rate stayed below 90% of its target, where a storm
+# process averaged 80% of its core, or where the workload driver's loop ran 0.1 s late (NEEDS
+# SIGN-OFF): the harness did not deliver the planned load or may itself have slowed the customers;
+# the measures are kept as evidence, no verdict. An attempt
 # that comes due while every worker is busy waits for the next free one, at most 1 s behind its
 # schedule, so the storm loses nothing to its own timing. Every threshold is NEEDS SIGN-OFF
 # except structural_integrity_errors == 0 (Framework §16.3).
