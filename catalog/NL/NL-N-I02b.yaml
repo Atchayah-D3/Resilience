@@ -88,8 +88,9 @@ measure:
   - w_clerks_resumed                # the locked warehouse's clerks committed again within the timeout + 5 s
   - w_clerks_resumed_s              # reported
   - other_clerks_rate_vs_control    # the other warehouses' New-Order + Payment rate / the control run's
-  - clerks_blocked_max              # reported
-  - customer_timeouts               # reported: clerk transactions abandoned after 10 s
+  - clerks_blocked_max              # reported: clerks waiting directly on a leaked session
+  - clerks_waiting_max              # reported: those and every session queued behind them
+  - customer_timeouts               # reported: clerk transactions abandoned after 120 s
   - leak_sessions_max               # reported
   - leak_over_limit                 # reported
   - culprit_visible                 # a leaked session named as a clerk's blocker

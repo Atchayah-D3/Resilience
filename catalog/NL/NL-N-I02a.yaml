@@ -20,7 +20,7 @@
 # superuser; the probe's login a superuser; fewer than 5 slots free once the leak's limit and the
 # probe are counted; the baseline missed the planned rate; the idle-session timeout so short it would
 # end the leaked connections before the refusals were tested, or so long that their end and the
-# re-login cannot be seen in the 10 minutes. No idle-session timeout at all is a finding: the rules on
+# re-login cannot be seen in the hold. No idle-session timeout at all is a finding: the rules on
 # the database ending them are then not applicable, which fails the run with that reason.
 #
 # Every threshold is NEEDS SIGN-OFF (not a Framework row) except structural_integrity_errors == 0
@@ -68,7 +68,11 @@ fault:
   type: connection_leak
   section: os_ssh
   target: primary
-  duration: 600                  # 10 minutes (NEEDS SIGN-OFF)
+  duration: 300                  # 5 minutes (NEEDS SIGN-OFF): with the operator's 180 s timeout the last of the
+                                 # 20 leaked connections ends at about 19 x 2 + 180 = 218 s; the hold must also
+                                 # leave 2 s + 30 s for its end and the re-login (at least 250 s, checked before
+                                 # the fault). Not much more: the customers' TPS ratio is taken over the whole
+                                 # hold, and with 600 s the leak was there for only about a third of it
   connection_leak:
     mode: idle
     login: idle_leak             # node.idle_leak: the login with the operator's idle_session_timeout

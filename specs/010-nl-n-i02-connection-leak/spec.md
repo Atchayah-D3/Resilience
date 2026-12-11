@@ -70,8 +70,11 @@ whether the database cleans up after it by itself.
 
 ### User Story 1 - A per-role connection limit contains an idle leak (Priority: P1)
 
-Run 2a (`NL-N-I02a`, 10 minutes): the leaker opens one connection every 2 s and leaves it idle.
-After 20 it makes 10 more attempts, one every 2 s, then holds its 20 connections until minute 10.
+Run 2a (`NL-N-I02a`, 5 minutes): the leaker opens one connection every 2 s and leaves it idle.
+After 20 it makes 10 more attempts, one every 2 s. Its own login (`node.idle_leak`) carries the
+operator's idle_session_timeout (180 s), so the database ends each connection itself (the last at
+about 218 s) and a new login must then get in. (Until 11 Dec 2026 the hold was 10 minutes, from
+before the login had its timeout: the leak was then there for only about a third of it.)
 
 **Why this priority**: it is the scenario's core question (the briefing's one line), and the
 cheapest run: it touches no data.
@@ -371,7 +374,7 @@ views while it ran.
   attempt costs a process start and a password check (the pilot confirms this on ShaktiDB), and an
   attempt in progress occupies a slot.
 - SQLSTATE 53300 is used both for the role limit and for a full server; the message tells them apart.
-- Hold lengths (2a 10 min, 2b up to 3 min, 2c 10 min), the limit of 20, 1 s, 2x, 5%, 70% and the
+- Hold lengths (2a 5 min, 2b up to 3 min, 2c 10 min), the limit of 20, 1 s, 2x, 5%, 70% and the
   free-slot minimum of 5 are proposals marked NEEDS SIGN-OFF.
 - The lead's pending decisions (single back-to-normal definition, dead-row drift) apply here when
   made; until then the harness's current back-to-normal rule is used.

@@ -123,7 +123,7 @@ class LeakEngine(OutageAdapter):
         n = Leak.sessions if Leak.running else 0
         entries = [{"pid": 100 + i, "role": "leaky_role", "state": "idle", "xid": False, "rows": False} for i in range(n)]
         return {"client_backends": Leak.in_use + n, "usable": 97, "free": 97 - Leak.in_use - n, "leak": entries,
-                "leak_sessions": n, "blocked": 0, "t_mono_ns": time.monotonic_ns()}
+                "leak_sessions": n, "blocked": 0, "waiting": 0, "t_mono_ns": time.monotonic_ns()}
 
     async def leak_state(self) -> dict[str, Any]:
         if not Leak.started_ns:
@@ -306,7 +306,7 @@ def test_a_superuser_leak_login_makes_the_run_invalid_at_init(leak_env):
 def storm(leak_env) -> dict[str, Any]:
     (leak_env.driver_host.run_dir and open(f"{leak_env.driver_host.run_dir}/{behaviour_mod.PILOT_FILE}", "w")).write(
         json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 2, "cpu_busy_pct": 50,
-                                             "cpu_measure": "process", "steps": [
+                                             "cpu_measure": "process", **behaviour_mod.harness_identity(), "steps": [
             {"in_flight": 1, "rate_per_s": 25.0, "cpu_busy_pct": 40, "wrong": 0},
             {"in_flight": 2, "rate_per_s": 40.0, "cpu_busy_pct": 50, "wrong": 0}]}}))
     return run(leak_env, short("NL-N-I02c", storm_fill_s=1.0, storm_level_s=2.0))

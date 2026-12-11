@@ -815,7 +815,8 @@ class ConnectionLeakSupport:
 
     async def leak_sample(self) -> dict[str, Any]:
         """One read-only sample: client_backends, usable, free; the tagged sessions (pid, role, state,
-        has a transaction id, holds rows); sessions blocked by a tagged one; t_mono_ns."""
+        has a transaction id, holds rows); sessions blocked directly by a tagged one (blocked) and
+        those plus every session queued behind them (waiting); t_mono_ns."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
     async def leak_state(self) -> dict[str, Any]:
@@ -851,10 +852,11 @@ class ConnectionLeakSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
     async def storm_pilot(self, *, limit: int, in_flight: Sequence[int], step_s: float,
-                          cpu_busy: Any) -> list[dict[str, Any]]:
+                          cpu_busy: Any, stop: Any = None) -> list[dict[str, Any]]:
         """Pilot of the storm: fill the limit, then for each in-flight count make attempts as fast as
         allowed for `step_s`, recording {in_flight, attempts, rate_per_s, cpu_busy_pct, wrong}; close
-        everything. `cpu_busy()` returns the pilot process's own CPU (% of one core) since its previous call."""
+        everything. `cpu_busy()` returns the pilot process's own CPU (% of one core) since its previous
+        call; `stop(steps so far)`, when given, ends the pilot after the step on which it returns True."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
 

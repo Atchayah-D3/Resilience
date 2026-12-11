@@ -79,7 +79,20 @@ RIGHTS_SQL = ("SELECT CASE WHEN to_regnamespace($2) IS NULL THEN NULL "
 SLOTS_SQL = ("SELECT (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend') AS client_backends, "
              "current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int "
              "- coalesce(current_setting('reserved_connections', true)::int, 0) AS usable")
+# 'blocked': sessions waiting directly on a leaked session. 'waiting': those plus every session queued
+# behind them -- on a locked row only the first waiter waits on the leak's transaction, the others wait
+# on that waiter's tuple lock, so 'blocked' alone shows a few where many wait (2b, 7 Dec 2026: 4 of 16).
+# pg_blocking_pids is read once per waiting session (it briefly locks the lock manager).
 SAMPLE_SQL = """
+WITH RECURSIVE leak_pids AS MATERIALIZED (
+  SELECT pid FROM pg_stat_activity WHERE application_name = $1),
+waits AS MATERIALIZED (
+  SELECT w.pid, b.blocker FROM pg_stat_activity w, unnest(pg_blocking_pids(w.pid)) AS b(blocker)
+   WHERE w.wait_event_type = 'Lock' AND w.backend_type = 'client backend'),
+chain(pid) AS (
+  SELECT pid FROM waits WHERE blocker IN (SELECT pid FROM leak_pids)
+  UNION
+  SELECT waits.pid FROM waits JOIN chain ON waits.blocker = chain.pid)
 SELECT json_build_object(
   'client_backends', (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'),
   'usable', current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int
@@ -90,10 +103,8 @@ SELECT json_build_object(
                               AND l.mode = 'RowExclusiveLock' AND l.relation = to_regclass($2)))
            ORDER BY a.pid), '[]'::json)
              FROM pg_stat_activity a WHERE a.application_name = $1 AND a.backend_type = 'client backend'),
-  'blocked', (SELECT count(*) FROM pg_stat_activity w
-               WHERE w.wait_event_type = 'Lock' AND w.backend_type = 'client backend'
-                 AND pg_blocking_pids(w.pid) && ARRAY(SELECT pid FROM pg_stat_activity
-                                                       WHERE application_name = $1)))
+  'blocked', (SELECT count(DISTINCT pid) FROM waits WHERE blocker IN (SELECT pid FROM leak_pids)),
+  'waiting', (SELECT count(*) FROM chain))
 """
 LEAK_UPDATE_SQL = f"UPDATE {DISTRICT_TABLE} SET d_ytd = d_ytd + 1 WHERE d_w_id = $1 AND d_id = ANY($2::int[])"
 XACT_STATUS_SQL = "SELECT x, pg_xact_status(x::xid8) AS status FROM unnest($1::text[]) AS x"
@@ -388,7 +399,9 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
                      load=list(final.get("load") or []), pid=final.get("pid"))
 
     async def storm_pilot(self, *, limit: int, in_flight: Sequence[int], step_s: float,
-                          cpu_busy: Callable[[], float]) -> list[dict[str, Any]]:
+                          cpu_busy: Callable[[], float],
+                          stop: Callable[[list[dict[str, Any]]], bool] | None = None) -> list[dict[str, Any]]:
+        """One step per entry of `in_flight`; after each, `stop(steps so far)` may end the pilot early."""
         held: list[asyncpg.Connection] = []
         results: list[dict[str, Any]] = []
         try:
@@ -419,6 +432,8 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
                                 "rate_per_s": round(counts["attempts"] / elapsed, 2) if elapsed > 0 else 0.0,
                                 "cpu_busy_pct": round(cpu_busy(), 1), "wrong": counts["wrong"],
                                 "max_s": round(counts["max_s"], 4)})
+                if stop is not None and stop(results):
+                    break
         finally:
             for c in held:
                 with contextlib.suppress(Exception):

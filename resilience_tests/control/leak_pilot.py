@@ -11,9 +11,11 @@ rate reached and this process's own CPU (100% = one core: an event loop cannot u
 host-wide figure hides one full core among several idle ones -- on 9 December the host showed 41%
 while the one thread doing the work was near full), closes everything, and stores the answer per
 node in
-<driver_host.run_dir>/connection-leak-pilot.json. Nothing is changed on the target; if this command
-is interrupted, its sessions (tagged resilience-leak) are ended by the next run's preflight check
-or by a fresh start of this command.
+<driver_host.run_dir>/connection-leak-pilot.json, with the harness host and its CPU count (2c
+refuses a pilot from another host or CPU count). It stops early once PILOT_STOP_AFTER steps in a row
+could not set the storm's rate (on 10 December all 72 steps ran, 12 minutes, and only the first
+counted). Nothing is changed on the target; if this command is interrupted, its sessions (tagged
+resilience-leak) are ended by the next run's preflight check or by a fresh start of this command.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ from typing import Any
 
 from resilience_tests.adapters.base import adapter_for
 from resilience_tests.control.faults.connection_leak import (PILOT_CPU_MAX_PCT, PILOT_CPU_MEASURE, PILOT_FILE,
-                                                             pilot_rate, read_json)
+                                                             PILOT_STOP_AFTER, harness_identity, pilot_rate,
+                                                             pilot_should_stop, read_json)
 from resilience_tests.control.profile import load_profile
 from resilience_tests.execution.injectors.connection_leak import as_int, free_after_leak, storm_cap
 
@@ -70,12 +73,13 @@ async def run_pilot(env: str, step_s: float = STEP_S) -> dict[str, Any]:
         cap = storm_cap(free)
         try:
             steps = await adapter.storm_pilot(limit=limit, in_flight=list(range(1, cap + 1)), step_s=step_s,
-                                              cpu_busy=ProcessCpu())
+                                              cpu_busy=ProcessCpu(), stop=pilot_should_stop)
         finally:
             await adapter.revert_leak()
         best = pilot_rate(steps)
         out[node.name] = {"steps": steps, "cap": cap, "limit": limit, "measured_wall": time.time(),
                           "cpu_max_pct": PILOT_CPU_MAX_PCT, "cpu_measure": PILOT_CPU_MEASURE,
+                          "stopped_early": len(steps) < cap, **harness_identity(),
                           **({"max_rate_per_s": best["rate_per_s"], "in_flight": best["in_flight"],
                               "cpu_busy_pct": best["cpu_busy_pct"]} if best else {"max_rate_per_s": None})}
     return out
@@ -96,7 +100,11 @@ def main(argv: list[str] | None = None) -> int:
         for s in r["steps"]:
             print(f"{name}: {s['in_flight']} in flight -> {s['rate_per_s']} logins/s, pilot process CPU {s['cpu_busy_pct']}% of a core, "
                   f"wrong refusals {s['wrong']}, slowest {s['max_s']} s")
-        print(f"{name}: storm maximum {r.get('max_rate_per_s')} logins/s (stored in {path})")
+        if r.get("stopped_early"):
+            print(f"{name}: stopped after {len(r['steps'])} of {r['cap']} steps: the last {PILOT_STOP_AFTER} were at or "
+                  f"over {PILOT_CPU_MAX_PCT:g}% of a core (or had a wrong refusal), and more in flight only costs more")
+        print(f"{name}: storm maximum {r.get('max_rate_per_s')} logins/s on {r['harness_host']} ({r['harness_cpus']} "
+              f"CPUs) (stored in {path})")
     return 0 if all(r.get("max_rate_per_s") for r in result.values()) else 1
 
 

@@ -15,16 +15,17 @@ import pytest
 from pydantic import ValidationError
 
 from catalog.schema import ConnectionLeak, Scenario, load_scenario
-from resilience_tests.adapters.postgresql.leak import LeakMixin, districts_of
+from resilience_tests.adapters.postgresql.leak import SAMPLE_SQL, LeakMixin, districts_of
 from resilience_tests.adapters.postgresql.leak_storm import refusal_kind
 from resilience_tests.analysis.predicates import NOT_APPLICABLE, NOT_MEASURED
 from resilience_tests.analysis.threshold_eval import evaluate
 from resilience_tests.control.faults import connection_leak as leak_mod
 from resilience_tests.control.faults.base import PhaseAbort
 from resilience_tests.control.faults.connection_leak import (CONTROL_FILE, PILOT_FILE, ConnectionLeakFault,
-                                                             culprit_visible, idle_endings, idle_session_timeout_s,
-                                                             journal_index, leak_timeout_s, pilot_rate,
-                                                             pilot_rate_within, refusals, resumed_after_s,
+                                                             culprit_visible, harness_identity, idle_endings,
+                                                             idle_session_timeout_s, journal_index, leak_timeout_s,
+                                                             percentile_ratios, pilot_rate, pilot_rate_within,
+                                                             pilot_should_stop, refusals, resumed_after_s,
                                                              slot_figures, storm_refusals, warehouse_rates)
 from resilience_tests.execution.injectors.connection_leak import (choose_warehouse, confirm_leak, free_after_leak,
                                                                  storm_cap)
@@ -195,6 +196,21 @@ def test_slots_count_samples_above_the_limit_and_the_fewest_free():
     assert slot_figures([], 20) == {}
 
 
+def test_the_waiting_count_takes_those_queued_behind_the_first_waiters(tmp_path):
+    # 2b on 7 Dec 2026: 16 clerks waited, but only 4 directly on a leaked session; the rest queued on
+    # those 4's tuple locks, so "most blocked at once: 4" alone hid three quarters of the wait
+    samples = [{"leak_sessions": 5, "free": 6, "blocked": 4, "waiting": 16},
+               {"leak_sessions": 5, "free": 6, "blocked": 3, "waiting": 9}]
+    figures = slot_figures(samples, 20)
+    assert figures["clerks_blocked_max"] == 4 and figures["clerks_waiting_max"] == 16
+    f = prepared(behaviour(tmp_path, "open_transactions"))
+    out = f._slots([{"leak_sessions": 5, "free": 6, "blocked": 4}])             # a sample without the count
+    assert out["clerks_blocked_max"] == 4 and out["clerks_waiting_max"] is NOT_MEASURED
+    assert "no count of the sessions waiting" in f.ctx.not_measured["clerks_waiting_max"]
+    # one query: both counts from the same waits, pg_blocking_pids read once per waiting session
+    assert SAMPLE_SQL.count("pg_blocking_pids(") == 1 and "'waiting'" in SAMPLE_SQL and "'blocked'" in SAMPLE_SQL
+
+
 def test_the_culprit_must_show_its_role_and_in_2b_block_someone():
     ok = [{"leak": [leak_entry(1, "idle"), {"pid": 2, "role": None, "state": None}], "blocked": 0}]
     assert culprit_visible(ok, "leaky_role", needs_blocker=False) == (True, None)
@@ -211,6 +227,23 @@ def test_the_pilot_keeps_the_fastest_rate_below_80_percent_cpu_with_only_right_r
              {"in_flight": 4, "rate_per_s": 160, "cpu_busy_pct": 50, "wrong": 2}]
     assert pilot_rate(steps)["rate_per_s"] == 110
     assert pilot_rate([{"in_flight": 1, "rate_per_s": 10, "cpu_busy_pct": 95, "wrong": 0}]) is None
+
+
+# the 10 Dec 2026 pilot on e2-u22-3 (its first 6 of 72 steps): only the first stayed under 80% of a core
+PILOT_10_DEC_STEPS = [{"in_flight": n, "rate_per_s": r, "cpu_busy_pct": c, "wrong": 0} for n, r, c in
+                      [(1, 233.66, 51.0), (2, 363.26, 80.7), (3, 402.97, 86.5), (4, 433.94, 90.6), (5, 447.09, 92.4),
+                       (6, 440.86, 93.5)]]
+
+
+def test_the_pilot_stops_after_three_steps_in_a_row_that_cannot_set_the_rate():
+    steps = PILOT_10_DEC_STEPS
+    assert not pilot_should_stop(steps[:1]) and not pilot_should_stop(steps[:3])     # 2 over the limit: go on
+    assert pilot_should_stop(steps[:4])                                              # 3 over: stop after 40 s
+    assert pilot_rate(steps[:4])["rate_per_s"] == 233.66                             # the same answer as all 72
+    noisy = [steps[0], steps[1], {**steps[2], "cpu_busy_pct": 70.0}, steps[3], steps[4]]
+    assert not pilot_should_stop(noisy)              # one reading back under the limit starts the count again
+    wrong = [{**s, "cpu_busy_pct": 40.0, "wrong": 1} for s in steps[:3]]
+    assert pilot_should_stop(wrong)                  # wrong refusals cannot set the rate either
 
 
 # the 8 Dec 2026 pilot on e2-u22-3: the best rate needed 8 attempts in flight
@@ -403,10 +436,24 @@ def test_the_storm_needs_its_pilot(tmp_path):
     f = behaviour(tmp_path, "storm")
     with pytest.raises(PhaseAbort, match="no storm pilot"):
         asyncio.run(f.before_inject())
-    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {"max_rate_per_s": 120,
-                                                                                         "cpu_measure": "process"}}))
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {
+        "max_rate_per_s": 120, "cpu_measure": "process", **harness_identity()}}))
     asyncio.run(f.before_inject())
     assert f._pilot["max_rate_per_s"] == 120
+
+
+@pytest.mark.parametrize("where, message", [
+    ({}, "measured on a host it did not record with unrecorded CPUs"),                   # pilots before 11 Dec 2026
+    ({"harness_host": "another-vm"}, "measured on another-vm"),
+    ({"harness_cpus": -1}, "with -1 CPUs"),
+])
+def test_a_pilot_from_another_host_or_cpu_count_is_refused(tmp_path, where, message):
+    # the most one harness process can send depends on the host's CPU: a pilot from elsewhere does not hold
+    f = behaviour(tmp_path, "storm")
+    pilot = {"max_rate_per_s": 120, "cpu_measure": "process", **(harness_identity() if where else {}), **where}
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": pilot}))
+    with pytest.raises(PhaseAbort, match=message):
+        asyncio.run(f.before_inject())
 
 
 def test_a_pilot_that_measured_the_whole_hosts_cpu_is_refused(tmp_path):
@@ -419,7 +466,7 @@ def test_a_pilot_that_measured_the_whole_hosts_cpu_is_refused(tmp_path):
 
 def storm_ready(tmp_path: Path, pilot: dict[str, Any] = PILOT_8_DEC) -> ConnectionLeakFault:
     f = behaviour(tmp_path, "storm", StormAdapter(), storm_fill_s=0.01, storm_level_s=0.01)
-    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": pilot}))
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {**pilot, **harness_identity()}}))
     asyncio.run(f.before_inject())
     return f
 
@@ -437,7 +484,10 @@ def test_the_storm_levels_are_shares_of_the_pilots_rate_at_the_runs_own_cap(tmp_
     f = storm_ready(tmp_path)
     asyncio.run(f.after_inject({"in_flight_cap": 5, "login": "leaky_role", "application_name": "resilience-leak"}))
     assert f.ctx.facts["storm_max"]["rate_per_s"] == 424.54 and f.ctx.facts["storm_max"]["run_cap"] == 5
-    assert "the pilot's rate with 5 attempts in flight" in f.ctx.disclosures[-2]
+    assert any("the pilot's rate with 5 attempts in flight" in d for d in f.ctx.disclosures)
+    # what 100% means: the harness's most, not the database's limit
+    assert any("not a limit of the database" in d and f"on {harness_identity()['harness_host']}" in d
+               for d in f.ctx.disclosures)
     window = SimpleNamespace(tps=1490.0, p99_ms=10.0)
     f.ctx.open_load_window = lambda: None
     f.ctx.close_load_window = lambda: window
@@ -477,6 +527,31 @@ def test_a_cap_below_every_pilot_step_makes_the_storm_invalid(tmp_path):
                                "steps": [{"in_flight": 3, "rate_per_s": 300.0, "cpu_busy_pct": 40, "wrong": 0}]})
     with pytest.raises(PhaseAbort, match="at most 2 attempts in flight, and the pilot has no usable step"):
         asyncio.run(f.after_inject({"in_flight_cap": 2, "login": "leaky_role", "application_name": "resilience-leak"}))
+
+
+def test_each_storm_level_shows_its_p50_and_p95_against_the_baselines(tmp_path):
+    # 11 Dec 2026: the baseline's p99 was 48.7 ms from a few slow seconds (p50 2.35 ms, p95 5.85 ms), so
+    # "p99 <= 2x" allowed 97 ms; a level that doubled the typical transaction would still pass it
+    base = SimpleNamespace(tps=1490.0, p99_ms=48.7, p50_ms=2.35, p95_ms=5.85, duration_s=600.0)
+    level = SimpleNamespace(tps=1490.0, p99_ms=40.0, p50_ms=4.7, p95_ms=17.55, duration_s=180.0)
+    assert percentile_ratios(level, base) == {"p50_ms": 4.7, "p50_ratio": 2.0, "p95_ms": 17.55, "p95_ratio": 3.0}
+    assert percentile_ratios(SimpleNamespace(p99_ms=1.0), base) == {"p50_ms": None, "p50_ratio": None,
+                                                                  "p95_ms": None, "p95_ratio": None}
+    assert percentile_ratios(level, SimpleNamespace(p50_ms=0.0, p95_ms=None))["p50_ratio"] is None
+    f = behaviour(tmp_path, "storm")
+    f.ctx.baseline = base
+    f._levels = [{"level": 0, "share": 0.25, "rate_target": 10.0, "start_mono_ns": 0, "end_mono_ns": 180 * S,
+                  "load": level}]
+    state = {"started": True, "mode": "storm", "limit": 20, "opened": 20, "storm": {"levels": [
+        {"started_mono_ns": 0, "ended_mono_ns": 180 * S, "rate_target": 10.0, "started": 1800,
+         "refused": {"role_limit": 1800}}]}}
+    m = f._storm([], state)
+    lv = f.ctx.facts["storm_levels"][0]
+    assert (lv["p99_ratio"], lv["p50_ratio"], lv["p95_ratio"]) == (0.8214, 2.0, 3.0)
+    assert m["storm_p99_ratio_max"] == 0.8214                     # the rule, unchanged; p50/p95 are evidence
+    lines = "\n".join(ConnectionLeakFault.summary_lines({"facts": {**f.ctx.facts, "connection_leak": state},
+                                                         "measured": m}))
+    assert "p99 ratio 0.8214 (p50 ratio 2.0, p95 ratio 3.0)" in lines
 
 
 def ev(source: str, kind: str, t_s: float, **data: Any) -> Any:
@@ -570,6 +645,19 @@ def test_2b_judges_the_resume_and_the_other_clerks_against_the_control(tmp_path)
     assert out["other_clerks_rate_vs_control"] == 1.0
     store_control(tmp_path, rate=12.0)                                  # the others lost a sixth of their rate
     assert clerks_fault(tmp_path)._clerks({"warehouse": 4})["other_clerks_rate_vs_control"] == pytest.approx(0.8333, abs=1e-4)
+
+
+def test_2b_shows_how_old_its_control_run_is(tmp_path):
+    # the control is run once: one taken days earlier saw other data (more dead rows, more orders)
+    (tmp_path / CONTROL_FILE).write_text(json.dumps({"shaktidb-standalone": {
+        "rate_per_warehouse": 10.0, "active_warehouses": 4, "rate_tps": 1500.0, "run_id": "NL-N-I02d-x",
+        "recorded_wall": time.time() - 2 * 3600}}))
+    f = clerks_fault(tmp_path)
+    m = f._clerks({"warehouse": 4})
+    assert m["other_clerks_rate_vs_control"] == 1.0 and f.ctx.facts["leak_control_age_h"] == 2.0
+    facts = {**f.ctx.facts, "connection_leak": {"mode": "open_transactions", "warehouse": 4}}
+    lines = "\n".join(ConnectionLeakFault.summary_lines({"facts": facts, "measured": m}))
+    assert "others vs control 1.0 (control NL-N-I02d-x, 2.0 h old)" in lines
 
 
 def test_a_late_resume_fails_and_no_resume_at_all_fails(tmp_path):
@@ -723,6 +811,24 @@ def test_2a_runs_on_its_own_login_and_judges_the_timeout_and_the_customers_conne
     for x in "bcd":                    # the other runs keep leaky_role, which has no idle-session timeout
         other = load_scenario(CATALOG / f"NL-N-I02{x}.yaml")
         assert other.fault.connection_leak.login == "leak" and other.needs_infra == ["leak_login"]
+
+
+def test_2a_holds_the_leaks_whole_life_and_little_more():
+    # the lab's idle-leak login: CONNECTION LIMIT 20, idle_session_timeout 180 s (the operator's)
+    sc = load_scenario(CATALOG / "NL-N-I02a.yaml")
+    leak, hold = sc.fault.connection_leak, float(sc.fault.duration)
+    last_end = (20 - 1) * leak.step_s + 180.0                                    # about 218 s
+    assert last_end + leak.idle_end_late_s + leak_mod.RELOGIN_WATCH_S <= hold    # its end and the re-login fit
+    # the customers' TPS ratio is taken over the whole hold: with 600 s the leak was there for a third of it
+    assert last_end / hold >= 0.7
+
+
+def test_2a_discloses_how_much_of_the_hold_the_leak_covers(tmp_path):
+    f = idle_behaviour(tmp_path)
+    f.ctx.scenario.fault.duration = 300.0
+    asyncio.run(f.after_inject({"login": "idle_leaky_role", "application_name": "resilience-leak"}))
+    assert any("The hold is 300 s" in d and "end at about 218 s" in d and "about 73% of the hold" in d
+               for d in f.ctx.disclosures)
 
 
 def test_2a_fails_on_a_dropped_customer_connection_a_failed_reconnect_or_no_timeout():
@@ -925,6 +1031,25 @@ def test_the_storm_fill_keeps_no_leaked_records_and_the_logins_are_found_by_name
         await leak.stop_leak()
         return await leak.leak_state()
     assert asyncio.run(fill())["leaked"] == []
+
+
+class PilotLeak(IdleLeak):
+    """The pilot against a full limit: every attempt refused at once."""
+
+    async def _attempt(self, endpoint: Any = None) -> tuple[dict[str, Any], Any]:
+        await asyncio.sleep(0.001)
+        return await super()._attempt(endpoint)
+
+
+def test_the_pilot_loop_ends_on_the_step_it_is_told_to():
+    cpu = iter([0.0, 51.0, 0.0, 80.7, 0.0, 86.5, 0.0, 90.6] + [0.0, 99.0] * 70)   # (start, end) of each step
+
+    async def pilot(stop: Any) -> list[dict[str, Any]]:
+        return await PilotLeak(limit=2).storm_pilot(limit=2, in_flight=list(range(1, 73)), step_s=0.01,
+                                                     cpu_busy=lambda: next(cpu), stop=stop)
+    steps = asyncio.run(pilot(pilot_should_stop))
+    assert [s["in_flight"] for s in steps] == [1, 2, 3, 4] and [s["cpu_busy_pct"] for s in steps] == [51.0, 80.7, 86.5, 90.6]
+    assert all(s["wrong"] == 0 and s["attempts"] > 0 for s in steps)
 
 
 class SampleConn:

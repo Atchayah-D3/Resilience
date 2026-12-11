@@ -76,6 +76,7 @@ measure:
   - leaked_end_max_s                # reported
   - leaked_rolled_back
   - clerks_blocked_max              # no clerk may wait on a leaked session
+  - clerks_waiting_max              # reported: with those queued behind them
   - control_rate_recorded           # the per-warehouse rate stored for NL-N-I02b
   - customer_timeouts               # reported
   - leak_sessions_max               # reported
