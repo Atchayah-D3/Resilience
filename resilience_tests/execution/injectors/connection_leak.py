@@ -11,8 +11,8 @@ fault.connection_leak states the rules; the numbers come from the target:
   cap        storm (2c): login attempts in flight at most the free slots left once the leak's
              limit and the probe are counted, minus 2
   processes  storm (2c): one storm process per harness CPU but CORES_KEPT (the workload driver and the
-             harness keep those), never more than the cap: each needs one attempt in flight. The cap is
-             shared between them as evenly as it goes (split_cap)
+             harness keep those), and only as many as can each have IN_FLIGHT_EACH attempts in flight.
+             The cap is shared between them as evenly as it goes (split_cap)
 
   preflight  the service is running, the login is named and limited, no leak session of an earlier
              run is left
@@ -42,6 +42,8 @@ RATE_REACHED = 0.90           # 2c: each level's attempt rate at least this shar
 PROBE_SLOTS = 1               # the new-connection probe holds one slot while it connects
 CAP_MARGIN = 2                # storm in flight at most the free slots minus this
 CORES_KEPT = 1                # harness CPUs the storm leaves to the workload driver and the harness itself
+IN_FLIGHT_EACH = 2            # attempts in flight each storm process gets at least: one it sends at the
+                              # pilot's rate, one spare to catch up when the database answers slower
 
 
 def leak_endpoint(node: Node, login: str) -> Any:
@@ -72,8 +74,11 @@ def harness_cpus() -> int:
 
 def storm_processes(cpus: int, cap: int) -> int:
     """2c: how many storm processes -- one per harness CPU but CORES_KEPT, each on a core of its own (an
-    event loop uses at most one), and never more than the attempts allowed in flight (each needs one)."""
-    return max(1, min(cpus - CORES_KEPT, cap))
+    event loop uses at most one), and only as many as can each have IN_FLIGHT_EACH attempts in flight.
+    On 12 Dec 2026 4 slots were split 2 + 1 + 1: the two processes with one attempt could send only as
+    fast as the database answered, which was slower with the customers running, and the top level
+    reached 79% of its rate."""
+    return max(1, min(cpus - CORES_KEPT, cap // IN_FLIGHT_EACH))
 
 
 def split_cap(cap: int, processes: int) -> list[int]:

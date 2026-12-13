@@ -854,6 +854,11 @@ class ConnectionLeakSupport:
         connect_s, sqlstate, error, refusal} (no key named `kind`: the result is recorded as an event's data)."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
+    def leak_client_versions(self) -> dict[str, str]:
+        """The harness-side software a storm login runs through (versions): a pilot measured with other
+        versions may no longer hold. Default: none known."""
+        return {}
+
     async def storm_pilot(self, *, limit: int, steps: Sequence[tuple[int, int]], step_s: float,
                           stop: Any = None) -> list[dict[str, Any]]:
         """Pilot of the storm: fill the limit, then for each (processes, in flight per process) step that

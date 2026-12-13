@@ -116,7 +116,8 @@ class LeakEngine(OutageAdapter):
             kind, seconds = Leak.refusal
             last.update(due=due, started=started, skipped=due - started, attempts=started, refused={kind: started},
                         max_s=seconds, proc_cpu_pct_mean=Leak.storm_cpu, proc_cpu_pct_max=Leak.storm_cpu,
-                        loop_lag_max_s=0.002, processes=len(Leak.caps))
+                        loop_lag_max_s=0.002, processes=len(Leak.caps),
+                        proc_cpu_pct_each=[Leak.storm_cpu] * len(Leak.caps))
         if rate_per_s > 0:
             Leak.levels.append({"level": level, "rate_target": rate_per_s, "started_mono_ns": now, "ended_mono_ns": None,
                                 "due": 0, "skipped": 0, "attempts": 0, "refused": {}, "opened": 0, "errors": 0,
@@ -207,7 +208,7 @@ def leak_env(env, monkeypatch):
     monkeypatch.setattr(behaviour_mod.LeakSampler, "interval_s", 0.2)
     monkeypatch.setattr(behaviour_mod.ProbeSampler, "interval_s", 0.2)
     monkeypatch.setattr(behaviour_mod, "PROBE_BASELINE_MIN", 5)
-    for mod in (driver_mod, behaviour_mod):              # a 4-CPU harness host, as e2-u22-3's: 3 storm processes
+    for mod in (driver_mod, behaviour_mod):              # a 4-CPU harness host, as e2-u22-3's: 2 storm processes
         monkeypatch.setattr(mod, "harness_cpus", lambda: 4)
     monkeypatch.setattr(orch, "resolve", lambda fault, prof: OsSshConnectionLeakDriver(prof, fault.type))
     monkeypatch.setattr(killswitch, "resolve_by_name",
@@ -310,10 +311,13 @@ def test_a_superuser_leak_login_makes_the_run_invalid_at_init(leak_env):
 
 def storm(leak_env) -> dict[str, Any]:
     (leak_env.driver_host.run_dir and open(f"{leak_env.driver_host.run_dir}/{behaviour_mod.PILOT_FILE}", "w")).write(
-        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 3, "cpu_busy_pct": 50,
-                                             "cpu_measure": "process", **behaviour_mod.harness_identity(), "steps": [
-            {"processes": 1, "per_process": 1, "in_flight": 1, "rate_per_s": 15.0, "cpu_busy_pct": 40, "wrong": 0},
-            {"processes": 3, "per_process": 1, "in_flight": 3, "rate_per_s": 40.0, "cpu_busy_pct": 50, "wrong": 0}]}}))
+        json.dumps({leak_env.nodes[0].name: {"max_rate_per_s": 40.0, "in_flight": 2, "cpu_busy_pct": 50,
+                                             "cpu_measure": "process", **behaviour_mod.pilot_identity(Leak.settings, {}),
+                                             "steps": [
+            {"processes": 1, "per_process": 1, "in_flight": 1, "rate_per_s": 15.0, "cpu_busy_pct": 40,
+             "cpu_each_pct": [40.0], "wrong": 0},
+            {"processes": 2, "per_process": 1, "in_flight": 2, "rate_per_s": 40.0, "cpu_busy_pct": 50,
+             "cpu_each_pct": [50.0, 50.0], "wrong": 0}]}}))
     return run(leak_env, short("NL-N-I02c", storm_fill_s=1.0, storm_level_s=2.0))
 
 
@@ -324,7 +328,8 @@ def test_2c_every_level_runs_with_its_own_window_and_the_run_passes(leak_env):
     assert m["fault_confirmed"] is True and isinstance(m["storm_tps_ratio_min"], float)
     levels = results["facts"]["storm_levels"]
     assert [lv["rate_target"] for lv in levels] == [10.0, 20.0, 40.0]
-    assert Leak.caps == [2, 1, 1] and results["facts"]["storm_max"]["processes"] == 3    # 4 CPUs, 4 in flight
+    assert Leak.caps == [2, 2] and results["facts"]["storm_max"]["processes"] == 2       # 4 CPUs, 4 in flight
+    assert results["facts"]["storm_login_cost"]["ratio"] >= 0.75                        # the pilot still holds
     assert not [e for e in ledger_for(leak_env).outstanding() if e.run_id == results["run_id"]]
 
 

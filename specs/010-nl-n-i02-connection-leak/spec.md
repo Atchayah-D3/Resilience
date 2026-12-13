@@ -283,7 +283,11 @@ views while it ran.
   below 80%, against the leaker at its limit, and stores it per environment. (Since 11 Dec 2026: with
   the run's own storm processes, one per harness CPU but one and never more than the attempts allowed
   in flight, each under 80% of its core; a level where the workload driver's loop runs 0.1 s late is
-  invalid, NEEDS SIGN-OFF.)
+  invalid, NEEDS SIGN-OFF. Since 13 Dec 2026: only as many processes as can each have 2 attempts in
+  flight, 100% their pilot rate with 1 each; the pilot runs once per harness machine on a quiet
+  database and is reused while its identity -- harness, CPUs, CPU model, login software, server version,
+  password method -- is the same; a run whose logins cost the harness over 25% less CPU than the
+  pilot's is invalid, NEEDS SIGN-OFF.)
 - **FR-015**: Per level, the harness records the customers' TPS and p99 and the target's CPU time
   per 1,000 refused attempts.
 

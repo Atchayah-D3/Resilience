@@ -5,8 +5,13 @@ the real run the harness is never the limit. The storm's levels are shares of th
 
     python -m resilience_tests.control.leak_pilot --env e2-u22-3
 
-Run it with the common workload running, as 2c will (its catalog entry says so): then the free slots,
-the target's load and the harness host's other work are what the run will see.
+Run it once per harness machine, with NO workload running: it measures the harness (how fast its storm
+processes can log in), not the database on that day. Measured during a slow day's workload it would set a
+weaker storm exactly when the database is weaker. 2c reuses it while everything its rate depends on stays
+the same (pilot_identity: harness host, CPUs, CPU model, Python, driver, TLS library, server version,
+password method) and checks in every run that its storm logins do not cost the harness clearly less CPU
+than the pilot's; the run's processes keep a spare attempt in flight each, so a database that answers
+slower under the customers' load is still sent the rate.
 
 Fills the leak login's limit, then measures for --step-s each: 1, 2, ... storm processes with one
 attempt in flight each, then all of them with 2, 3, ... each while the cap allows (the free slots
@@ -34,7 +39,7 @@ from typing import Any
 
 from resilience_tests.adapters.base import adapter_for
 from resilience_tests.control.faults.connection_leak import (PILOT_CPU_MAX_PCT, PILOT_CPU_MEASURE, PILOT_FILE,
-                                                             PILOT_STOP_AFTER, harness_identity, pilot_rate,
+                                                             PILOT_STOP_AFTER, pilot_identity, pilot_rate,
                                                              pilot_should_stop, pilot_steps, read_json)
 from resilience_tests.control.profile import load_profile
 from resilience_tests.execution.injectors.connection_leak import (as_int, free_after_leak, harness_cpus, storm_cap,
@@ -59,6 +64,8 @@ async def run_pilot(env: str, step_s: float = STEP_S) -> dict[str, Any]:
         if limit is None or limit < 1:
             raise SystemExit(f"{node.name}: the leak login has no connection limit")
         free = free_after_leak(await adapter.leak_slots(), limit)
+        if settings.get("max_connections") and free < 0.5 * int(settings["max_connections"]):
+            print(f"{node.name}: only {free} slots free: is a workload running? The pilot should measure a quiet database")
         if free < FREE_SLOTS_MIN:
             raise SystemExit(f"{node.name}: only {free} slots would be free with the leak full (at least "
                              f"{FREE_SLOTS_MIN} needed)")
@@ -73,7 +80,7 @@ async def run_pilot(env: str, step_s: float = STEP_S) -> dict[str, Any]:
         out[node.name] = {"steps": steps, "cap": cap, "limit": limit, "storm_processes": processes,
                           "planned_steps": len(plan), "measured_wall": time.time(), "cpu_max_pct": PILOT_CPU_MAX_PCT,
                           "cpu_measure": PILOT_CPU_MEASURE, "stopped_early": len(steps) < len(plan),
-                          **harness_identity(),
+                          **pilot_identity(settings, adapter.leak_client_versions()),
                           **({"max_rate_per_s": best["rate_per_s"], "in_flight": best["in_flight"],
                               "processes": best["processes"], "per_process": best["per_process"],
                               "cpu_busy_pct": best["cpu_busy_pct"]} if best else {"max_rate_per_s": None})}

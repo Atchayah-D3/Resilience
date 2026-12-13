@@ -37,6 +37,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import platform
+import ssl
 import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -68,7 +70,7 @@ SERVER_GONE_PAUSE_S = 0.2
 
 SERVER_SETTINGS = ("max_connections", "superuser_reserved_connections", "reserved_connections",
                    "idle_in_transaction_session_timeout", "idle_session_timeout", "log_lock_waits",
-                   "deadlock_timeout")
+                   "deadlock_timeout", "server_version", "password_encryption")
 ROLE_SETTINGS = ("idle_in_transaction_session_timeout", "idle_session_timeout", "statement_timeout", "lock_timeout")
 ROLE_SQL = ("SELECT r.rolcanlogin, r.rolconnlimit, r.rolsuper, "
             "coalesce((SELECT array_agg(c ORDER BY s.setdatabase) FROM pg_db_role_setting s, unnest(s.setconfig) c "
@@ -161,6 +163,12 @@ class LeakMixin(ConnectionLeakSupport, PostgreSQLCore):
 
     def idle_session_timeout_log_patterns(self) -> tuple[str, ...]:
         return (IDLE_SESSION_TIMEOUT_TEXT,)
+
+    def leak_client_versions(self) -> dict[str, str]:
+        """What a storm login costs the harness depends on these: the Python, the database driver and
+        the TLS/crypto library doing the client side of the password check."""
+        return {"python": platform.python_version(), "driver": f"asyncpg {asyncpg.__version__}",
+                "openssl": ssl.OPENSSL_VERSION}
 
     # --- reading -------------------------------------------------------------------------------
 

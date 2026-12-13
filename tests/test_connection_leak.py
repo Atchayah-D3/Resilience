@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,8 @@ from resilience_tests.analysis.threshold_eval import evaluate
 from resilience_tests.control.faults import connection_leak as leak_mod
 from resilience_tests.control.faults.base import PhaseAbort
 from resilience_tests.control.faults.connection_leak import (CONTROL_FILE, PILOT_FILE, ConnectionLeakFault,
-                                                             culprit_visible, harness_identity, idle_endings,
+                                                             culprit_visible, idle_endings, pilot_identity,
+                                                             pilot_ms_per_login, run_ms_per_login,
                                                              idle_session_timeout_s, journal_index, leak_timeout_s,
                                                              percentile_ratios, pilot_rate, pilot_rate_within,
                                                              pilot_should_stop, pilot_steps, refusals,
@@ -250,10 +252,12 @@ def test_the_pilot_stops_after_three_steps_in_a_row_that_cannot_set_the_rate():
 
 def test_the_storm_has_one_process_per_harness_cpu_but_one_and_shares_the_cap():
     # e2-u22-3: 4 CPUs on the harness VM, 6 slots free once the leak is full: 4 attempts in flight
-    assert storm_processes(4, 4) == 3 and split_cap(4, 3) == [2, 1, 1]
-    assert storm_processes(4, 2) == 2 and split_cap(2, 2) == [1, 1]          # each process needs an attempt
-    assert storm_processes(8, 4) == 4 and storm_processes(1, 4) == 1 and storm_processes(2, 72) == 1
-    assert sum(split_cap(72, 3)) == 72 and split_cap(72, 3) == [24, 24, 24]
+    # each process gets 2 in flight: one at the pilot's rate, one spare (12 Dec 2026: 2 + 1 + 1 reached 79%)
+    assert storm_processes(4, 4) == 2 and split_cap(4, 2) == [2, 2]
+    assert storm_processes(4, 6) == 3 and split_cap(6, 3) == [2, 2, 2]
+    assert storm_processes(4, 2) == 1 and storm_processes(4, 1) == 1 and split_cap(1, 1) == [1]
+    assert storm_processes(8, 4) == 2 and storm_processes(1, 4) == 1 and storm_processes(2, 72) == 1
+    assert storm_processes(4, 72) == 3 and split_cap(72, 3) == [24, 24, 24]        # the quiet pilot
 
 
 def test_the_pilot_measures_each_process_count_then_more_in_flight_each():
@@ -385,6 +389,17 @@ class Adapter:
     async def leak_leftovers(self) -> dict[str, Any]:
         return {"sessions": 0}
 
+    def leak_client_versions(self) -> dict[str, str]:
+        return dict(CLIENT)
+
+
+CLIENT = {"python": "3.11.9", "driver": "asyncpg 0.30.0", "openssl": "OpenSSL 3.0.13"}
+
+
+def identity(**changed: Any) -> dict[str, Any]:
+    """The pilot identity this test target has (SETTINGS, CLIENT), with `changed` keys replaced."""
+    return {**pilot_identity(SETTINGS, CLIENT), **changed}
+
 
 def ctx(tmp_path: Path, mode: str = "idle", adapter: Adapter | None = None, **plan: Any) -> Any:
     leak = ConnectionLeak(mode=mode, **plan)
@@ -468,23 +483,28 @@ def test_the_storm_needs_its_pilot(tmp_path):
     with pytest.raises(PhaseAbort, match="no storm pilot"):
         asyncio.run(f.before_inject())
     (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {
-        "max_rate_per_s": 120, "cpu_measure": "process", **harness_identity()}}))
+        "max_rate_per_s": 120, "cpu_measure": "process", **identity()}}))
     asyncio.run(f.before_inject())
     assert f._pilot["max_rate_per_s"] == 120
 
 
-@pytest.mark.parametrize("where, message", [
-    ({}, "measured on a host it did not record with unrecorded CPUs"),                   # pilots before 11 Dec 2026
-    ({"harness_host": "another-vm"}, "measured on another-vm"),
-    ({"harness_cpus": -1}, "with -1 CPUs"),
+@pytest.mark.parametrize("changed, message", [
+    ({"pilot_version": None}, "pilot_version None then, 2 now"),                       # a pilot from before 13 Dec 2026
+    ({"harness_host": "another-vm"}, "harness_host 'another-vm' then"),
+    ({"harness_cpus": -1}, "harness_cpus -1 then"),
+    ({"cpu_model": "another CPU"}, "cpu_model 'another CPU' then"),                   # the VM moved to other hardware
+    ({"python": "3.10.0"}, "python '3.10.0' then, '3.11.9' now"),                     # the harness's login software
+    ({"openssl": "OpenSSL 1.1.1"}, "openssl 'OpenSSL 1.1.1' then"),
+    ({"server_version": "17.10"}, "server_version '17.10' then"),                     # the server's side of a login
+    ({"password_encryption": "md5"}, "password_encryption 'md5' then"),
 ])
-def test_a_pilot_from_another_host_or_cpu_count_is_refused(tmp_path, where, message):
-    # the most one harness process can send depends on the host's CPU: a pilot from elsewhere does not hold
+def test_a_pilot_measured_with_anything_its_rate_depends_on_different_is_refused(tmp_path, changed, message):
     f = behaviour(tmp_path, "storm")
-    pilot = {"max_rate_per_s": 120, "cpu_measure": "process", **(harness_identity() if where else {}), **where}
+    pilot = {"max_rate_per_s": 120, "cpu_measure": "process", **identity(**changed)}
     (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": pilot}))
-    with pytest.raises(PhaseAbort, match=message):
+    with pytest.raises(PhaseAbort, match=re.escape(message)):
         asyncio.run(f.before_inject())
+    assert list(f.ctx.facts["leak_pilot_changed"]) == list(changed)
 
 
 def test_a_pilot_that_measured_the_whole_hosts_cpu_is_refused(tmp_path):
@@ -497,7 +517,7 @@ def test_a_pilot_that_measured_the_whole_hosts_cpu_is_refused(tmp_path):
 
 def storm_ready(tmp_path: Path, pilot: dict[str, Any] = PILOT_8_DEC) -> ConnectionLeakFault:
     f = behaviour(tmp_path, "storm", StormAdapter(), storm_fill_s=0.01, storm_level_s=0.01)
-    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {**pilot, **harness_identity()}}))
+    (f.ctx.run_dir.parent / PILOT_FILE).write_text(json.dumps({"shaktidb-standalone": {**pilot, **identity()}}))
     asyncio.run(f.before_inject())
     return f
 
@@ -514,10 +534,11 @@ class StormAdapter(Adapter):
 def test_the_storm_levels_are_shares_of_the_pilots_rate_at_the_runs_own_cap(tmp_path):
     f = storm_ready(tmp_path)
     asyncio.run(f.after_inject({"in_flight_cap": 5, "login": "leaky_role", "application_name": "resilience-leak"}))
-    assert f.ctx.facts["storm_max"]["rate_per_s"] == 424.54 and f.ctx.facts["storm_max"]["run_cap"] == 5
-    assert any("the pilot's rate with 5 attempts in flight" in d for d in f.ctx.disclosures)
+    # one process with 5 in flight: the pilot's step with 4 (one spare), never 5 or the pilot's best 8
+    assert f.ctx.facts["storm_max"]["rate_per_s"] == 401.43 and f.ctx.facts["storm_max"]["run_cap"] == 5
+    assert any("the pilot's rate with 4 attempts in flight" in d for d in f.ctx.disclosures)
     # what 100% means: the harness's most, not the database's limit
-    assert any("not a limit of the database" in d and f"on {harness_identity()['harness_host']}" in d
+    assert any("not a limit of the database" in d and f"on {identity()['harness_host']}" in d
                for d in f.ctx.disclosures)
     window = SimpleNamespace(tps=1490.0, p99_ms=10.0)
     f.ctx.open_load_window = lambda: None
@@ -530,8 +551,8 @@ def test_the_storm_levels_are_shares_of_the_pilots_rate_at_the_runs_own_cap(tmp_
         return None, True
     f.ctx.revert_fault = revert_fault
     asyncio.run(f.hold_and_release())
-    # 25%, 50%, 100% of 424.54 (5 in flight), never of the pilot's 459.53 (8 in flight); then 0
-    assert f.ctx.adapter.rates == [106.135, 212.27, 424.54, 0.0]
+    # 25%, 50%, 100% of 401.43 (4 in flight), never of the pilot's 459.53 (8 in flight); then 0
+    assert f.ctx.adapter.rates == [round(share * 401.43, 3) for share in (0.25, 0.5, 1.0)] + [0.0]
 
 
 def busy_levels(f: ConnectionLeakFault, *cpu: Any) -> None:
@@ -561,21 +582,50 @@ def test_a_cap_below_every_pilot_step_makes_the_storm_invalid(tmp_path):
         asyncio.run(f.after_inject({"in_flight_cap": 2, "login": "leaky_role", "application_name": "resilience-leak"}))
 
 
-STORM_3 = {"in_flight_cap": 4, "storm_caps": [2, 1, 1], "storm_pids": [11, 12, 13], "harness_cpus": 4,
+STORM_2 = {"in_flight_cap": 4, "storm_caps": [2, 2], "storm_pids": [11, 12], "harness_cpus": 4,
            "login": "leaky_role", "application_name": "resilience-leak"}
 
 
-def test_the_storm_runs_its_processes_at_the_pilots_rate_for_as_many(tmp_path):
+def test_the_storm_runs_its_processes_at_the_pilots_rate_for_as_many_with_one_spare_each(tmp_path):
     f = storm_ready(tmp_path, PILOT_3)
-    asyncio.run(f.after_inject(STORM_3))
+    asyncio.run(f.after_inject(STORM_2))
     m = f.ctx.facts["storm_max"]
-    assert (m["rate_per_s"], m["processes"], m["per_process"], m["caps"]) == (690.0, 3, 1, [2, 1, 1])
-    assert any("made by 3 harness processes of their own (one per harness CPU but 1: 4 CPUs; at most [2, 1, 1]" in d
+    # 2 in flight each, but the pilot's step with 1 each: the second is the spare
+    assert (m["rate_per_s"], m["processes"], m["per_process"], m["caps"]) == (466.0, 2, 1, [2, 2])
+    assert m["pilot_ms_per_login"] == round(53.0 / 100 / 233.0 * 1000, 3)
+    assert any("made by 2 harness processes of their own (one per harness CPU but 1, as many as can each have a spare "
+               "attempt in flight: 4 CPUs; at most [2, 2] in flight each, 1 at the pilot's rate" in d
                for d in f.ctx.disclosures)
-    assert any("The storm's 100% is the most 3 harness processes could send" in d for d in f.ctx.disclosures)
-    f = storm_ready(tmp_path, PILOT_8_DEC)              # a one-process pilot cannot set a three-process storm
-    with pytest.raises(PhaseAbort, match="no usable step with 3 process"):
-        asyncio.run(f.after_inject(STORM_3))
+    assert any("The storm's 100% is the most 2 harness processes could send" in d for d in f.ctx.disclosures)
+    f = storm_ready(tmp_path, PILOT_8_DEC)              # a one-process pilot cannot set a two-process storm
+    with pytest.raises(PhaseAbort, match="no usable step with 2 process"):
+        asyncio.run(f.after_inject(STORM_2))
+
+
+def test_the_cpu_per_login_of_the_pilot_and_of_a_run():
+    # 12 Dec 2026 pilot: 3 processes x 1 at 674.35/s, each about 50% of a core: 2.23 ms of CPU per login
+    step = {"processes": 3, "per_process": 1, "rate_per_s": 674.35, "cpu_each_pct": [50.2, 49.9, 50.4]}
+    assert pilot_ms_per_login(step) == 2.232
+    assert pilot_ms_per_login({"processes": 1, "rate_per_s": 233.74, "cpu_busy_pct": 50.7}) == 2.169
+    # its run, top level: 3 processes at 63.5, 44.5 and 44.5% for 180 s, 95,887 logins: 2.86 ms each
+    assert run_ms_per_login([63.5, 44.5, 44.5], 180.0, 95887) == 2.863
+    assert run_ms_per_login([63.5, None], 180.0, 100) is None and run_ms_per_login([], 180.0, 100) is None
+
+
+def test_storm_logins_much_cheaper_than_the_pilots_make_the_run_invalid(tmp_path):
+    # the harness got faster since the pilot (new software, other hardware, quieter neighbours): the saved
+    # pilot understates what it can send, the storm was weaker than its 100% -- an easier pass, unless caught
+    f = behaviour(tmp_path, "storm")
+    storm_table(f, storm_cpu_ms_per_login=2.9)
+    f._storm_max = {"processes": 3, "pilot_ms_per_login": 2.234}
+    assert f.run_invalid({"fault_confirmed": True}) is None                   # costlier: the 90% rule's job
+    assert f.ctx.facts["storm_login_cost"] == {"pilot_ms": 2.234, "run_ms": 2.9, "ratio": 1.298}
+    storm_table(f, storm_cpu_ms_per_login=1.6)
+    f._storm_max = {"processes": 3, "pilot_ms_per_login": 2.234}
+    assert "the harness can now send more than the pilot measured" in (f.run_invalid({"fault_confirmed": True}) or "")
+    storm_table(f, storm_cpu_ms_per_login=None)
+    f._storm_max = {"processes": 3, "pilot_ms_per_login": 2.234}
+    assert "could not be worked out" in (f.run_invalid({"fault_confirmed": True}) or "")
 
 
 def storm_table(f: ConnectionLeakFault, **over: Any) -> None:
