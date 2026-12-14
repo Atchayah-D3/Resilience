@@ -34,6 +34,7 @@ class Capability(str, Enum):
     CONTENDED_TABLE = "contended_table"
     ANALYTICS_SESSIONS = "analytics_sessions"
     CONNECTION_LEAK = "connection_leak"
+    LOGICAL_BACKUP = "logical_backup"
 
 
 class TransactionOutcome(str, Enum):
@@ -866,6 +867,41 @@ class ConnectionLeakSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
 
+class BackupSupport:
+    """NL-N-I06b, a full logical backup at peak (fault type logical_backup): the engine's dump tool
+    run on the target as the cluster's OS user, every connection tagged so the run and the kill
+    switch find exactly them, and read back afterwards. An engine declares Capability.LOGICAL_BACKUP
+    only when it implements all of it; the defaults refuse."""
+
+    def backup_dump_command(self, dump_dir: str, jobs: int) -> str:
+        """The shell command (for RemoteHost.run) that dumps the database into `dump_dir` (created
+        by the tool, must not exist) with `jobs` parallel jobs, tagged."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a logical backup")
+
+    async def backup_read_back(self, dump_dir: str, timeout_s: float) -> dict[str, Any]:
+        """Read the dump in `dump_dir` back on the target, restoring nothing: {bytes (its size, None if
+        unreadable), listing_exit, tables_with_data (schema-qualified tables whose DATA it holds),
+        read_back_exit (the WHOLE dump read), read_back_errors, read_back_s}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a logical backup")
+
+    async def backup_sessions(self) -> list[dict[str, Any]]:
+        """The dump's tagged sessions on the server now: [{pid, state, backend_type}]."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a logical backup")
+
+    async def end_backup_sessions(self) -> int:
+        """End every tagged session (as the cluster's superuser: the dump runs as one); how many."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a logical backup")
+
+    async def database_bytes(self) -> int:
+        """The size of the harness database."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a logical backup")
+
+    async def table_vacuum_state(self) -> list[dict[str, Any]]:
+        """Read only, per user table: {table, dead, trigger (the dead rows at which autovacuum vacuums
+        it), vacuuming (now), since_vacuum_s (None: never), autovacuum_count, vacuum_count}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot read its tables' vacuum state")
+
+
 class ConfigurationSupport:
     """Cluster-level settings a scenario runs under (catalog server_settings): recorded,
     written to the server's configuration file, applied by a restart, verified -- and restored
@@ -900,7 +936,7 @@ class ServerSettingsRefused(RuntimeError):
 
 
 class BaseDatabaseAdapter(CoreAdapter, SessionFaultSupport, OperationSupport, CorruptionSupport, TpccSupport,
-                          AnalyticsSupport, ConnectionLeakSupport, ConfigurationSupport):
+                          AnalyticsSupport, ConnectionLeakSupport, BackupSupport, ConfigurationSupport):
     """Per-engine implementation: the core plus every fault-support interface, which is what
     the harness types against. Registered by engine name; selected by the env profile. An
     engine overrides what it supports; everything else keeps the interfaces' defaults, which

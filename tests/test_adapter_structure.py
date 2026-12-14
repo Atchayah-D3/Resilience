@@ -78,10 +78,10 @@ def test_a_mixin_uses_only_what_it_declares_or_the_core_protocol_names(mixin, gr
 
 def test_the_core_provides_everything_the_protocol_promises():
     adapter = PostgreSQLAdapter(NODE)
-    assert _protocol_members() == {"node", "_connect", "_psql_as_os_user"}
+    assert _protocol_members() == {"node", "_connect", "_psql_as_os_user", "_as_os_user"}
     for name in _protocol_members():
         assert hasattr(adapter, name), f"PostgreSQLAdapter no longer provides {name} (host.py)"
-    for name in ("_connect", "_psql_as_os_user"):
+    for name in ("_connect", "_psql_as_os_user", "_as_os_user"):
         assert name in vars(PostgreSQLAdapter), f"{name} must stay in the core class (adapter.py)"
 
 

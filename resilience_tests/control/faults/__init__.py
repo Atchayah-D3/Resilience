@@ -2,6 +2,7 @@
 
 from resilience_tests.control.faults import (  # noqa: F401  (registers behaviours)
     analytics,
+    backup,
     connection_exhaustion,
     connection_leak,
     corruption,

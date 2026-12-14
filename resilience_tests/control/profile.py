@@ -94,6 +94,11 @@ class Node(_Model):
     # role the operator created with a CONNECTION LIMIT. Its password comes from ~/.pgpass. Required
     # when the profile lists the infrastructure feature `leak_login`.
     leak: DbEndpoint | None = None
+    # Where a logical backup is written on the target (NL-N-I06b, fault type logical_backup): a
+    # directory the operator created and gave to the cluster's OS user. Each run writes its own
+    # `resilience-backup-<run id>` inside it and removes it. Required when the profile lists the
+    # infrastructure feature `backup_scratch_dir`.
+    backup_dir: str | None = None
 
 
 class DriverHost(_Model):
@@ -249,6 +254,8 @@ class EnvProfile(_Model):
             raise ValueError("infra analytics_login needs every node's `analytics` endpoint (the report login)")
         if "leak_login" in self.infra and any(n.leak is None for n in self.nodes):
             raise ValueError("infra leak_login needs every node's `leak` endpoint (the leaking module's login)")
+        if "backup_scratch_dir" in self.infra and any(not (n.backup_dir or "").startswith("/") for n in self.nodes):
+            raise ValueError("infra backup_scratch_dir needs every node's `backup_dir` (an absolute path on the target)")
         return self
 
     def node(self, name: str) -> Node:

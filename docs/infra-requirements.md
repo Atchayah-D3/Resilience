@@ -283,3 +283,9 @@ undo them. Each one changes "normal", so a calibration taken before it no longer
 
 The capacity on record (rate 60% of it, about 1,997 TPS) was measured at `max_wal_size` 1GB; to be
 measured again at 8GB, followed by a new calibration.
+
+**Directories for scenarios** (not server settings; they do not change "normal"):
+
+| Date | Path | For | Created with | Undo |
+|---|---|---|---|---|
+| (to do) | `/var/lib/resilience/backup-scratch`, owned by `postgres` | NL-N-I06b: each run writes its `pg_dump` there (`resilience-backup-*`) and removes it; the profile's `node.backup_dir` (infrastructure feature `backup_scratch_dir`). On the root filesystem, shared with the database: the run's disk guard needs 1.5 × 0.5 × the database's size free (about 25–30 GB at 33–40 GB of data) | `sudo /usr/bin/mkdir /var/lib/resilience/backup-scratch` then `sudo /usr/bin/chown postgres:postgres /var/lib/resilience/backup-scratch` | `sudo /usr/bin/rmdir /var/lib/resilience/backup-scratch` (empty after every run) |

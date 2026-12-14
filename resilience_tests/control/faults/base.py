@@ -139,6 +139,12 @@ class FaultBehaviour:
         recover from it."""
         return False
 
+    async def before_validate(self) -> None:
+        """Validate, first: observations that must be made before any of validate's own checks
+        (lost-commit, TPC-C and integrity checks), whose long queries would disturb them -- e.g.
+        whether the engine cleans up after the fault (NL-N-I06b). Bounded by the validate phase
+        (see phase_extension_s)."""
+
     def measure_client_impact(self, m: dict[str, Any]) -> None:
         """Measures read from the client-visible disturbance already in `m`."""
 

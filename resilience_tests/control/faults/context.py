@@ -157,6 +157,11 @@ class RunContext:
         assert self._run.injector is not None
         self._run.injector.aim_at(target)
 
+    async def fault_progress(self) -> dict[str, Any]:
+        """A fault that runs a job on the target (FaultInjector.progress): its state now."""
+        assert self._run.injector is not None
+        return await self._run.injector.progress(self._run.node)
+
     async def revert_fault(self) -> tuple[LedgerEntry, dict[str, Any]]:
         """Undo this run's injection now (its ledger entry stays outstanding until
         `mark_fault_reverted`). Returns (ledger entry, the driver's revert detail)."""

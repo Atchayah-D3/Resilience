@@ -51,6 +51,8 @@ Capability = Literal[
                                     # on the TPC-C tables next to the workload (fault.analytics_load)
     "connection_leak",              # sessions of a separate login with a connection limit leak
                                     # connections or open transactions (fault.connection_leak)
+    "logical_backup",               # a full logical backup of the database runs on the target, tagged,
+                                    # read back afterwards (fault.logical_backup, NL-N-I06b)
 ]
 
 # Infrastructure a scenario cannot be run to specification without (docs/infra-requirements.md).
@@ -63,6 +65,9 @@ InfraFeature = Literal[
                                     # temp_file_limit, statement_timeout); the node names it
     "leak_login",                   # a login playing a leaking application module, created by the
                                     # operator with CONNECTION LIMIT (NL-N-I02); the node names it
+    "backup_scratch_dir",           # a directory on the target, owned by the cluster's OS user, where a
+                                    # logical backup may be written and removed (NL-N-I06b); the node
+                                    # names it (node.backup_dir)
 ]
 
 # Framework §9 -- the 21 categories.
@@ -87,7 +92,7 @@ FaultType = Literal[
     "process_kill", "service_restart", "config_reload", "connection_exhaustion", "idle_in_transaction", "resource_limit", "resource_stress", "network_delay", "network_loss",
     "network_rate", "network_partition", "proxy_fault", "storage_write_loss", "storage_latency",
     "filesystem_full", "host_power_loss", "clock_skew", "data_corruption", "counter_preseed",
-    "lock_pileup", "analytics_load", "connection_leak",
+    "lock_pileup", "analytics_load", "connection_leak", "logical_backup",
 ]
 # Env-profile section that resolves each fault type to a driver (Arch §3.1: power_control,
 # noisy_neighbour, storage_fault; the OS/SSH driver serves the rest, Arch §5).
@@ -451,6 +456,26 @@ class ConnectionLeak(_Model):
         return self.storm_fill_s + self.storm_level_s * len(self.storm_levels)
 
 
+class LogicalBackup(_Model):
+    """A full logical backup at peak (fault type logical_backup, NL-N-I06b): the engine's dump tool
+    runs on the target with `jobs` parallel jobs, every connection tagged, writing to a directory
+    of its own under the node's backup_dir; fault.duration is its cap (at the cap it is stopped
+    and the run fails). Every number is NEEDS SIGN-OFF (docs/r5-internal-scenarios-plan.md 6.4).
+
+    `expected_dump_fraction`: the dump's expected size as a share of the database's (the guard's
+    estimate until a pilot measures it; each run records the real size). `disk_guard_factor`: the
+    free space required before the fault, as a multiple of that estimate. `cleanup_wait_s`: how
+    long after the dump autovacuum has to clean the tables that went past their trigger.
+    `disk_read_ratio_min`: disk reads in the dump's first minute against the baseline's, for the
+    fault to count as confirmed."""
+
+    jobs: int = Field(default=4, ge=1, le=16)
+    expected_dump_fraction: float = Field(default=0.5, gt=0, le=2.0)
+    disk_guard_factor: float = Field(default=1.5, ge=1.0)
+    cleanup_wait_s: float = Field(default=900.0, gt=0)
+    disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
+
+
 class Fault(_Model):
     type: FaultType
     # The env-profile section that serves this fault type (os_ssh, power_control, ...); the
@@ -464,6 +489,7 @@ class Fault(_Model):
     lock_pileup: LockPileup | None = None
     analytics_load: AnalyticsLoad | None = None
     connection_leak: ConnectionLeak | None = None
+    logical_backup: LogicalBackup | None = None
 
     @model_validator(mode="after")
     def _driver_section(self) -> Fault:
@@ -494,6 +520,10 @@ class Fault(_Model):
             if leak.mode == "storm" and abs(float(self.duration) - leak.storm_duration_s()) > 1e-6:
                 raise ValueError(f"connection_leak storm: fault.duration must be storm_fill_s + storm_level_s x levels "
                                  f"= {leak.storm_duration_s():g} s")
+        if (self.logical_backup is not None) != (self.type == "logical_backup"):
+            raise ValueError("fault.logical_backup is required for, and only defined for, logical_backup")
+        if self.logical_backup is not None and self.duration == "permanent":
+            raise ValueError("logical_backup runs until the dump ends, capped by fault.duration: it must be seconds")
         return self
 
 

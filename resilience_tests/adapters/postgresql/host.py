@@ -29,3 +29,7 @@ class PostgreSQLCore(Protocol):
     def _psql_as_os_user(self, sql: str, *, tuples_only: bool = True) -> str:
         """A psql command run over SSH as the cluster's OS user (PostgreSQLAdapter._psql_as_os_user)."""
         ...
+
+    def _as_os_user(self, argv: list[str]) -> str:
+        """One of the engine's programs run on the target as the cluster's OS user (PostgreSQLAdapter._as_os_user)."""
+        ...

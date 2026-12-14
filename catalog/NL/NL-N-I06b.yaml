@@ -1,0 +1,142 @@
+# NL-N-I06b -- Backup at peak, run 6b: a full logical backup while the customers work (internal NL-N
+# scenario, modelled on the Framework's NL-N-06 row; R5 plan docs/r5-internal-scenarios-plan.md 6.4,
+# explained in docs/r5-internal-scenarios-explained.md 5; Spec Kit feature specs/012-nl-n-i06b-backup-at-peak).
+# Run 6a (physical backup with WAL archiving) waits for its infrastructure; 6c and 6d are optional.
+#
+# The engine's dump tool runs on the target with 4 parallel jobs, every connection tagged, into a
+# directory of its own under the node's backup_dir (infrastructure feature backup_scratch_dir). It reads
+# every table through the memory cache, compresses on the target's CPU and holds ONE snapshot for its
+# whole run, so the rows the customers update cannot be cleaned until it ends. Held until the dump ends;
+# fault.duration is its cap (at the cap it is stopped and the run fails).
+#
+# Attached to the common workload (--common-workload, ideally with --fresh-load): the running workload's
+# rate, sizes and warm-up are used.
+#
+# Invalid (stopped, never a pass): backup_dir missing or not writable by the cluster's OS user; less free
+# space under it than disk_guard_factor x expected_dump_fraction x the database's size (the disk guard);
+# a session or dump directory of an earlier run left; the dump's sessions never seen on the server.
+#
+# Judged (plan 6.4; every number NEEDS SIGN-OFF except rto (Framework §6.2) and the data-safety gates
+# (Framework §16.3)):
+#   1 fault_confirmed: the dump's sessions seen, disk reads in its first minute >= 2x the baseline's,
+#     and a customer-updated table (stock, customer, district, warehouse) past its autovacuum trigger
+#   2 dump_finished (exit 0 before the cap) and 3 dump_valid (every TPC-C table's data in the listing,
+#     and the whole dump read back without error)
+#   4 customer_tps_lost_pct <= 5 (points)
+#   5 oltp_p99_ratio <= 1.5 (all types, exact) and customer_type_p99_ratio_max <= 1.5 (each type,
+#     median of the per-second p99)
+#   6 dead_rows_cleaned: within 15 min after the dump, every table that went past its trigger vacuumed
+#     and back to at most max(trigger, its own baseline peak); none past it: not measured (fails)
+#   7 rto_to_slo_s <= 60 from the dump's end (Framework §6.2)
+#   8 rpo_txn, corruption_count, structural_integrity_errors, the TPC-C gates
+# Also judged: no backup session and no dump directory left, autovacuum settings unchanged.
+id: NL-N-I06b
+name: Backup at peak (6b, full logical backup)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, logical_backup]
+needs_infra: [backup_scratch_dir]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline (R5 decision D7)
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: logical_backup
+  section: os_ssh
+  target: primary
+  duration: 3600                 # the dump's cap (NEEDS SIGN-OFF: the plan asks for 3x a pilot's time)
+  logical_backup:
+    jobs: 4                      # the plan: 4 parallel jobs
+    expected_dump_fraction: 0.5  # the guard's estimate until a pilot measures it (each run records the size)
+    disk_guard_factor: 1.5       # the plan: free space at least 1.5x the expected dump
+    cleanup_wait_s: 900          # the plan: 15 minutes for autovacuum to clean up
+    disk_read_ratio_min: 2.0     # the plan: disk reads at least 2x the baseline in the first minute
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed
+  - disk_read_ratio                 # reported (part of fault_confirmed)
+  - tables_past_trigger             # reported (part of fault_confirmed)
+  - dump_finished
+  - dump_valid
+  - dump_duration_s                 # reported
+  - dump_bytes                      # reported: tunes expected_dump_fraction
+  - oltp_tps_ratio                  # reported
+  - customer_tps_lost_pct
+  - oltp_p99_ratio
+  - customer_type_p99_ratio_max
+  - dead_rows_cleaned
+  - backup_sessions_left
+  - dump_dir_removed
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - dump_finished == true
+  - dump_valid == true
+  - customer_tps_lost_pct <= 5
+  - oltp_p99_ratio <= 1.5
+  - customer_type_p99_ratio_max <= 1.5
+  - dead_rows_cleaned == true
+  - rto_to_slo_s <= 60
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+  - backup_sessions_left == 0
+  - dump_dir_removed == true
+  - settings_unchanged == true
+
+priority: P1
+
+see_also: [NL-N-I01a, NL-N-I03a]
+
+description: >
+  A full logical backup (4 parallel jobs) runs on the target while the customers work. The customers
+  must lose at most 5 points of TPS and keep their p99 (all types and each type) within 1.5x; the dump
+  must finish within its cap and read back whole; the dead rows its snapshot held back must be cleaned
+  within 15 minutes; service back to normal within 60 s; nothing lost, damaged or left. Internal
+  scenario of category NL-N (maintenance), modelled on the Framework's backup-at-peak row;
+  every threshold except the data-safety gates and back to normal NEEDS SIGN-OFF.

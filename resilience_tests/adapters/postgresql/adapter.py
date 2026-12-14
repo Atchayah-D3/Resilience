@@ -55,6 +55,7 @@ from resilience_tests.adapters.postgresql.tpcc import TpccMixin, call_tpcc  # TP
 from resilience_tests.adapters.postgresql.analytics import AnalyticsMixin  # NL-N-I01 report sessions
 from resilience_tests.adapters.postgresql.leak import LeakMixin  # NL-N-I02 leaking module
 from resilience_tests.adapters.postgresql.configuration import ConfigurationMixin  # catalog server_settings
+from resilience_tests.adapters.postgresql.backup import BackupMixin  # NL-N-I06b logical backup
 from resilience_tests.control.profile import DbEndpoint, Node
 from resilience_tests.execution.workload.contract import TPCC_TABLES
 from resilience_tests.execution.remote import RemoteHost, privileged
@@ -320,13 +321,21 @@ SELECT s.relid::regclass::text AS table_name, s.n_dead_tup AS dead,
          + coalesce(o.scale, current_setting('autovacuum_vacuum_scale_factor')::float8) * greatest(c.reltuples, 0)
          AS vacuum_trigger,
        EXISTS (SELECT 1 FROM pg_stat_progress_vacuum p WHERE p.relid = s.relid) AS vacuuming,
-       extract(epoch FROM now() - greatest(s.last_vacuum, s.last_autovacuum))::float8 AS since_vacuum_s
+       extract(epoch FROM now() - greatest(s.last_vacuum, s.last_autovacuum))::float8 AS since_vacuum_s,
+       s.autovacuum_count, s.vacuum_count
   FROM pg_stat_user_tables s
   JOIN pg_class c ON c.oid = s.relid
   LEFT JOIN LATERAL (
        SELECT max(CASE WHEN option_name = 'autovacuum_vacuum_threshold' THEN option_value::float8 END) AS threshold,
               max(CASE WHEN option_name = 'autovacuum_vacuum_scale_factor' THEN option_value::float8 END) AS scale
          FROM pg_options_to_table(c.reloptions)) o ON true"""
+
+
+def _vacuum_row(t: Any) -> dict[str, Any]:
+    return {"table": t["table_name"], "dead": int(t["dead"]), "trigger": float(t["vacuum_trigger"]),
+            "vacuuming": bool(t["vacuuming"]),
+            "since_vacuum_s": None if t["since_vacuum_s"] is None else float(t["since_vacuum_s"]),
+            "autovacuum_count": int(t["autovacuum_count"] or 0), "vacuum_count": int(t["vacuum_count"] or 0)}
 
 
 class PostgreSQLSession(DatabaseSession):
@@ -446,13 +455,14 @@ class PostgreSQLSession(DatabaseSession):
 
 @register_adapter
 class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMixin, AnalyticsMixin, LeakMixin,
-                        ConfigurationMixin, BaseDatabaseAdapter):
+                        ConfigurationMixin, BackupMixin, BaseDatabaseAdapter):
     engine = "postgresql"
     capabilities = frozenset({
         Capability.TPCC_WORKLOAD,          # tables, loader, the five functions, consistency (TPC-C steps 4, 6)
         Capability.CONTENDED_TABLE,        # NL-N-I03: the harness-owned contended table
         Capability.ANALYTICS_SESSIONS,     # NL-N-I01: report sessions of the analytics login (analytics.py)
         Capability.CONNECTION_LEAK,        # NL-N-I02: the leak login's leaking sessions (leak.py)
+        Capability.LOGICAL_BACKUP,         # NL-N-I06b: pg_dump on the target, read back (backup.py)
         Capability.TRANSACTIONAL_MARKERS,
         Capability.WORKLOAD_CHURN,
         Capability.STRUCTURAL_INTEGRITY_CHECK,
@@ -805,10 +815,15 @@ class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMix
         dead, live = int(row["dead"]), int(row["live"])
         return {"engine": row["engine"], "settings": json.loads(row["settings"]),
                 "database_bytes": int(row["database_bytes"]), "dead_share": dead / (dead + live) if dead + live else 0.0,
-                "vacuum": [{"table": t["table_name"], "dead": int(t["dead"]), "trigger": float(t["vacuum_trigger"]),
-                            "vacuuming": bool(t["vacuuming"]),
-                            "since_vacuum_s": None if t["since_vacuum_s"] is None else float(t["since_vacuum_s"])}
-                           for t in tables]}
+                "vacuum": [_vacuum_row(t) for t in tables]}
+
+    async def table_vacuum_state(self) -> list[dict[str, Any]]:
+        """See BackupSupport.table_vacuum_state (pg_stat_user_tables, pg_class, pg_stat_progress_vacuum)."""
+        conn = await self._connect(timeout_s=10.0)
+        try:
+            return [_vacuum_row(t) for t in await conn.fetch(VACUUM_STATE_SQL)]
+        finally:
+            await conn.close()
 
     async def close_watched_sessions(self) -> None:
         conn, self._sessions_conn = self._sessions_conn, None

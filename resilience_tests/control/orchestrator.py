@@ -1132,6 +1132,7 @@ class TestOrchestrator:
 
     async def _p_validate(self) -> dict[str, Any]:
         assert self.stream and self.baseline and self.t0_ns is not None
+        await self.fault_behaviour.before_validate()
         await self._stop_load()
         if self._workload_failure:
             # the load generator is the measuring instrument; its evidence is incomplete

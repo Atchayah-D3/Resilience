@@ -81,6 +81,11 @@ class FaultInjector(ABC):
         `detail` is the injection's ledger detail (`preflight` and `inject`)."""
         return {"fault_confirmed": None, "note": f"{self.driver_name} has no confirmation for {self.fault_type}"}
 
+    async def progress(self, node: Node) -> dict[str, Any]:
+        """For a fault that runs a job on the target until it ends (a backup): its state now,
+        {"running": bool, ...}. Default: nothing running."""
+        return {"running": False}
+
     def _database_adapter(self, node: Node) -> BaseDatabaseAdapter:
         """The run's adapter when it was handed over; otherwise one built from the profile
         (the kill switch after a crash, where the run's adapter no longer exists)."""
