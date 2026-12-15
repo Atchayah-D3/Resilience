@@ -755,6 +755,10 @@ def test_the_control_run_stores_the_other_warehouses_rate(tmp_path):
     assert out["control_rate_recorded"] is True
     stored = json.loads((tmp_path / CONTROL_FILE).read_text())["shaktidb-standalone"]
     assert stored["rate_per_warehouse"] == 10.0 and stored["active_warehouses"] == 4 and stored["rate_tps"] == 1500.0
+    facts = {**f.ctx.facts, "connection_leak": {"mode": "open_transactions", "warehouse": 5}}
+    [clerks] = [x for x in ConnectionLeakFault.summary_lines({"facts": facts, "measured": out}) if "clerks:" in x]
+    assert clerks.endswith("control stored True")               # 2d: nothing locked, nothing to compare
+    assert "locked warehouse resumed" not in clerks and "others vs control" not in clerks
 
 
 def store_control(tmp_path: Path, rate: float = 10.0, active: int = 4, rate_tps: float = 1500.0) -> None:

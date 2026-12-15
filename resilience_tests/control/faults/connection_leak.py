@@ -1295,14 +1295,17 @@ class ConnectionLeakFault(HeldFault):
                          f"({', '.join(sorted(set((facts.get('leaked_status') or {}).values()))) or '-'})"
                          + (f"; {facts['leaked_not_applicable']}" if facts.get("leaked_not_applicable") else ""))
             control = facts.get("leak_control") or {}
-            lines.append(f"  clerks: most waiting behind the leak at once {m.get('clerks_waiting_max')} "
-                         f"({m.get('clerks_blocked_max')} of them directly on a leaked session); locked warehouse resumed "
-                         f"after {m.get('w_clerks_resumed_s')} s ({m.get('w_clerks_resumed')}); time-outs "
-                         f"{m.get('customer_timeouts')}; New-Order+Payment per s by warehouse {rates.get('rates')} over "
-                         f"{rates.get('window_s')} s; others vs control {m.get('other_clerks_rate_vs_control')}"
-                         + (f" (control {control.get('run_id')}, {facts['leak_control_age_h']} h old)"
-                            if "other_clerks_rate_vs_control" in m and facts.get("leak_control_age_h") is not None else "")
-                         + (f"; control stored {m.get('control_rate_recorded')}" if "control_rate_recorded" in m else ""))
+            common = (f"  clerks: most waiting behind the leak at once {m.get('clerks_waiting_max')} "
+                      f"({m.get('clerks_blocked_max')} of them directly on a leaked session); time-outs "
+                      f"{m.get('customer_timeouts')}; New-Order+Payment per s by warehouse {rates.get('rates')} over "
+                      f"{rates.get('window_s')} s")
+            if "control_rate_recorded" in m:          # 2d, the control run: no locked warehouse, nothing to compare
+                lines.append(common + f"; control stored {m.get('control_rate_recorded')}")
+            else:
+                lines.append(common + f"; locked warehouse resumed after {m.get('w_clerks_resumed_s')} s "
+                             f"({m.get('w_clerks_resumed')}); others vs control {m.get('other_clerks_rate_vs_control')}"
+                             + (f" (control {control.get('run_id')}, {facts['leak_control_age_h']} h old)"
+                                if facts.get("leak_control_age_h") is not None else ""))
         for lv in facts.get("storm_levels") or []:
             lines.append(f"  storm level {lv['level']} ({lv['share']:g} x the 100% rate = {lv['rate_target']}/s): reached "
                          f"{lv['rate_reached']}, dropped {lv.get('dropped')}, attempts late by mean "
