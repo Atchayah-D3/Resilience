@@ -97,6 +97,11 @@ class LogicalBackupFault(HeldFault):
     async def check_ready(self) -> None:
         if not self.ctx.node.backup_dir:
             raise PhaseAbort(f"{self.ctx.node.name} has no backup_dir (infrastructure feature backup_scratch_dir)")
+        try:      # before the baseline: a target without the dump programs is refused in seconds
+            tools = await self.ctx.adapter.resolve_backup_tools()
+        except RuntimeError as exc:
+            raise PhaseAbort(str(exc)) from None
+        self.ctx.facts["backup_tools"] = list(tools)
 
     def phase_extension_s(self, phase: str) -> float:
         if phase == "validate":

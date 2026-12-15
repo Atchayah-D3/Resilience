@@ -99,6 +99,10 @@ class OsSshLogicalBackupDriver(FaultInjector):
         if active != "active":
             raise DriverNotAvailable(f"{node.name}: service {node.service} is {active!r}")
         adapter = self._database_adapter(node)
+        try:
+            tools = await adapter.resolve_backup_tools()
+        except RuntimeError as exc:
+            raise DriverNotAvailable(str(exc)) from None
         left = await adapter.backup_sessions()
         if left:
             raise DriverNotAvailable(f"{len(left)} session(s) of an earlier backup are still on the server; "
@@ -125,7 +129,8 @@ class OsSshLogicalBackupDriver(FaultInjector):
                 f"{db_bytes / 1e9:.1f} GB)")
         self.dump_dir = posixpath.join(posixpath.normpath(backup_dir),
                                        f"{DUMP_PREFIX}{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}")
-        return {"service": node.service, "backup_dir": backup_dir, "dump_dir": self.dump_dir, "free_bytes": free,
+        return {"service": node.service, "tools": list(tools), "backup_dir": backup_dir, "dump_dir": self.dump_dir,
+                "free_bytes": free,
                 "database_bytes": db_bytes, "needed_bytes": needed, "plan": self.plan.model_dump()}
 
     async def _job_body(self, command: str, timeout_s: float) -> dict[str, Any]:

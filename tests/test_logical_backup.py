@@ -73,8 +73,12 @@ def adapter():
 
 
 def test_the_dump_is_tagged_parallel_and_run_as_the_clusters_os_user():
-    cmd = adapter().backup_dump_command(f"{BACKUP_DIR}/resilience-backup-x", 4)
-    assert "sudo -u postgres -- /usr/pgsql-17.11.1.0/bin/pg_dump" in cmd
+    a = adapter()
+    with pytest.raises(RuntimeError, match="not known yet"):        # never a guessed program name
+        a.backup_dump_command("/d", 4)
+    a._backup_tools = ("sdb_dump", "sdb_restore")
+    cmd = a.backup_dump_command(f"{BACKUP_DIR}/resilience-backup-x", 4)
+    assert "sudo -u postgres -- /usr/pgsql-17.11.1.0/bin/sdb_dump" in cmd
     assert "application_name=resilience-backup" in cmd and "--jobs=4" in cmd and "--format=directory" in cmd
 
 
@@ -83,6 +87,39 @@ def test_the_listing_names_only_tables_whose_data_is_in_the_dump():
                "12; 1259 16500 TABLE resilience_tpcc customer postgres\n")   # a definition only, no data
     from resilience_tests.adapters.postgresql.backup import tables_in_listing
     assert tables_in_listing(listing) == {"resilience_tpcc.stock"}
+
+
+def tool_host(listing: str):
+    class Host:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        async def run(self, command, timeout_s, check=True):
+            return SimpleNamespace(exit_status=0, stdout=listing, stderr="")
+    return Host
+
+
+@pytest.mark.parametrize("names, expected", [
+    ("pg_amcheck pg_dump pg_restore psql", ("pg_dump", "pg_restore")),
+    ("pg_amcheck sdb_dump sdb_dumpall sdb_restore psql", ("sdb_dump", "sdb_restore")),   # ShaktiDB on .14
+])
+def test_the_dump_programs_are_found_in_pg_bin(monkeypatch, names, expected):
+    from resilience_tests.adapters.postgresql import backup as ab
+    monkeypatch.setattr(ab, "RemoteHost", tool_host(names.replace(" ", "\n")))
+    assert asyncio.run(adapter().resolve_backup_tools()) == expected
+
+
+def test_without_dump_programs_the_scenario_is_refused(monkeypatch):
+    from resilience_tests.adapters.postgresql import backup as ab
+    monkeypatch.setattr(ab, "RemoteHost", tool_host("pg_amcheck\npsql\n"))
+    with pytest.raises(RuntimeError, match="no dump and restore programs"):
+        asyncio.run(adapter().resolve_backup_tools())
 
 
 def test_the_read_back_reads_the_whole_dump_as_the_os_user(monkeypatch):
@@ -104,7 +141,9 @@ def test_the_read_back_reads_the_whole_dump_as_the_os_user(monkeypatch):
             out = "99\t/d\n" if "du" in command else "1; 0 1 TABLE DATA resilience_tpcc stock postgres\n"
             return SimpleNamespace(exit_status=0, stdout=out, stderr="")
     monkeypatch.setattr(ab, "RemoteHost", Host)
-    out = asyncio.run(adapter().backup_read_back("/d", 60))
+    a = adapter()
+    a._backup_tools = ("pg_dump", "pg_restore")
+    out = asyncio.run(a.backup_read_back("/d", 60))
     assert out["bytes"] == 99 and out["tables_with_data"] == ["resilience_tpcc.stock"] and out["read_back_exit"] == 0
     assert any("pg_restore --list /d" in c for c in ran) and any("pg_restore --file=/dev/null /d" in c for c in ran)
     assert all("sudo -u postgres" in c for c in ran)
@@ -140,6 +179,9 @@ class FakeAdapter:
 
     async def database_bytes(self):
         return self.db_bytes
+
+    async def resolve_backup_tools(self):
+        return ("sdb_dump", "sdb_restore")
 
     def backup_dump_command(self, dump_dir, jobs):
         return f"pg_dump {dump_dir} {jobs}"

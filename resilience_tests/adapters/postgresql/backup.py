@@ -7,6 +7,10 @@ application_name = 'resilience-backup' through the connection string, so the run
 cleanup and the kill switch end exactly them. They are the cluster's superuser's sessions, so they
 are ended as that user too (the harness role may not signal a superuser's backend).
 
+The tools' names depend on the distribution: PostgreSQL ships pg_dump / pg_restore, ShaktiDB the same
+programs as sdb_dump / sdb_restore (same options). They are found in the node's pg_bin once per run
+(resolve_backup_tools) and never guessed: none there, and the scenario refuses at init.
+
 Reading the dump back: `pg_restore -l` lists the table of contents, and `pg_restore -f /dev/null`
 reads every entry -- the table data included -- without restoring anywhere, so a dump that only
 has a table of contents, or a truncated data file, is not counted as valid.
@@ -33,19 +37,37 @@ END_SESSIONS_SQL = ("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activi
                     f"WHERE application_name = '{BACKUP_APPLICATION_NAME}' AND pid <> pg_backend_pid()")
 END_TIMEOUT_S = 30.0
 SIZE_TIMEOUT_S = 300.0           # the dump's size and its listing
+# (dump, restore) program pairs, in the order they are looked for in pg_bin
+BACKUP_TOOL_PAIRS = (("pg_dump", "pg_restore"), ("sdb_dump", "sdb_restore"))
 # a table-data line of `pg_restore -l`: "<id>; <oid> <oid> TABLE DATA <schema> <table> <owner>"
 TABLE_DATA_RE = re.compile(r"^\d+;\s+\d+\s+\d+\s+TABLE DATA\s+(\S+)\s+(\S+)\s", re.MULTILINE)
 
 
 class BackupMixin(BackupSupport, PostgreSQLCore):
+    _backup_tools: tuple[str, str] | None = None
+
+    async def resolve_backup_tools(self) -> tuple[str, str]:
+        if self._backup_tools is None:
+            async with RemoteHost(self.node.ssh) as host:
+                r = await host.run(f"ls -1 {self.node.pg_bin}", timeout_s=SIZE_TIMEOUT_S, check=False)
+            present = set(r.stdout.split()) if r.exit_status == 0 else set()
+            pair = next((p for p in BACKUP_TOOL_PAIRS if set(p) <= present), None)
+            if pair is None:
+                raise RuntimeError(f"no dump and restore programs in {self.node.pg_bin} (looked for "
+                                   f"{', '.join('/'.join(p) for p in BACKUP_TOOL_PAIRS)})")
+            self._backup_tools = pair
+        return self._backup_tools
 
     def backup_dump_command(self, dump_dir: str, jobs: int) -> str:
+        if self._backup_tools is None:
+            raise RuntimeError("the dump program is not known yet (resolve_backup_tools first)")
         db = self.node.db
         conninfo = f"port={db.port} dbname={db.dbname} application_name={BACKUP_APPLICATION_NAME}"
-        return self._as_os_user(["pg_dump", "-d", conninfo, "--format=directory", f"--jobs={int(jobs)}",
+        return self._as_os_user([self._backup_tools[0], "-d", conninfo, "--format=directory", f"--jobs={int(jobs)}",
                                  f"--file={dump_dir}"])
 
     async def backup_read_back(self, dump_dir: str, timeout_s: float) -> dict[str, Any]:
+        restore = (await self.resolve_backup_tools())[1]
         node = self.node
         out: dict[str, Any] = {"bytes": None}
         async with RemoteHost(node.ssh) as host:
@@ -54,12 +76,12 @@ class BackupMixin(BackupSupport, PostgreSQLCore):
             words = du.stdout.split()
             if du.exit_status == 0 and words and words[0].isdigit():
                 out["bytes"] = int(words[0])
-            listing = await host.run(self._as_os_user(["pg_restore", "--list", dump_dir]),
+            listing = await host.run(self._as_os_user([restore, "--list", dump_dir]),
                                      timeout_s=SIZE_TIMEOUT_S, check=False)
             out["listing_exit"] = listing.exit_status
             out["tables_with_data"] = sorted(tables_in_listing(listing.stdout)) if listing.exit_status == 0 else []
             started = time.monotonic()
-            read = await host.run(self._as_os_user(["pg_restore", "--file=/dev/null", dump_dir]),
+            read = await host.run(self._as_os_user([restore, "--file=/dev/null", dump_dir]),
                                   timeout_s=timeout_s, check=False)
         out.update(read_back_exit=read.exit_status, read_back_errors=(read.stderr or "")[-1000:],
                    read_back_s=round(time.monotonic() - started, 1))

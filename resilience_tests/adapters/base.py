@@ -873,6 +873,10 @@ class BackupSupport:
     switch find exactly them, and read back afterwards. An engine declares Capability.LOGICAL_BACKUP
     only when it implements all of it; the defaults refuse."""
 
+    async def resolve_backup_tools(self) -> tuple[str, str]:
+        """The (dump, restore) programs this installation has; raises when it has none."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a logical backup")
+
     def backup_dump_command(self, dump_dir: str, jobs: int) -> str:
         """The shell command (for RemoteHost.run) that dumps the database into `dump_dir` (created
         by the tool, must not exist) with `jobs` parallel jobs, tagged."""
