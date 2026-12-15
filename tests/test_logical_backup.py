@@ -486,3 +486,14 @@ def test_at_the_cap_the_dump_is_ended_and_counts_as_capped(monkeypatch):
     ctx.fault_progress = progress
     out = asyncio.run(fb.LogicalBackupFault(ctx).hold_and_release())
     assert out["capped"] is True and ctx.ended == 1 and ctx.facts["backup_job"]["capped"] is True
+
+
+
+def test_back_to_normal_is_judged_over_a_whole_60_s_window_as_in_scenario_3():
+    """15 Dec 2026: judged second by second, the quiet baseline never held its own bound for 60 s, so
+    rto_to_slo_s was not measured. The window is the Framework's 60 s (the sustain period)."""
+    from resilience_tests.analysis import rto_decomposer
+    from resilience_tests.control.faults.lock_pileup import LockPileupFault
+    b = behaviour(Ctx())
+    assert b.slo_tps_window_s() == rto_decomposer.SLO_SUSTAIN_S == 60
+    assert b.slo_tps_window_s() == LockPileupFault.slo_tps_window_s(b)

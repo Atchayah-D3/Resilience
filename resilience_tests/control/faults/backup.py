@@ -103,6 +103,13 @@ class LogicalBackupFault(HeldFault):
             raise PhaseAbort(str(exc)) from None
         self.ctx.facts["backup_tools"] = list(tools)
 
+    def slo_tps_window_s(self) -> float | None:
+        """Back to normal (Framework §6.2, "over 60 s") is judged over a whole window of the sustain
+        period -- TPS and the p99 of every transaction in it, from the common workload's histograms --
+        as NL-N-I03 does, not second by second: on 15 Dec 2026 the undisturbed baseline (p99 7.4 ms)
+        never held a per-second bound of 11 ms for 60 s straight, so rto_to_slo_s could not be measured."""
+        return rto_decomposer.SLO_SUSTAIN_S
+
     def phase_extension_s(self, phase: str) -> float:
         if phase == "validate":
             return self.plan.cleanup_wait_s + READ_BACK_TIMEOUT_S

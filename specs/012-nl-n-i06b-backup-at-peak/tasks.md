@@ -10,4 +10,5 @@
 - [X] T008 Kill switch reverts a crashed run's dump (ledger detail only): generic, through the driver's revert (`killswitch.py` resolve_by_name); covered by a test
 - [X] T009 Tests: schema, driver (commands, guard, revert path safety), behaviour (each pass line, NOT_MEASURED cases), catalog
 - [X] T010 Full suite, catalog checks, docs (`docs/infra-requirements.md`: the operator's dump directory)
-- [ ] T011 Live run on the lab target (the user)
+- [X] T011 Live run on the lab target (15 Dec 2026, `NL-N-I06b-20261215T025756Z-ad4700`): FAILED for real -- dump exit 0, 489 s, 10 GB, read back whole, cleanup in 45 s, data safe; customers TPS lost 26.3%, p99 41x (CPU 85%: dump with compression on the 8-core database server)
+- [X] T012 Back to normal judged over a whole 60 s window (`slo_tps_window_s`), as NL-N-I03: the live run's per-second check never held on the quiet baseline, so rto_to_slo_s was not measured
