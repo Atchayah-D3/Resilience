@@ -60,6 +60,31 @@ class Database(_Model):
     engine: str
 
 
+class PhysicalBackupSetup(_Model):
+    """Where and how a node's physical backups are taken (NL-N-I06a, fault type physical_backup), as the
+    operator set them up once: the tool installed on the target, a stanza for this cluster whose
+    repository is `repo_dir`, and a scratch directory for the restore check. Paths are absolute, on the
+    target; both directories belong to the cluster's OS user. The run never creates or deletes the
+    stanza or the repository; inside `restore_dir` it creates and removes only its own
+    `resilience-restore-<time>-<pid>` directory, and starts a server there on `restore_port` (local
+    connections only) for the restore check."""
+
+    tool: str                       # the tool's program, full path (e.g. /usr/bin/pgbackrest)
+    stanza: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
+    config: str | None = None       # the tool's configuration file, when not its default
+    repo_dir: str                   # the repository: its filesystem's free space is guarded before the fault
+    restore_dir: str                # where the restore check restores the backup and starts it
+    restore_port: int = Field(gt=0, lt=65536)
+
+    @model_validator(mode="after")
+    def _absolute(self) -> PhysicalBackupSetup:
+        for name in ("tool", "config", "repo_dir", "restore_dir"):
+            value = getattr(self, name)
+            if value is not None and (not value.startswith("/") or value.rstrip("/") in ("", "/")):
+                raise ValueError(f"physical_backup.{name} must be an absolute path below / on the target, got {value!r}")
+        return self
+
+
 class Node(_Model):
     name: str
     role: Role
@@ -99,6 +124,9 @@ class Node(_Model):
     # `resilience-backup-<run id>` inside it and removes it. Required when the profile lists the
     # infrastructure feature `backup_scratch_dir`.
     backup_dir: str | None = None
+    # How physical backups are taken on this node (NL-N-I06a, fault type physical_backup). Required when
+    # the profile lists the infrastructure feature `physical_backup_repo`.
+    physical_backup: PhysicalBackupSetup | None = None
 
 
 class DriverHost(_Model):
@@ -256,6 +284,13 @@ class EnvProfile(_Model):
             raise ValueError("infra leak_login needs every node's `leak` endpoint (the leaking module's login)")
         if "backup_scratch_dir" in self.infra and any(not (n.backup_dir or "").startswith("/") for n in self.nodes):
             raise ValueError("infra backup_scratch_dir needs every node's `backup_dir` (an absolute path on the target)")
+        if "physical_backup_repo" in self.infra:
+            for n in self.nodes:
+                if n.physical_backup is None:
+                    raise ValueError("infra physical_backup_repo needs every node's `physical_backup` (tool, stanza, "
+                                     "repository and restore directories)")
+                if n.physical_backup.restore_port in (n.db.port, n.client.port):
+                    raise ValueError(f"{n.name}: physical_backup.restore_port must differ from the database's ports")
         return self
 
     def node(self, name: str) -> Node:

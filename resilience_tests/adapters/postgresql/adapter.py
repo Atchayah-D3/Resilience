@@ -56,6 +56,7 @@ from resilience_tests.adapters.postgresql.analytics import AnalyticsMixin  # NL-
 from resilience_tests.adapters.postgresql.leak import LeakMixin  # NL-N-I02 leaking module
 from resilience_tests.adapters.postgresql.configuration import ConfigurationMixin  # catalog server_settings
 from resilience_tests.adapters.postgresql.backup import BackupMixin  # NL-N-I06b logical backup
+from resilience_tests.adapters.postgresql.physical_backup import PhysicalBackupMixin  # NL-N-I06a physical backup
 from resilience_tests.control.profile import DbEndpoint, Node
 from resilience_tests.execution.workload.contract import TPCC_TABLES
 from resilience_tests.execution.remote import RemoteHost, privileged
@@ -455,7 +456,7 @@ class PostgreSQLSession(DatabaseSession):
 
 @register_adapter
 class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMixin, AnalyticsMixin, LeakMixin,
-                        ConfigurationMixin, BackupMixin, BaseDatabaseAdapter):
+                        ConfigurationMixin, BackupMixin, PhysicalBackupMixin, BaseDatabaseAdapter):
     engine = "postgresql"
     capabilities = frozenset({
         Capability.TPCC_WORKLOAD,          # tables, loader, the five functions, consistency (TPC-C steps 4, 6)
@@ -463,6 +464,7 @@ class PostgreSQLAdapter(CorruptionMixin, OperationsMixin, SessionsMixin, TpccMix
         Capability.ANALYTICS_SESSIONS,     # NL-N-I01: report sessions of the analytics login (analytics.py)
         Capability.CONNECTION_LEAK,        # NL-N-I02: the leak login's leaking sessions (leak.py)
         Capability.LOGICAL_BACKUP,         # NL-N-I06b: pg_dump on the target, read back (backup.py)
+        Capability.PHYSICAL_BACKUP,        # NL-N-I06a: the node's backup tool, archiving, restore check (physical_backup.py)
         Capability.TRANSACTIONAL_MARKERS,
         Capability.WORKLOAD_CHURN,
         Capability.STRUCTURAL_INTEGRITY_CHECK,

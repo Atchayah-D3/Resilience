@@ -1,0 +1,163 @@
+# NL-N-I06a -- Backup at peak, run 6a: a full physical backup with WAL archiving while the customers
+# work (internal NL-N scenario, the Framework's NL-N-06 row as run; R5 plan
+# docs/r5-internal-scenarios-plan.md 6.4; Spec Kit feature specs/013-nl-n-i06a-physical-backup).
+# Run 6b (logical backup) is NL-N-I06b.
+#
+# The environment's physical-backup tool takes a full backup of the cluster on the target with its
+# default settings (one process), starting at once, into the repository of a stanza the operator set up
+# once (infrastructure feature physical_backup_repo; the node names the tool, the stanza, the repository
+# and a scratch restore directory). Every finished WAL file is archived through the same tool for the
+# whole run: the run switches WAL archiving on before the baseline (a restart) and restores it after the
+# run; its command names the tool, so it comes from the node, never from this file. A calibration taken
+# with the same settings is required (calibrate --with-settings-of NL-N-I06a). Held until the backup
+# ends; fault.duration is its cap (at the cap it is stopped and the run fails).
+#
+# Attached to the common workload (--common-workload, ideally with --fresh-load): the running workload's
+# rate, sizes and warm-up are used.
+#
+# Invalid (stopped, never a pass): no physical_backup setup; the tool's own check of the stanza fails
+# (WAL does not reach the repository); less free space in the repository than disk_guard_factor x
+# (expected_backup_fraction + expected_archive_fraction) x the database's size, or in the restore
+# directory than disk_guard_factor x the database's size (the disk guards); a backup session or restore
+# directory of an earlier run left; the backup's sessions never seen on the server.
+#
+# Judged (plan 6.4 and the Framework's NL-N-06 acceptance "OLTP p99 impact < 20%; backup completes; no
+# failover triggered"; every other number NEEDS SIGN-OFF except rto (Framework §6.2) and the data-safety
+# gates (Framework §16.3)):
+#   1 fault_confirmed: the backup's sessions seen, disk reads in its first minute >= 2x the baseline's,
+#     and WAL archived during the backup
+#   2 backup_finished (exit 0 before the cap), 3 backup_listed (in the repository, full, not marked bad),
+#     4 backup_verified (the tool's verify passes), 5 backup_restorable (restored to the scratch
+#     directory, a server started on it ends its recovery, every TPC-C table present, warehouse, district
+#     and item row counts equal to the live database's)
+#   6 customer_tps_lost_pct <= 5 (points) and customer_type_p99_ratio_max <= 1.5 (each type, median of
+#     the per-second p99) -- as 6b, NEEDS SIGN-OFF
+#   7 oltp_p99_ratio <= 1.2 (all types, exact): the Framework's NL-N-06 "OLTP p99 impact < 20%"
+#   8 archiving kept up: archive_failures_new == 0, pg_wal_ratio_max <= 1.5 (pg_wal at most 1.5x
+#     max_wal_size from the backup's start on)
+#   9 server_restarts == 0 (the Framework's "no failover triggered", on a single server)
+#  10 rto_to_slo_s <= 60 from the backup's end (Framework §6.2)
+#  11 rpo_txn, corruption_count, structural_integrity_errors, the TPC-C gates
+# Also judged: no backup session and no restore directory left, the WAL settings unchanged.
+# The backup itself stays in the repository; the stanza's retention (the operator's) expires it.
+id: NL-N-I06a
+name: Backup at peak (6a, full physical backup with WAL archiving)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, physical_backup]
+needs_infra: [physical_backup_repo]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline (R5 decision D7)
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: physical_backup
+  section: os_ssh
+  target: primary
+  duration: 3600                 # the backup's cap (NEEDS SIGN-OFF: the plan asks for 3x a pilot's time)
+  physical_backup:
+    process_max: 1               # the plan's 6a: the tool's default settings
+    expected_backup_fraction: 0.8   # the guards' estimates until a pilot measures them (each run records the sizes)
+    expected_archive_fraction: 1.5
+    disk_guard_factor: 1.5       # the plan: free space at least 1.5x what is expected
+    disk_read_ratio_min: 2.0     # the plan: disk reads at least 2x the baseline in the first minute
+    restore_timeout_s: 3600      # the restore and the start of a server on it
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed
+  - disk_read_ratio                 # reported (part of fault_confirmed)
+  - archived_during_backup          # reported (part of fault_confirmed)
+  - backup_finished
+  - backup_listed
+  - backup_verified
+  - backup_restorable
+  - backup_duration_s               # reported
+  - backup_repo_bytes               # reported: tunes expected_backup_fraction
+  - oltp_tps_ratio                  # reported
+  - customer_tps_lost_pct
+  - oltp_p99_ratio
+  - customer_type_p99_ratio_max
+  - archive_failures_new
+  - pg_wal_ratio_max
+  - server_restarts
+  - backup_sessions_left
+  - restore_removed
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - backup_finished == true
+  - backup_listed == true
+  - backup_verified == true
+  - backup_restorable == true
+  - customer_tps_lost_pct <= 5
+  - oltp_p99_ratio <= 1.2
+  - customer_type_p99_ratio_max <= 1.5
+  - archive_failures_new == 0
+  - pg_wal_ratio_max <= 1.5
+  - server_restarts == 0
+  - rto_to_slo_s <= 60
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+  - backup_sessions_left == 0
+  - restore_removed == true
+  - settings_unchanged == true
+
+priority: P1
+
+see_also: [NL-N-I06b]
+
+description: >
+  A full physical backup (the tool's default settings) runs on the target while the customers work and
+  every WAL file is archived. The customers must keep their p99 within 1.2x (the Framework's "OLTP p99
+  impact < 20%"), lose at most 5 points of TPS and keep each type's p99 within 1.5x; the backup must
+  finish within its cap, be listed, verify and restore to a server that starts; archiving must keep up
+  (no failures, pg_wal at most 1.5x max_wal_size); the server must not restart; service back to normal
+  within 60 s; nothing lost, damaged or left. Internal scenario of category NL-N (maintenance), the
+  Framework's backup-at-peak row as run; every threshold except the Framework's p99 line, back to normal
+  and the data-safety gates NEEDS SIGN-OFF.

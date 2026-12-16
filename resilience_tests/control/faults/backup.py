@@ -21,7 +21,7 @@ import asyncio
 import statistics
 import time
 from dataclasses import asdict
-from typing import Any
+from typing import Any, ClassVar
 
 from resilience_tests.analysis import rto_decomposer
 from resilience_tests.analysis.predicates import NOT_MEASURED
@@ -76,32 +76,27 @@ class VacuumStateSampler:
             await asyncio.sleep(self.interval_s)
 
 
-@register_fault
-class LogicalBackupFault(HeldFault):
-    fault_type = "logical_backup"
-    fact_key = "logical_backup"
+class BackupAtPeakFault(HeldFault):
+    """What every backup-at-peak run shares (NL-N-I06a physical, NL-N-I06b logical): the fault is held
+    until the backup job ends or its cap passes (then its sessions are ended and the run fails), T1 is
+    when it ended, back to normal is watched from there over 60 s windows, and the customers' impact
+    during the job is measured the same way -- TPS lost, p99 of all transactions and of each type, disk
+    reads in the job's first minute. A subclass says how its job is ended and what it reads once the
+    job has ended."""
+
+    job_word: ClassVar[str] = "backup"          # in milestones and messages
+    exit_key: ClassVar[str] = "backup_exit_status"
 
     def __init__(self, ctx: Any) -> None:
         super().__init__(ctx)
         self._baseline_ns: list[int] = []      # [start, end] of the baseline window
-        self._at_dump_end: list[dict[str, Any]] | None = None
 
-    @property
-    def plan(self) -> Any:
-        return self.ctx.scenario.fault.logical_backup
+    async def _end_job_sessions(self) -> int:
+        """At the cap: end the job's sessions on the server; how many."""
+        raise NotImplementedError
 
-    async def observe_settings(self) -> dict[str, str]:
-        # the settings the cleanup after the dump depends on: read only, compared after the run
-        return await self.ctx.adapter.observe_autovacuum_settings()
-
-    async def check_ready(self) -> None:
-        if not self.ctx.node.backup_dir:
-            raise PhaseAbort(f"{self.ctx.node.name} has no backup_dir (infrastructure feature backup_scratch_dir)")
-        try:      # before the baseline: a target without the dump programs is refused in seconds
-            tools = await self.ctx.adapter.resolve_backup_tools()
-        except RuntimeError as exc:
-            raise PhaseAbort(str(exc)) from None
-        self.ctx.facts["backup_tools"] = list(tools)
+    async def _after_job_end(self) -> None:
+        """Right after the job ended (T1 set): readings that must be taken at that moment."""
 
     def slo_tps_window_s(self) -> float | None:
         """Back to normal (Framework §6.2, "over 60 s") is judged over a whole window of the sustain
@@ -110,16 +105,9 @@ class LogicalBackupFault(HeldFault):
         never held a per-second bound of 11 ms for 60 s straight, so rto_to_slo_s could not be measured."""
         return rto_decomposer.SLO_SUSTAIN_S
 
-    def phase_extension_s(self, phase: str) -> float:
-        if phase == "validate":
-            return self.plan.cleanup_wait_s + READ_BACK_TIMEOUT_S
-        if phase == "recovery":
-            needed = RECOVERY_LIMIT_S + rto_decomposer.SLO_SUSTAIN_S + RECOVERY_WATCH_SLACK_S
-            return max(0.0, needed - self.ctx.phase_timeout_s("recovery"))
-        return super().phase_extension_s(phase)
-
-    def samplers(self) -> list[Any]:
-        return [VacuumStateSampler(self.ctx.adapter, self.ctx.stream)]
+    def _recovery_extension_s(self) -> float:
+        needed = RECOVERY_LIMIT_S + rto_decomposer.SLO_SUSTAIN_S + RECOVERY_WATCH_SLACK_S
+        return max(0.0, needed - self.ctx.phase_timeout_s("recovery"))
 
     async def baseline_started(self) -> None:
         self._baseline_ns = [time.monotonic_ns()]
@@ -127,21 +115,6 @@ class LogicalBackupFault(HeldFault):
     async def baseline_ended(self) -> None:
         if self._baseline_ns:
             self._baseline_ns.append(time.monotonic_ns())
-
-    async def after_inject(self, detail: dict[str, Any]) -> None:
-        ctx = self.ctx
-        ctx.disclosures.append(
-            f"The dump ({detail.get('jobs')} parallel jobs, directory format) is written to the target's own disk "
-            f"({detail.get('dump_dir')}), which the database also uses: harsher than a backup to separate storage.")
-        ctx.disclosures.append(
-            f"Customers' p99: all types together from the exact window percentile; per type, the median of the "
-            f"per-second p99 during the dump against the same in the baseline (the samples hold no per-type "
-            f"histograms). Both must stay at most {P99_RATIO_MAX:g}x (NEEDS SIGN-OFF).")
-        ctx.disclosures.append(
-            f"Cleanup after the dump is judged at the start of validate, before its own checks: within "
-            f"{self.plan.cleanup_wait_s:g} s, every customer-updated table that went past its autovacuum trigger "
-            "during the dump has been vacuumed since, and its dead rows are back to at most the larger of its "
-            "trigger and its own peak in the baseline (NEEDS SIGN-OFF).")
 
     async def hold_and_release(self) -> dict[str, Any]:
         ctx = self.ctx
@@ -158,8 +131,8 @@ class LogicalBackupFault(HeldFault):
             progress = await ctx.fault_progress()
         capped = bool(progress.get("running"))
         if capped:
-            # the cap passed: the dump is ended (the run fails on dump_finished)
-            ctx.facts["backup_capped"] = {"ended_sessions": await ctx.adapter.end_backup_sessions()}
+            # the cap passed: the job is ended (the run fails on its "finished" line)
+            ctx.facts["backup_capped"] = {"ended_sessions": await self._end_job_sessions()}
             end_by = time.monotonic() + END_AFTER_CAP_S
             while progress.get("running") and time.monotonic() < end_by:
                 await asyncio.sleep(HOLD_POLL_S)
@@ -171,16 +144,139 @@ class LogicalBackupFault(HeldFault):
         ended = progress.get("ended_mono_ns")
         t1 = ended if isinstance(ended, int) else time.monotonic_ns()
         ctx.set_t1(t1)
-        ctx.milestone(f"dump ended: exit {progress.get('exit_status')}" + (" (cap reached)" if capped else ""), at_mono_ns=t1)
-        ctx.emit("t1", t1_mono_ns=t1, action="dump ended", exit_status=progress.get("exit_status"))
+        ctx.milestone(f"{self.job_word} ended: exit {progress.get('exit_status')}" + (" (cap reached)" if capped else ""),
+                      at_mono_ns=t1)
+        ctx.emit("t1", t1_mono_ns=t1, action=f"{self.job_word} ended", exit_status=progress.get("exit_status"))
         ctx.facts["backup_job"] = {k: v for k, v in progress.items() if k != "command"} | {"capped": capped}
-        try:
-            self._at_dump_end = [t for t in await ctx.adapter.table_vacuum_state() if _is_tpcc(t["table"])]
-        except Exception as exc:  # noqa: BLE001 -- the cleanup check then reads its start from the samples
-            ctx.facts["vacuum_at_dump_end_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        await self._after_job_end()
         self._released = {"held_s": round((window["end_mono_ns"] - window["start_mono_ns"]) / 1e9, 3),
-                          "dump_exit_status": progress.get("exit_status"), "capped": capped}
+                          self.exit_key: progress.get("exit_status"), "capped": capped}
         return self._released
+
+    def _customer_tps_lost(self, m: dict[str, Any]) -> dict[str, Any]:
+        ratio = m.get("oltp_tps_ratio")
+        if isinstance(ratio, (int, float)):
+            return {"customer_tps_lost_pct": round(100.0 * (1.0 - ratio), 2)}
+        self.ctx.not_measured["customer_tps_lost_pct"] = self.ctx.not_measured.get("oltp_tps_ratio", "no TPS ratio")
+        return {"customer_tps_lost_pct": NOT_MEASURED}
+
+    def _job_finished(self) -> tuple[bool, dict[str, Any]]:
+        job = self.ctx.facts.get("backup_job") or {}
+        return job.get("exit_status") == 0 and not job.get("capped"), job
+
+    def _disk_read_ratio(self, events: list[Any]) -> dict[str, Any]:
+        ctx, name = self.ctx, "disk_read_ratio"
+        t0 = ctx.t0_ns
+        if t0 is None or len(self._baseline_ns) < 2:
+            ctx.not_measured[name] = "no baseline window or no T0"
+            return {name: NOT_MEASURED}
+
+        def mean_bi(lo: int, hi: int) -> float | None:
+            vals = [float(e.data["bi"]) for e in events if e.source == "host_stats" and e.kind == "sample"
+                    and lo <= e.t_mono_ns <= hi and e.data.get("bi") is not None]
+            return statistics.fmean(vals) if vals else None
+        base = mean_bi(self._baseline_ns[0], self._baseline_ns[1])
+        first = mean_bi(t0, t0 + int(CONFIRM_WINDOW_S * 1e9))
+        if base is None or first is None:
+            ctx.not_measured[name] = "the target's disk reads (vmstat) were not sampled in the baseline or the job's first minute"
+            return {name: NOT_MEASURED}
+        ctx.facts["disk_reads_kib_s"] = {"baseline_mean": round(base, 1), "dump_first_minute_mean": round(first, 1)}
+        return {name: round(first / max(base, 1.0), 2)}
+
+    def _type_p99(self, events: list[Any]) -> dict[str, Any]:
+        """Per type: the median of the per-second p99 during the job over the same in the baseline."""
+        ctx, name = self.ctx, "customer_type_p99_ratio_max"
+        t0, t1 = ctx.t0_ns, ctx.t1_ns
+        if t0 is None or t1 is None or len(self._baseline_ns) < 2:
+            ctx.not_measured[name] = "no baseline window, or the job's window is not known"
+            return {name: NOT_MEASURED}
+
+        def medians(lo: int, hi: int) -> dict[str, float]:
+            per: dict[str, list[float]] = {}
+            for e in events:
+                if e.kind != contract.SAMPLE_KIND or e.source != contract.SAMPLE_SOURCE or not lo <= e.t_mono_ns <= hi:
+                    continue
+                for t, stats in (e.data.get(contract.BY_TYPE) or {}).items():
+                    if stats.get("p99_ms") is not None:
+                        per.setdefault(t, []).append(float(stats["p99_ms"]))
+            return {t: statistics.median(v) for t, v in per.items() if len(v) >= TYPE_MIN_SECONDS}
+        base, during = medians(self._baseline_ns[0], self._baseline_ns[1]), medians(t0, t1)
+        types = sorted(set(base) & set(during))
+        missing = sorted(set(contract.TPCC_TYPES) - set(types))
+        if not types or missing:
+            ctx.not_measured[name] = (f"fewer than {TYPE_MIN_SECONDS} seconds with a p99 for "
+                                      f"{', '.join(missing) or 'every type'} in the baseline or during the job")
+            return {name: NOT_MEASURED}
+        ratios = {t: round(during[t] / base[t], 3) for t in types if base[t] > 0}
+        ctx.facts["customer_type_p99_ms"] = {t: {"baseline_median": round(base[t], 2), "dump_median": round(during[t], 2),
+                                                 "ratio": ratios.get(t)} for t in types}
+        if len(ratios) != len(types):
+            ctx.not_measured[name] = "a type's baseline p99 is 0"
+            return {name: NOT_MEASURED}
+        return {name: max(ratios.values())}
+
+
+@register_fault
+class LogicalBackupFault(BackupAtPeakFault):
+    fault_type = "logical_backup"
+    fact_key = "logical_backup"
+    job_word = "dump"
+    exit_key = "dump_exit_status"
+
+    def __init__(self, ctx: Any) -> None:
+        super().__init__(ctx)
+        self._at_dump_end: list[dict[str, Any]] | None = None
+
+    @property
+    def plan(self) -> Any:
+        return self.ctx.scenario.fault.logical_backup
+
+    async def _end_job_sessions(self) -> int:
+        return await self.ctx.adapter.end_backup_sessions()
+
+    async def _after_job_end(self) -> None:
+        try:
+            self._at_dump_end = [t for t in await self.ctx.adapter.table_vacuum_state() if _is_tpcc(t["table"])]
+        except Exception as exc:  # noqa: BLE001 -- the cleanup check then reads its start from the samples
+            self.ctx.facts["vacuum_at_dump_end_error"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    async def observe_settings(self) -> dict[str, str]:
+        # the settings the cleanup after the dump depends on: read only, compared after the run
+        return await self.ctx.adapter.observe_autovacuum_settings()
+
+    async def check_ready(self) -> None:
+        if not self.ctx.node.backup_dir:
+            raise PhaseAbort(f"{self.ctx.node.name} has no backup_dir (infrastructure feature backup_scratch_dir)")
+        try:      # before the baseline: a target without the dump programs is refused in seconds
+            tools = await self.ctx.adapter.resolve_backup_tools()
+        except RuntimeError as exc:
+            raise PhaseAbort(str(exc)) from None
+        self.ctx.facts["backup_tools"] = list(tools)
+
+    def phase_extension_s(self, phase: str) -> float:
+        if phase == "validate":
+            return self.plan.cleanup_wait_s + READ_BACK_TIMEOUT_S
+        if phase == "recovery":
+            return self._recovery_extension_s()
+        return super().phase_extension_s(phase)
+
+    def samplers(self) -> list[Any]:
+        return [VacuumStateSampler(self.ctx.adapter, self.ctx.stream)]
+
+    async def after_inject(self, detail: dict[str, Any]) -> None:
+        ctx = self.ctx
+        ctx.disclosures.append(
+            f"The dump ({detail.get('jobs')} parallel jobs, directory format) is written to the target's own disk "
+            f"({detail.get('dump_dir')}), which the database also uses: harsher than a backup to separate storage.")
+        ctx.disclosures.append(
+            f"Customers' p99: all types together from the exact window percentile; per type, the median of the "
+            f"per-second p99 during the dump against the same in the baseline (the samples hold no per-type "
+            f"histograms). Both must stay at most {P99_RATIO_MAX:g}x (NEEDS SIGN-OFF).")
+        ctx.disclosures.append(
+            f"Cleanup after the dump is judged at the start of validate, before its own checks: within "
+            f"{self.plan.cleanup_wait_s:g} s, every customer-updated table that went past its autovacuum trigger "
+            "during the dump has been vacuumed since, and its dead rows are back to at most the larger of its "
+            "trigger and its own peak in the baseline (NEEDS SIGN-OFF).")
 
     # --- the dump's effect on cleanup ---------------------------------------------------------
 
@@ -251,12 +347,7 @@ class LogicalBackupFault(HeldFault):
     async def measure(self, events: list[Any]) -> dict[str, Any]:
         ctx = self.ctx
         m = await super().measure(events)           # oltp_tps_ratio, oltp_p99_ratio over the dump
-        ratio = m.get("oltp_tps_ratio")
-        if isinstance(ratio, (int, float)):
-            m["customer_tps_lost_pct"] = round(100.0 * (1.0 - ratio), 2)
-        else:
-            m["customer_tps_lost_pct"] = NOT_MEASURED
-            ctx.not_measured["customer_tps_lost_pct"] = ctx.not_measured.get("oltp_tps_ratio", "no TPS ratio")
+        m.update(self._customer_tps_lost(m))
         m.update(self._type_p99(events))
         disk = self._disk_read_ratio(events)
         m.update(disk)
@@ -265,8 +356,7 @@ class LogicalBackupFault(HeldFault):
         m["tables_past_trigger"] = len(crossed)
         m.update(self._confirmed(disk.get("disk_read_ratio"), crossed))
         m.update(self._cleanup())
-        job = ctx.facts.get("backup_job") or {}
-        finished = job.get("exit_status") == 0 and not job.get("capped")
+        finished, job = self._job_finished()
         m["dump_finished"] = finished
         if isinstance(job.get("duration_s"), (int, float)):
             m["dump_duration_s"] = job["duration_s"]
@@ -299,57 +389,6 @@ class LogicalBackupFault(HeldFault):
             self.ctx.not_measured[name] = "no customer-updated table went past its autovacuum trigger during the dump"
             return {name: NOT_MEASURED}
         return {name: bool(result.get("cleaned"))}
-
-    def _disk_read_ratio(self, events: list[Any]) -> dict[str, Any]:
-        ctx, name = self.ctx, "disk_read_ratio"
-        t0 = ctx.t0_ns
-        if t0 is None or len(self._baseline_ns) < 2:
-            ctx.not_measured[name] = "no baseline window or no T0"
-            return {name: NOT_MEASURED}
-
-        def mean_bi(lo: int, hi: int) -> float | None:
-            vals = [float(e.data["bi"]) for e in events if e.source == "host_stats" and e.kind == "sample"
-                    and lo <= e.t_mono_ns <= hi and e.data.get("bi") is not None]
-            return statistics.fmean(vals) if vals else None
-        base = mean_bi(self._baseline_ns[0], self._baseline_ns[1])
-        first = mean_bi(t0, t0 + int(CONFIRM_WINDOW_S * 1e9))
-        if base is None or first is None:
-            ctx.not_measured[name] = "the target's disk reads (vmstat) were not sampled in the baseline or the dump's first minute"
-            return {name: NOT_MEASURED}
-        ctx.facts["disk_reads_kib_s"] = {"baseline_mean": round(base, 1), "dump_first_minute_mean": round(first, 1)}
-        return {name: round(first / max(base, 1.0), 2)}
-
-    def _type_p99(self, events: list[Any]) -> dict[str, Any]:
-        """Per type: the median of the per-second p99 during the dump over the same in the baseline."""
-        ctx, name = self.ctx, "customer_type_p99_ratio_max"
-        t0, t1 = ctx.t0_ns, ctx.t1_ns
-        if t0 is None or t1 is None or len(self._baseline_ns) < 2:
-            ctx.not_measured[name] = "no baseline window, or the dump's window is not known"
-            return {name: NOT_MEASURED}
-
-        def medians(lo: int, hi: int) -> dict[str, float]:
-            per: dict[str, list[float]] = {}
-            for e in events:
-                if e.kind != contract.SAMPLE_KIND or e.source != contract.SAMPLE_SOURCE or not lo <= e.t_mono_ns <= hi:
-                    continue
-                for t, stats in (e.data.get(contract.BY_TYPE) or {}).items():
-                    if stats.get("p99_ms") is not None:
-                        per.setdefault(t, []).append(float(stats["p99_ms"]))
-            return {t: statistics.median(v) for t, v in per.items() if len(v) >= TYPE_MIN_SECONDS}
-        base, during = medians(self._baseline_ns[0], self._baseline_ns[1]), medians(t0, t1)
-        types = sorted(set(base) & set(during))
-        missing = sorted(set(contract.TPCC_TYPES) - set(types))
-        if not types or missing:
-            ctx.not_measured[name] = (f"fewer than {TYPE_MIN_SECONDS} seconds with a p99 for "
-                                      f"{', '.join(missing) or 'every type'} in the baseline or during the dump")
-            return {name: NOT_MEASURED}
-        ratios = {t: round(during[t] / base[t], 3) for t in types if base[t] > 0}
-        ctx.facts["customer_type_p99_ms"] = {t: {"baseline_median": round(base[t], 2), "dump_median": round(during[t], 2),
-                                                 "ratio": ratios.get(t)} for t in types}
-        if len(ratios) != len(types):
-            ctx.not_measured[name] = "a type's baseline p99 is 0"
-            return {name: NOT_MEASURED}
-        return {name: max(ratios.values())}
 
     async def _dump_checks(self, dump_dir: str | None, finished: bool) -> dict[str, Any]:
         """The dump's size, and whether it reads back whole with every TPC-C table's data in it."""

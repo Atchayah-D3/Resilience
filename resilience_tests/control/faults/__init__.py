@@ -9,6 +9,7 @@ from resilience_tests.control.faults import (  # noqa: F401  (registers behaviou
     during,
     idle_transaction,
     lock_pileup,
+    physical_backup,
     service,
 )
 from resilience_tests.control.faults.base import (  # noqa: F401
@@ -19,5 +20,6 @@ from resilience_tests.control.faults.base import (  # noqa: F401
     during_behaviour,
     fault_behaviour,
     has_fault_behaviour,
+    run_server_settings,
     summary_sections,
 )

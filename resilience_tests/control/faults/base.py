@@ -61,6 +61,14 @@ class FaultBehaviour:
     # Every hook below defaults to doing nothing, so a behaviour overrides only what its
     # fault needs. In the order the phases call them:
 
+    @classmethod
+    def environment_server_settings(cls, scenario: Any, adapter: Any) -> dict[str, str]:
+        """Server settings this fault needs that name something of the environment -- a tool, a path
+        -- and so cannot be written in the catalog (constitution: a scenario names no host or tool):
+        the adapter derives them from the node. Applied, restored and calibrated exactly like the
+        scenario's own server_settings (see run_server_settings). Default: none."""
+        return {}
+
     async def observe_settings(self) -> dict[str, str]:
         """Init: the engine settings that decide how this fault plays out, read through the
         adapter -- never written. Recorded and disclosed with the result."""
@@ -330,6 +338,21 @@ def register_fault(cls: type[FaultBehaviour]) -> type[FaultBehaviour]:
 def register_during(cls: type[DuringBehaviour]) -> type[DuringBehaviour]:
     _register(_DURING, "during", cls.during, cls)
     return cls
+
+
+def run_server_settings(scenario: Any, adapter: Any) -> dict[str, str]:
+    """Every server setting a run of `scenario` applies: the catalog's server_settings plus those its
+    fault behaviour derives from the environment (FaultBehaviour.environment_server_settings). The
+    one source for the run (orchestrator) and for calibrating with a scenario's settings
+    (control/calibrate.py), so both apply and fingerprint the same set."""
+    fault = getattr(scenario, "fault", None)
+    cls = _FAULTS.get(fault.type, FaultBehaviour) if fault is not None else FaultBehaviour
+    extra = cls.environment_server_settings(scenario, adapter)
+    clash = sorted(set(extra) & set(scenario.server_settings))
+    if clash:
+        raise ValueError(f"{scenario.id}: server_settings {', '.join(clash)} are set both by the catalog and by "
+                         f"the {fault.type if fault else '?'} behaviour from the environment")
+    return {**scenario.server_settings, **extra}
 
 
 def has_fault_behaviour(fault_type: str) -> bool:

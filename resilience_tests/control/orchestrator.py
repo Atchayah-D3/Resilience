@@ -41,7 +41,8 @@ from resilience_tests.analysis.rto_decomposer import (
     first_write_after,
     write_recovery,
 )
-from resilience_tests.control.faults import PhaseAbort, during_behaviour, fault_behaviour, summary_sections
+from resilience_tests.control.faults import (PhaseAbort, during_behaviour, fault_behaviour, run_server_settings,
+                                          summary_sections)
 from resilience_tests.control.faults.base import Sampler
 from resilience_tests.control.killswitch import ledger_for, revert_outstanding
 from resilience_tests.control.target_lock import TargetBusy, TargetLock  # noqa: F401  (TargetBusy re-exported)
@@ -1371,7 +1372,10 @@ class TestOrchestrator:
         server's configuration file and applied by a restart (OsSshServerSettingsDriver).
         Restored by cleanup's revert -- or by the kill switch after a crash -- like an injection.
         A value already in effect is left alone; nothing is changed at all if none differs."""
-        wanted = self.scenario.server_settings
+        try:
+            wanted = run_server_settings(self.scenario, self.adapter)
+        except (ValueError, RuntimeError, NotImplementedError) as exc:
+            raise PhaseAbort(f"server_settings cannot be applied: {exc}") from None
         if not wanted:
             return
         driver = OsSshServerSettingsDriver(self.profile)
@@ -1418,7 +1422,10 @@ class TestOrchestrator:
             self.disclosures.append("Not checked against a calibration of normal: this run drives its own workload "
                                     "(calibrations describe the common workload, specs/011-calibrated-normal).")
             return
-        run_settings = calibration.run_settings_of(self.scenario.server_settings)
+        try:
+            run_settings = calibration.run_settings_of(run_server_settings(self.scenario, self.adapter))
+        except (ValueError, RuntimeError, NotImplementedError) as exc:
+            raise PhaseAbort(f"server_settings cannot be applied: {exc}") from None
         current = await calibration.current_fingerprint(self.adapter, self.node, self.attached.used, run_settings)
         store = calibration.CalibrationStore(self.profile.driver_host.run_dir)
         record = store.usable(current)

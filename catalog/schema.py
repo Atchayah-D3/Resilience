@@ -53,6 +53,9 @@ Capability = Literal[
                                     # connections or open transactions (fault.connection_leak)
     "logical_backup",               # a full logical backup of the database runs on the target, tagged,
                                     # read back afterwards (fault.logical_backup, NL-N-I06b)
+    "physical_backup",              # a full physical backup with WAL archiving runs on the target, then is
+                                    # listed, verified and restored to a scratch area (fault.physical_backup,
+                                    # NL-N-I06a)
 ]
 
 # Infrastructure a scenario cannot be run to specification without (docs/infra-requirements.md).
@@ -68,6 +71,10 @@ InfraFeature = Literal[
     "backup_scratch_dir",           # a directory on the target, owned by the cluster's OS user, where a
                                     # logical backup may be written and removed (NL-N-I06b); the node
                                     # names it (node.backup_dir)
+    "physical_backup_repo",         # a physical-backup tool installed on the target with a stanza for the
+                                    # cluster, a repository with room for a full backup and its WAL archive,
+                                    # and a scratch directory for the restore check, owned by the cluster's
+                                    # OS user (NL-N-I06a); the node names them (node.physical_backup)
 ]
 
 # Framework §9 -- the 21 categories.
@@ -92,7 +99,7 @@ FaultType = Literal[
     "process_kill", "service_restart", "config_reload", "connection_exhaustion", "idle_in_transaction", "resource_limit", "resource_stress", "network_delay", "network_loss",
     "network_rate", "network_partition", "proxy_fault", "storage_write_loss", "storage_latency",
     "filesystem_full", "host_power_loss", "clock_skew", "data_corruption", "counter_preseed",
-    "lock_pileup", "analytics_load", "connection_leak", "logical_backup",
+    "lock_pileup", "analytics_load", "connection_leak", "logical_backup", "physical_backup",
 ]
 # Env-profile section that resolves each fault type to a driver (Arch §3.1: power_control,
 # noisy_neighbour, storage_fault; the OS/SSH driver serves the rest, Arch §5).
@@ -476,6 +483,30 @@ class LogicalBackup(_Model):
     disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
 
 
+class PhysicalBackup(_Model):
+    """A full physical backup at peak with WAL archiving (fault type physical_backup, NL-N-I06a): the
+    environment's physical-backup tool takes a full backup of the cluster on the target with
+    `process_max` processes, while every finished WAL file is archived; fault.duration is its cap (at
+    the cap it is stopped and the run fails). Afterwards the backup is listed, verified and restored to
+    a scratch directory, where a server is started on it to prove it works. Every number is NEEDS
+    SIGN-OFF (docs/r5-internal-scenarios-plan.md 6.4) until a pilot measures it.
+
+    `process_max`: the tool's parallel processes (the plan's 6a: its default, one). `expected_backup_fraction`:
+    the backup's expected size in the repository as a share of the database's; `expected_archive_fraction`:
+    the WAL archived during a run, the same way -- both the disk guard's estimates until a pilot measures
+    them (each run records the real sizes). `disk_guard_factor`: the free space required before the fault,
+    as a multiple of those estimates (repository) and of the database's size (scratch restore).
+    `disk_read_ratio_min`: disk reads in the backup's first minute against the baseline's, for the fault
+    to count as confirmed. `restore_timeout_s`: the restore and the start of the server on it."""
+
+    process_max: int = Field(default=1, ge=1, le=16)
+    expected_backup_fraction: float = Field(default=0.8, gt=0, le=2.0)
+    expected_archive_fraction: float = Field(default=1.5, gt=0, le=10.0)
+    disk_guard_factor: float = Field(default=1.5, ge=1.0)
+    disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
+    restore_timeout_s: float = Field(default=3600.0, gt=0)
+
+
 class Fault(_Model):
     type: FaultType
     # The env-profile section that serves this fault type (os_ssh, power_control, ...); the
@@ -490,6 +521,7 @@ class Fault(_Model):
     analytics_load: AnalyticsLoad | None = None
     connection_leak: ConnectionLeak | None = None
     logical_backup: LogicalBackup | None = None
+    physical_backup: PhysicalBackup | None = None
 
     @model_validator(mode="after")
     def _driver_section(self) -> Fault:
@@ -524,6 +556,10 @@ class Fault(_Model):
             raise ValueError("fault.logical_backup is required for, and only defined for, logical_backup")
         if self.logical_backup is not None and self.duration == "permanent":
             raise ValueError("logical_backup runs until the dump ends, capped by fault.duration: it must be seconds")
+        if (self.physical_backup is not None) != (self.type == "physical_backup"):
+            raise ValueError("fault.physical_backup is required for, and only defined for, physical_backup")
+        if self.physical_backup is not None and self.duration == "permanent":
+            raise ValueError("physical_backup runs until the backup ends, capped by fault.duration: it must be seconds")
         return self
 
 

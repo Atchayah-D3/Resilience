@@ -17,7 +17,8 @@ import inspect
 import pytest
 
 from resilience_tests.adapters import base
-from resilience_tests.adapters.postgresql import configuration, corruption, host, operations, sessions, tpcc
+from resilience_tests.adapters.postgresql import (backup, configuration, corruption, host, operations, physical_backup,
+                                                  sessions, tpcc)
 from resilience_tests.adapters.postgresql.adapter import PostgreSQLAdapter
 from tests.test_adapter_seam import FakeAdapter
 from tests.test_safety_ledger_profile import NODE
@@ -28,6 +29,8 @@ MIXINS = {
     corruption.CorruptionMixin: base.CorruptionSupport,
     tpcc.TpccMixin: base.TpccSupport,
     configuration.ConfigurationMixin: base.ConfigurationSupport,
+    backup.BackupMixin: base.BackupSupport,
+    physical_backup.PhysicalBackupMixin: base.PhysicalBackupSupport,
 }
 
 
@@ -49,7 +52,7 @@ def _self_uses(cls: type) -> set[str]:
 
 def test_the_interface_groups_do_not_overlap_and_make_up_the_adapter():
     groups = (base.CoreAdapter, base.SessionFaultSupport, base.OperationSupport, base.CorruptionSupport,
-              base.TpccSupport, base.ConfigurationSupport)
+              base.TpccSupport, base.ConfigurationSupport, base.BackupSupport, base.PhysicalBackupSupport)
     seen: set[str] = set()
     for group in groups:
         mine = _declared(group) - {"_abc_impl"}

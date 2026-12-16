@@ -35,6 +35,7 @@ class Capability(str, Enum):
     ANALYTICS_SESSIONS = "analytics_sessions"
     CONNECTION_LEAK = "connection_leak"
     LOGICAL_BACKUP = "logical_backup"
+    PHYSICAL_BACKUP = "physical_backup"
 
 
 class TransactionOutcome(str, Enum):
@@ -906,6 +907,82 @@ class BackupSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot read its tables' vacuum state")
 
 
+class PhysicalBackupSupport:
+    """NL-N-I06a, a full physical backup at peak with WAL archiving (fault type physical_backup): the
+    environment's physical-backup tool (node.physical_backup) run on the target as the cluster's OS
+    user, the WAL archived through it, and the backup listed, verified and restored to a scratch
+    directory afterwards. An engine declares Capability.PHYSICAL_BACKUP only when it implements all of
+    it; the defaults refuse."""
+
+    def physical_backup_archive_settings(self) -> dict[str, str]:
+        """The server settings that archive every finished WAL file through the node's tool, in the
+        engine's own syntax (applied and restored like a scenario's server_settings)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def physical_backup_check(self) -> dict[str, Any]:
+        """Read only: the tool's version and its own check of the setup (the stanza, and that WAL
+        reaches the repository): {version, check_exit, check_output}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    def physical_backup_command(self, annotation: str, process_max: int) -> str:
+        """The shell command (for RemoteHost.run) that takes a full backup with `process_max` processes,
+        starting at once (a fast checkpoint) and labelled with `annotation` (the run's id)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def physical_backup_sessions(self) -> list[dict[str, Any]]:
+        """The backup's sessions on the server now: [{pid, state, application_name}]."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def end_physical_backup_sessions(self) -> int:
+        """End every session of the backup (as the cluster's superuser), which aborts it; how many."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def physical_backup_info(self, annotation: str, started_wall_s: float | None) -> dict[str, Any]:
+        """The repository's listing of the backup labelled `annotation` (or, from a tool that keeps no
+        labels, the full backup that started at or after `started_wall_s`): {info_exit, found, label,
+        type, error (the tool marked it bad), size_bytes, repo_bytes, info_error}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def physical_backup_verify(self, timeout_s: float) -> dict[str, Any]:
+        """The tool's own verification of the repository (every file's checksum, the WAL needed):
+        {verify_exit, verify_errors, verify_s}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def physical_restore_check(self, label: str, target_dir: str, tables: list[str], count_tables: list[str],
+                                     timeout_s: float) -> dict[str, Any]:
+        """Restore backup `label` into `target_dir` (created here, must not exist), start a server on it on
+        the node's restore port (local connections only, no archiving) until its recovery has ended, and
+        read it: {restore_exit, restore_errors, started, in_recovery, tables_missing (of `tables`),
+        counts ({table: rows} for `count_tables`)}. The server is left running for the caller to stop
+        (stop_restore_server) -- also when this raises."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def stop_restore_server(self, target_dir: str) -> dict[str, Any]:
+        """Stop a server running on `target_dir`, if any (idempotent): {was_running, stopped}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
+
+    async def table_row_counts(self, tables: list[str]) -> dict[str, int]:
+        """Read only: the exact row count of each of `tables` in the harness database."""
+        raise NotImplementedError(f"{type(self).__name__} cannot count rows")
+
+    async def archiver_state(self) -> dict[str, Any]:
+        """Read only, the WAL archiver's counters: {archived_count, failed_count, last_failed_wal}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot report WAL archiving")
+
+    async def wal_state(self) -> dict[str, Any]:
+        """Read only: {wal_bytes (the WAL directory's size now), max_wal_bytes (the setting)}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot report its WAL directory")
+
+    async def server_started_at(self) -> float:
+        """Read only: when the server last started (epoch seconds); a restart moves it."""
+        raise NotImplementedError(f"{type(self).__name__} cannot report its start time")
+
+    async def observe_wal_settings(self) -> dict[str, str]:
+        """Read only: the settings that decide how WAL piles up during a backup (max_wal_size,
+        checkpoint_timeout, wal_level, archive_timeout)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot report its WAL settings")
+
+
 class ConfigurationSupport:
     """Cluster-level settings a scenario runs under (catalog server_settings): recorded,
     written to the server's configuration file, applied by a restart, verified -- and restored
@@ -940,7 +1017,8 @@ class ServerSettingsRefused(RuntimeError):
 
 
 class BaseDatabaseAdapter(CoreAdapter, SessionFaultSupport, OperationSupport, CorruptionSupport, TpccSupport,
-                          AnalyticsSupport, ConnectionLeakSupport, BackupSupport, ConfigurationSupport):
+                          AnalyticsSupport, ConnectionLeakSupport, BackupSupport, PhysicalBackupSupport,
+                          ConfigurationSupport):
     """Per-engine implementation: the core plus every fault-support interface, which is what
     the harness types against. Registered by engine name; selected by the env profile. An
     engine overrides what it supports; everything else keeps the interfaces' defaults, which

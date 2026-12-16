@@ -36,6 +36,7 @@ from typing import Any
 from catalog.schema import DEFAULT_DRIVER_SECTION, load_catalog
 from resilience_tests.adapters import postgresql  # noqa: F401  (registers the adapter)
 from resilience_tests.adapters.base import adapter_for
+from resilience_tests.control.faults import run_server_settings
 from resilience_tests.control.killswitch import ledger_for
 from resilience_tests.control.profile import EnvProfile, Node, load_profile
 from resilience_tests.execution.injectors.server_settings import SERVER_SETTINGS, OsSshServerSettingsDriver
@@ -309,7 +310,8 @@ def main(argv: list[str] | None = None) -> int:
     run_settings: dict[str, str] = {}
     if args.with_settings_of:
         scenario = load_catalog().scenarios[args.with_settings_of]
-        run_settings = cal.run_settings_of(scenario.server_settings)
+        # the same settings a run of it applies, those derived from the environment included
+        run_settings = cal.run_settings_of(run_server_settings(scenario, adapter_for(profile.database.engine, node)))
         if not run_settings:
             print(f"{args.with_settings_of} sets only logging-only settings: the normal calibration applies")
             return 0
