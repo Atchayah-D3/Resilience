@@ -1,0 +1,178 @@
+# NL-N-I05a -- Bulk load / checkpoint storm, run 5a: one big import (internal NL-N scenario, not a
+# Framework row). Source: docs/Resilience_Noisy_Neighbour_Scenario_Briefing.pdf, card I5;
+# docs/selected-noisy-neighbour-scenarios.md section 5; spec 013.
+#
+# Next to the customers (the common TPC-C workload), the environment's import login streams an archive
+# of order lines into the harness's indexed load table through ONE COPY, as one transaction: the
+# harness's 1 GB data file (fixed seed, written once on the harness host) sent again and again. The
+# index on item_id takes the rows in random order, so after every checkpoint the first change to each
+# of its pages writes the whole page into the WAL, and each checkpoint has scattered pages to write.
+# The COPY ends -- and commits -- once 3 x max_wal_size of WAL was written since it started (24 GB with
+# today's 8 GB; read from the server, never typed in), which forces a checkpoint about every
+# max_wal_size / (1 + checkpoint_completion_target): 5-6 of them. Caps: the catalog's 100 million
+# rows, and at most 1.25 x the rows the pilot's WAL per row says the target needs (so the disk guard's
+# worst case is what can be written), and fault.duration (30 minutes).
+#
+# The pilot (python -m resilience_tests.control.load_pilot --env <profile>), run ONCE per harness
+# machine with NO workload running, writes the data file when it is missing and measures the WAL and
+# the disk one row costs and the WAL rate the loader reaches. The run reuses it while the pilot's
+# version, the harness host, the server version and the file stay the same; otherwise it is refused.
+#
+# The storm must really happen (the COPY committed, the server's requested-checkpoint counter and the
+# server log each show at least 3 checkpoints forced by WAL during the load, the WAL rate in the load's
+# first minute at least 5x the baseline's); the customers keep at least 70% of their TPS, at most 2x
+# their p99 over the load window, and TPC-C's response-time limits on the worst one-second p90 of each
+# type; every checkpoint started from the load's start to the end of the recovery watch completes,
+# none longer than checkpoint_timeout; the WAL directory's peak stays at most 1.5 x max_wal_size; every
+# row sent is in the table; the customers are back to normal within checkpoint_timeout + 60 s of the
+# commit; nothing is lost or damaged (the integrity check covers the load table and its two indexes);
+# nothing is left.
+#
+# Invalid (stopped, never a pass): the import login missing, unable to log in or a superuser;
+# max_wal_size or checkpoint_timeout unreadable; the baseline missed the planned rate; no data file of
+# file_rows rows; no pilot, or one measured with anything it depends on different; the disk guard
+# fails (the load's worst case, the WAL directory's growth to 1.5 x max_wal_size and a 10 GB reserve
+# do not fit on the data filesystem, or would cross the standing disk abort); and, after the load, the
+# workload driver's loop ran 0.1 s late during it, or the storm fell short while the loader's own
+# process averaged 80% of a core or more: the harness may have been the limit; the measures are kept
+# as evidence, no verdict. Every threshold is NEEDS SIGN-OFF except structural_integrity_errors == 0
+# (Framework §16.3).
+
+id: NL-N-I05a
+name: Bulk load / checkpoint storm (5a, one big import)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, bulk_load]
+needs_infra: [loader_login]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as NL-N-I01/I02
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: bulk_load
+  section: os_ssh
+  target: primary
+  duration: 1800                 # the load's time cap: 30 minutes (NEEDS SIGN-OFF)
+  bulk_load:
+    wal_target_x_max_wal_size: 3.0   # the plan's 3x (NEEDS SIGN-OFF)
+    row_cap: 100000000               # about 20 GB with the indexes (NEEDS SIGN-OFF)
+    row_cap_margin: 1.25
+    file_rows: 8500000               # about 1 GB of CSV
+    forced_checkpoints_min: 3        # NEEDS SIGN-OFF
+    wal_rate_ratio_min: 5.0          # the load's first minute against the baseline (NEEDS SIGN-OFF)
+    first_minute_s: 60
+    disk_reserve_gb: 10              # NEEDS SIGN-OFF
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed                 # the COPY committed rows; the server's counter: >= 3 checkpoints requested
+  - forced_checkpoints_counter      # reported
+  - forced_checkpoints_logged       # reported: checkpoints forced by WAL in the server log during the load
+  - forced_checkpoints_ok
+  - baseline_wal_mb_s               # reported
+  - load_wal_mb_s                   # reported
+  - load_wal_rate_ratio             # reported: the load's first minute / the baseline
+  - load_wal_rate_ok
+  - load_wal_bytes                  # reported
+  - oltp_tps_ratio
+  - oltp_p99_ratio
+  - load_response_time_ok
+  - checkpoints_incomplete
+  - checkpoint_over_timeout
+  - checkpoint_max_s                # reported
+  - checkpoint_timeout_s            # reported: read from the server
+  - max_wal_size_bytes              # reported: read from the server
+  - back_to_normal_limit_s          # checkpoint_timeout_s + 60
+  - wal_dir_peak_bytes              # reported
+  - wal_dir_peak_ratio
+  - load_rows_sent                  # reported
+  - load_rows_in_table              # reported
+  - load_rows_difference
+  - load_passes                     # reported
+  - load_duration_s                 # reported
+  - loader_cpu_pct_mean             # reported
+  - dead_tuples_held_back           # reported
+  - load_table_checked
+  - writer_max_gap_s
+  - server_crash_restarts
+  - loader_sessions_left
+  - load_table_left
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - forced_checkpoints_ok == true
+  - load_wal_rate_ok == true
+  - oltp_tps_ratio >= 0.70
+  - oltp_p99_ratio <= 2.0
+  - load_response_time_ok == true
+  - checkpoints_incomplete == 0
+  - checkpoint_over_timeout == 0
+  - wal_dir_peak_ratio <= 1.5
+  - load_rows_difference == 0
+  - rto_to_slo_s <= back_to_normal_limit_s
+  - load_table_checked == true
+  - writer_max_gap_s <= 5
+  - server_crash_restarts == 0
+  - loader_sessions_left == 0
+  - load_table_left == false
+  - settings_unchanged == true
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P1
+
+see_also: [NL-N-I01a, NL-N-I02c]
+
+description: >
+  One big nightly import, as one COPY in one transaction into an indexed table, writes WAL so fast that
+  the database forces checkpoint after checkpoint next to the customers. The storm must really happen;
+  the customers must keep at least 70% of their TPS, at most 2x their p99 and TPC-C's response times;
+  every checkpoint must complete within checkpoint_timeout, the WAL directory stay within 1.5 x
+  max_wal_size, every row arrive, and service be back to normal within checkpoint_timeout + 60 s, with
+  nothing lost, damaged or left behind. Internal scenario of category NL-N; every threshold NEEDS
+  SIGN-OFF.

@@ -43,6 +43,14 @@ class RunContext:
         """The profile's time bound for one phase."""
         return self._run.profile.phase_timeouts_s[phase]
 
+    @property
+    def max_data_fs_used_pct(self) -> float | None:
+        """The environment's standing abort: the data filesystem's used share at which the run stops
+        (safety.max_data_fs_used_pct), or None when it sets none."""
+        safety = getattr(self._run.profile, "safety", None)
+        value = getattr(safety, "max_data_fs_used_pct", None)
+        return None if value is None else float(value)
+
     # ------------------------------------------------------------------ the run's records
 
     @property

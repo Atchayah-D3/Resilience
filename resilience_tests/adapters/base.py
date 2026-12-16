@@ -34,6 +34,7 @@ class Capability(str, Enum):
     CONTENDED_TABLE = "contended_table"
     ANALYTICS_SESSIONS = "analytics_sessions"
     CONNECTION_LEAK = "connection_leak"
+    BULK_LOAD = "bulk_load"
 
 
 class TransactionOutcome(str, Enum):
@@ -869,6 +870,90 @@ class ConnectionLeakSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run a connection leak")
 
 
+class BulkLoadSupport:
+    """NL-N-I05, a big data import (fault type bulk_load): the environment's loader login (node.loader)
+    streams the harness's data file into ONE COPY into a harness-owned, indexed load table, from a
+    process of its own, every connection tagged; the engine's WAL, checkpoints and their log lines
+    are read for the run. An engine declares Capability.BULK_LOAD only when it implements all of it;
+    the defaults refuse, so a scenario never runs without it."""
+
+    async def observe_load_settings(self) -> dict[str, str | None]:
+        """Read only, stable values (compared again after the run): the server's WAL and checkpoint
+        settings (max_wal_size, min_wal_size, checkpoint_timeout, checkpoint_completion_target,
+        full_page_writes, wal_compression, wal_level, log_checkpoints, synchronous_commit,
+        wal_buffers, server_version) with max_wal_size_bytes and checkpoint_timeout_s; and the loader
+        login: loader_login, role_exists, role_can_login, role_superuser, role_config."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def prepare_load_table(self) -> dict[str, Any]:
+        """Create the harness-owned load table (dropping one left over) and let the loader login insert
+        into it: {table, columns, indexes}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def start_load(self, *, file_path: str, file_rows: int, row_cap: int,
+                         passes_max: int | None) -> dict[str, Any]:
+        """Start the loader process as the loader login and its one COPY from `file_path` (CSV of
+        `file_rows` rows, sent again and again, at most `passes_max` times and `row_cap` rows); returns
+        once rows flow: {supported: True, t0_mono_ns, loader_pid, backend_pid, login, application_name,
+        wal_lsn_start, checkpoints_start} or {supported: False, error}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def load_progress(self) -> dict[str, Any]:
+        """One reading now: {t_mono_ns, wal_bytes (written since the COPY started), rows_sent, passes,
+        phase, ended_by, tuples_processed (the server's own count, None when unseen)}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def finish_load(self, *, ended_by: str, timeout_s: float) -> dict[str, Any]:
+        """End the COPY at a line end and wait for its commit: {committed, rows_copied, rows_sent,
+        committed_mono_ns, ended_by, error, wal_lsn_end, checkpoints_end}. Idempotent."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def load_state(self) -> dict[str, Any]:
+        """Everything recorded about this process's load: {started, phase, ended_by, rows_sent,
+        rows_copied, passes, started_mono_ns, committed_mono_ns, wal_lsn_start, wal_lsn_end,
+        checkpoints_start, checkpoints_end, load (the loader's own CPU samples), error, row_cap}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    def checkpoint_log_entry(self, line: str) -> dict[str, Any] | None:
+        """One server log line about a checkpoint: {event: "start", flags: [...]} or {event:
+        "complete", total_s, write_s, sync_s, buffers}; None for any other line."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def wal_directory_bytes(self) -> int:
+        """The size of the WAL directory now, from the target's filesystem (raises when unreadable)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def data_filesystem_space(self) -> dict[str, Any]:
+        """The data directory's filesystem now: {size_bytes, used_bytes, avail_bytes, filesystem,
+        wal_same_filesystem (the WAL directory on it too)}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def load_table_rows(self) -> int:
+        """Rows in the load table now (every committed row)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def load_table_relations(self) -> dict[str, Any]:
+        """{table: the table's name or None when it is not there, indexes: [names], bytes: table and
+        indexes}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def revert_load(self) -> dict[str, Any]:
+        """Stop the loader (an unfinished COPY is rolled back), end every tagged session on the server
+        and drop the load table. Idempotent, and works from a fresh process (the kill switch)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def load_leftovers(self) -> dict[str, Any]:
+        """What a load left on the target: {sessions: tagged sessions open, table: True when the load
+        table is still there}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+    async def load_pilot(self, *, file_path: str, file_rows: int, seconds: float) -> dict[str, Any]:
+        """The pilot: a fresh load table, a load of `seconds` from the file, committed, then dropped:
+        {seconds, rows, rows_per_s, wal_bytes, wal_bytes_per_row, wal_mb_s, disk_bytes_per_row,
+        loader_cpu_pct_mean, loader_cpu_pct_max, server_version}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
+
 class ConfigurationSupport:
     """Cluster-level settings a scenario runs under (catalog server_settings): recorded,
     written to the server's configuration file, applied by a restart, verified -- and restored
@@ -899,7 +984,7 @@ class ServerSettingsRefused(RuntimeError):
 
 
 class BaseDatabaseAdapter(CoreAdapter, SessionFaultSupport, OperationSupport, CorruptionSupport, TpccSupport,
-                          AnalyticsSupport, ConnectionLeakSupport, ConfigurationSupport):
+                          AnalyticsSupport, ConnectionLeakSupport, BulkLoadSupport, ConfigurationSupport):
     """Per-engine implementation: the core plus every fault-support interface, which is what
     the harness types against. Registered by engine name; selected by the env profile. An
     engine overrides what it supports; everything else keeps the interfaces' defaults, which

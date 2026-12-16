@@ -66,6 +66,11 @@ nodes:
     # CONNECTION LIMIT 20, role setting idle_session_timeout = 180s, no table rights (it only logs in);
     # pg_hba.conf line from the harness host as leaky_role's; password in ~/.pgpass
     idle_leak: {host: 10.11.21.14, port: 5434, dbname: resilience, user: idle_leaky_role}
+    # NL-N-I05a's import login (loader_role), created by the operator: LOGIN, not a superuser, no
+    # table rights of its own (the harness grants it USAGE on its schema resilience_load and INSERT on
+    # its load table, both dropped after the run); pg_hba.conf line from the harness host as
+    # leaky_role's; password in ~/.pgpass
+    loader: {host: 10.11.21.14, port: 5434, dbname: resilience, user: loader_role}
 
 observability:                   # L4 (Arch §9): context only, never pass/fail -- infra/monitoring/README.md
   prometheus_url: http://localhost:9090
@@ -86,6 +91,7 @@ infra:
   - analytics_login              # node.analytics: the operator's report login for NL-N-I01
   - leak_login                   # node.leak: the operator's leaking-module login for NL-N-I02
   - idle_leak_login              # node.idle_leak: the operator's idle-leak login for NL-N-I02a
+  - loader_login                 # node.loader: the operator's import login for NL-N-I05a
 
 phase_timeouts_s:                # every phase is bounded; an unbounded wait is a defect (Arch §15)
   reset: 600

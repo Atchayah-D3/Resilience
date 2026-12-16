@@ -51,6 +51,8 @@ Capability = Literal[
                                     # on the TPC-C tables next to the workload (fault.analytics_load)
     "connection_leak",              # sessions of a separate login with a connection limit leak
                                     # connections or open transactions (fault.connection_leak)
+    "bulk_load",                    # a separate login streams one big COPY into a harness-owned,
+                                    # indexed load table next to the workload (fault.bulk_load)
 ]
 
 # Infrastructure a scenario cannot be run to specification without (docs/infra-requirements.md).
@@ -65,6 +67,8 @@ InfraFeature = Literal[
                                     # operator with CONNECTION LIMIT (NL-N-I02); the node names it
     "idle_leak_login",              # a second such login for the idle leak (NL-N-I02a), with the
                                     # operator's idle_session_timeout as well; the node names it
+    "loader_login",                 # a login for the bulk import (NL-N-I05), created by the operator
+                                    # (LOGIN, not a superuser); the node names it
 ]
 
 # Framework §9 -- the 21 categories.
@@ -89,7 +93,7 @@ FaultType = Literal[
     "process_kill", "service_restart", "config_reload", "connection_exhaustion", "idle_in_transaction", "resource_limit", "resource_stress", "network_delay", "network_loss",
     "network_rate", "network_partition", "proxy_fault", "storage_write_loss", "storage_latency",
     "filesystem_full", "host_power_loss", "clock_skew", "data_corruption", "counter_preseed",
-    "lock_pileup", "analytics_load", "connection_leak",
+    "lock_pileup", "analytics_load", "connection_leak", "bulk_load",
 ]
 # Env-profile section that resolves each fault type to a driver (Arch §3.1: power_control,
 # noisy_neighbour, storage_fault; the OS/SSH driver serves the rest, Arch §5).
@@ -463,6 +467,34 @@ class ConnectionLeak(_Model):
         return self.storm_fill_s + self.storm_level_s * len(self.storm_levels)
 
 
+class BulkLoad(_Model):
+    """A big data import (fault type bulk_load, NL-N-I05a): the environment's loader login streams the
+    harness's data file, again and again, into ONE COPY into a harness-owned, indexed load table, as one
+    transaction, next to the workload. The COPY ends (commits) once `wal_target_x_max_wal_size` x the
+    server's max_wal_size of WAL was written since it started, at the row cap, or at fault.duration
+    (the time cap). Every number is NEEDS SIGN-OFF (not a Framework row).
+
+    `row_cap`: most rows sent. The run uses at most `row_cap_margin` x the rows the pilot says the WAL
+    target needs, so the disk guard's worst case is what the loader can actually write. `file_rows`:
+    rows in the data file (about 1 GB at 8.5 million); the file's own record must agree. `passes_max`:
+    most times the file is sent (None: as many as the WAL target needs; 1 for a file of the whole load).
+    `forced_checkpoints_min`: checkpoints forced by WAL during the load for the fault to count (the
+    server's counter) and in the server log. `wal_rate_ratio_min`: the WAL rate in the load's first
+    `first_minute_s` against the baseline's, at least. `disk_reserve_gb`: free space kept on the data
+    filesystem beyond the load and the WAL directory's growth (the session's TPC-C growth, the end
+    checks' temporary tables, a margin)."""
+
+    wal_target_x_max_wal_size: float = Field(default=3.0, gt=0)
+    row_cap: int = Field(default=100_000_000, ge=1)
+    row_cap_margin: float = Field(default=1.25, ge=1.0)
+    file_rows: int = Field(default=8_500_000, ge=1000)
+    passes_max: int | None = Field(default=None, ge=1)
+    forced_checkpoints_min: int = Field(default=3, ge=1)
+    wal_rate_ratio_min: float = Field(default=5.0, gt=0)
+    first_minute_s: float = Field(default=60.0, gt=0)
+    disk_reserve_gb: float = Field(default=10.0, ge=0)
+
+
 class Fault(_Model):
     type: FaultType
     # The env-profile section that serves this fault type (os_ssh, power_control, ...); the
@@ -476,6 +508,7 @@ class Fault(_Model):
     lock_pileup: LockPileup | None = None
     analytics_load: AnalyticsLoad | None = None
     connection_leak: ConnectionLeak | None = None
+    bulk_load: BulkLoad | None = None
 
     @model_validator(mode="after")
     def _driver_section(self) -> Fault:
@@ -506,6 +539,10 @@ class Fault(_Model):
             if leak.mode == "storm" and abs(float(self.duration) - leak.storm_duration_s()) > 1e-6:
                 raise ValueError(f"connection_leak storm: fault.duration must be storm_fill_s + storm_level_s x levels "
                                  f"= {leak.storm_duration_s():g} s")
+        if (self.bulk_load is not None) != (self.type == "bulk_load"):
+            raise ValueError("fault.bulk_load is required for, and only defined for, bulk_load")
+        if self.bulk_load is not None and self.duration == "permanent":
+            raise ValueError("bulk_load is ended by the harness: fault.duration must be seconds (the load's time cap)")
         return self
 
 
@@ -674,6 +711,14 @@ class Scenario(_Model):
                     and (self.workload.tpcc is None or self.workload.tpcc.active_warehouses is None)):
                 raise ValueError("connection_leak warehouse: unused needs workload.tpcc.active_warehouses, so some "
                                  "warehouses are left to the leak alone")
+        if self.fault.bulk_load is not None:
+            # the loader logs in as its own login; the customers are the TPC-C workload
+            if "bulk_load" not in self.requires:
+                raise ValueError("bulk_load needs requires: [bulk_load]")
+            if "loader_login" not in self.needs_infra:
+                raise ValueError("bulk_load needs needs_infra: [loader_login] (the operator's import login)")
+            if self.workload.profile != "tpcc":
+                raise ValueError("bulk_load needs workload.profile tpcc: the customers are the TPC-C workload")
         if self.internal and self.environment.env_sensitive:
             raise ValueError("an internal scenario is not a Framework §7.3 environment-sensitive row")
 

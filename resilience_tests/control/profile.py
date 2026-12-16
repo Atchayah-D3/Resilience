@@ -98,6 +98,10 @@ class Node(_Model):
     # on it, so the database ends its idle connections; a separate login, so the other runs' leak
     # connections are never ended by that timeout. Required with the infrastructure feature `idle_leak_login`.
     idle_leak: DbEndpoint | None = None
+    # The login of a big data import (NL-N-I05, fault type bulk_load): a role the operator created
+    # (LOGIN, not a superuser). Its password comes from ~/.pgpass. Required with the infrastructure
+    # feature `loader_login`.
+    loader: DbEndpoint | None = None
 
 
 class DriverHost(_Model):
@@ -255,6 +259,8 @@ class EnvProfile(_Model):
             raise ValueError("infra leak_login needs every node's `leak` endpoint (the leaking module's login)")
         if "idle_leak_login" in self.infra and any(n.idle_leak is None for n in self.nodes):
             raise ValueError("infra idle_leak_login needs every node's `idle_leak` endpoint (the idle leak's login)")
+        if "loader_login" in self.infra and any(n.loader is None for n in self.nodes):
+            raise ValueError("infra loader_login needs every node's `loader` endpoint (the import's login)")
         return self
 
     def node(self, name: str) -> Node:
