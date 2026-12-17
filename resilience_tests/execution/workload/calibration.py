@@ -435,6 +435,29 @@ def only_grew(f: Mapping[str, Any]) -> bool:
     return f.get("expected_kinds") == ["grew"] and not f.get("unexpected") and not f.get("backlog")
 
 
+def loaded_bytes(record: Mapping[str, Any]) -> float | None:
+    """The size the calibration's data was loaded at: its smallest size during the calibration, which
+    a calibration taken right after a load starts from."""
+    lo = ((record.get("ranges") or {}).get("database_bytes") or [None])[0]
+    return float(lo) if isinstance(lo, (int, float)) and lo > 0 else None
+
+
+def data_growth(record: Mapping[str, Any], size: Any, max_pct: float) -> dict[str, Any]:
+    """A scenario's starting size (Scenario.max_data_growth_pct): the data now against the size the
+    calibration was loaded at. {ok, growth_pct, why}; ok is False also when either size is unknown --
+    an unknown size never counts as within the limit."""
+    loaded = loaded_bytes(record)
+    if loaded is None or not isinstance(size, (int, float)):
+        return {"ok": False, "growth_pct": None,
+                "why": "the data's size or the calibration's loaded size is not known, so the scenario's "
+                       f"starting size (at most {max_pct:g}% above the loaded size) cannot be checked"}
+    growth = 100.0 * (float(size) / loaded - 1.0)
+    ok = growth <= max_pct
+    return {"ok": ok, "growth_pct": round(growth, 2), "size": float(size), "loaded": loaded,
+            "why": None if ok else (f"the data is {size / 1e9:.2f} GB, {growth:.1f}% above the {loaded / 1e9:.2f} GB "
+                                    f"the calibration was loaded at (at most {max_pct:g}%)")}
+
+
 # --- the store -------------------------------------------------------------------------------------
 
 class CalibrationStore:

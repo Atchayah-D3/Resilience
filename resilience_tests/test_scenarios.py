@@ -88,7 +88,8 @@ def test_scenario(plan_item: RunPlanItem, request: pytest.FixtureRequest, common
     if common_workload is not None:
         if common_workload.unhealthy:
             pytest.skip(f"not run: {common_workload.unhealthy}")
-        problems = common_workload.before_scenario(plan_item.scenario.id)
+        problems = common_workload.before_scenario(plan_item.scenario.id,
+                                                   max_data_growth_pct=plan_item.scenario.max_data_growth_pct)
         if problems:
             pytest.fail(common_workload.unhealthy or "not run: " + "; ".join(problems), pytrace=False)
     options = RunOptions(

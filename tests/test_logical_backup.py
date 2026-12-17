@@ -497,3 +497,29 @@ def test_back_to_normal_is_judged_over_a_whole_60_s_window_as_in_scenario_3():
     b = behaviour(Ctx())
     assert b.slo_tps_window_s() == rto_decomposer.SLO_SUSTAIN_S == 60
     assert b.slo_tps_window_s() == LockPileupFault.slo_tps_window_s(b)
+
+
+def test_the_recovery_watch_is_the_plans_so_a_slow_return_is_timed_not_left_unmeasured():
+    """15-16 Dec 2026: every 6b run stopped watching ~127 s after the dump, so rto_to_slo_s was never
+    measured. The watch is now the plan's recovery_watch_s (10 min) plus one 60 s window; the phase
+    still ends as soon as the service is back to normal. The pass line stays 60 s."""
+    ctx = Ctx()
+    ctx.phase_timeout_s = lambda phase: 120.0
+    b = behaviour(ctx)
+    assert SCENARIO.fault.logical_backup.recovery_watch_s == 600
+    assert b.phase_extension_s("recovery") == 600 + 60 + fb.RECOVERY_WATCH_SLACK_S - 120
+    assert "rto_to_slo_s <= 60" in SCENARIO.accept
+
+
+def test_the_data_at_the_dumps_start_is_reported_against_the_loaded_size():
+    ctx = Ctx(facts={"calibration": {"loaded_bytes": 30.0e9}, "injector_preflight": {"database_bytes": 30.88e9}})
+    assert behaviour(ctx)._data_growth() == {"data_growth_at_dump_pct": 2.93}
+    ctx = Ctx(facts={"injector_preflight": {"database_bytes": 30.88e9}})
+    assert behaviour(ctx)._data_growth() == {"data_growth_at_dump_pct": NOT_MEASURED}
+    assert "data_growth_at_dump_pct" in ctx.not_measured
+
+
+def test_every_backup_scenario_runs_only_near_the_loaded_size():
+    catalog = load_catalog().scenarios
+    for sid in ("NL-N-I06a", "NL-N-I06b", "NL-N-I06e", "NL-N-I06f"):
+        assert catalog[sid].max_data_growth_pct == 5 and "data_growth_at_dump_pct" in catalog[sid].measure, sid

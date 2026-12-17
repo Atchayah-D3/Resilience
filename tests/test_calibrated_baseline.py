@@ -51,10 +51,11 @@ def stored(profile, normal=NORMAL, **over):
     return record
 
 
-def loader(profile, server_settings=None, duration_s=120):
+def loader(profile, server_settings=None, duration_s=120, max_data_growth_pct=None):
     attached = SimpleNamespace(used=USED, info={"id": "oltp-common"}, calibration=None)
     return SimpleNamespace(attached=attached, adapter=StateAdapter(), node=profile.nodes[0], profile=profile,
-                           scenario=SimpleNamespace(server_settings=server_settings or {},
+                           scenario=SimpleNamespace(id="NL-N-I06b", server_settings=server_settings or {},
+                                                    max_data_growth_pct=max_data_growth_pct,
                                                     steady_state=SimpleNamespace(duration_s=duration_s)),
                            facts={}, disclosures=[], calibration=None)
 
@@ -85,6 +86,23 @@ def test_a_calibration_that_no_longer_fits_is_named(env):
     stored(env, ranges={"database_bytes": [30e9, 32e9], "dead_share": [0.005, 0.03]})   # the data grew since
     with pytest.raises(PhaseAbort, match="calibration-oltp-common-1 no longer fits: the database grew"):
         load(loader(env))
+
+
+def test_a_scenario_with_a_starting_size_runs_on_data_near_the_loaded_size(env):
+    stored(env)                                                  # loaded at 37 GB; the data is 38 GB (+2.7%)
+    o = loader(env, max_data_growth_pct=5)
+    load(o)
+    assert o.facts["data_growth_at_start"] == {"ok": True, "growth_pct": 2.7, "size": 38e9, "loaded": 37e9, "max_pct": 5}
+    assert o.facts["calibration"]["loaded_bytes"] == 37e9
+
+
+def test_a_scenario_with_a_starting_size_is_never_judged_on_grown_data(env):
+    """The 6b lines were set on freshly loaded data: run on grown data the run is refused, never judged."""
+    stored(env, ranges={"database_bytes": [35e9, 39e9], "dead_share": [0.005, 0.03]})   # 38 GB is +8.6%
+    load(loader(env))                                            # no starting size: fits the calibration
+    with pytest.raises(PhaseAbort, match=r"NL-N-I06b runs only on data at most 5% above.*38.00 GB, 8.6% above "
+                                         r"the 35.00 GB.*reload the data first"):
+        load(loader(env, max_data_growth_pct=5))
 
 
 def test_a_baseline_length_the_calibration_does_not_serve_is_refused(env):

@@ -399,3 +399,60 @@ def test_reload_before_each_scenario_gives_every_scenario_after_the_first_fresh_
         assert w.before_scenario(sid) == []
     assert starts == [True, True, True, True] and len(stops) == 3          # no reload before the first
     assert [r["why"] for r in w.summary()["reloads"]] == ["before NL-N-I03b", "before NL-N-I03c", "before NL-N-I03d"]
+
+
+# --- a scenario's starting size (Scenario.max_data_growth_pct, NL-N-I06a/b/e/f) ---------------------
+
+def test_a_scenario_with_a_starting_size_runs_without_a_reload_while_the_data_is_near_the_loaded_size(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make()
+    w.start()                                                    # 38 GB: 2.7% above the loaded 37 GB
+    assert w.before_scenario("NL-N-I06b", max_data_growth_pct=5) == [] and stops == []
+    assert w.summary()["size_checks"] == [{"scenario": "NL-N-I06b", "max_pct": 5, "growth_pct": 2.7, "reloaded": False}]
+
+
+def test_data_grown_past_a_scenarios_starting_size_is_reloaded_before_it_though_the_calibration_still_fits(
+        session, monkeypatch):
+    """15-16 Dec 2026: the 6b lines were set on freshly loaded data; after other scenarios the data
+    is larger, the dump runs longer and costs more -- the same scenario would fail on size alone."""
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make()
+    w.start()
+    state["current"] = {**fp(), "database_bytes": 39e9}         # 5.4% above 37 GB, inside the calibrated range
+    assert w.before_scenario("NL-N-I03a") == [] and stops == []  # a scenario without the rule: no reload
+    assert w.before_scenario("NL-N-I06b", max_data_growth_pct=5) == [] and w.unhealthy is None
+    assert starts == [False, True] and len(stops) == 1           # reloaded with a fresh load
+    r = w.summary()["reloads"][0]
+    assert "before NL-N-I06b" in r["why"] and "5.4% above the 37.00 GB" in r["why"]
+    assert w.summary()["size_checks"][-1]["reloaded"] is True
+
+
+def test_a_session_that_cannot_reload_does_not_run_only_that_scenario(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make()
+    w.start()
+    w.started_here = False                                       # attached to someone else's workload
+    state["current"] = {**fp(), "database_bytes": 39e9}
+    problems = w.before_scenario("NL-N-I06b", max_data_growth_pct=5)
+    assert "NL-N-I06b is not run" in problems[0] and "cannot reload" in problems[0] and stops == []
+    assert w.unhealthy is None and w.not_run[0]["scenario"] == "NL-N-I06b"   # the session goes on
+    assert w.before_scenario("NL-N-I03a") == []
+
+
+def test_an_unknown_size_never_counts_as_within_the_starting_size(session, monkeypatch):
+    env, state, make, starts, stops = reloading(session, monkeypatch)
+    w = make()
+    w.start()
+    state["current"] = {**fp(), "database_bytes": None}
+    problems = w.before_scenario("NL-N-I06b", max_data_growth_pct=5)
+    assert problems and "cannot be checked" in problems[0] and stops == []
+
+
+def test_the_growth_check_is_against_the_calibrations_loaded_size():
+    r = record(database_bytes=(30e9, 39.5e9))
+    assert cal.loaded_bytes(r) == 30e9
+    assert cal.data_growth(r, 30.9e9, 5) == {"ok": True, "growth_pct": 3.0, "size": 30.9e9, "loaded": 30e9, "why": None}
+    over = cal.data_growth(r, 36.2e9, 5)
+    assert over["ok"] is False and over["growth_pct"] == 20.67 and "36.20 GB, 20.7% above the 30.00 GB" in over["why"]
+    assert cal.data_growth(r, None, 5)["ok"] is False
+    assert cal.data_growth({"ranges": {}}, 30e9, 5)["ok"] is False

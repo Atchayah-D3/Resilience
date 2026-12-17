@@ -1452,7 +1452,17 @@ class TestOrchestrator:
                                      "static_hash": (record.get("fingerprint") or {}).get("static_hash"),
                                      "run_settings": run_settings, "normal": keep,
                                      "current": {"database_bytes": current.get("database_bytes"),
-                                                 "dead_share": current.get("dead_share")}}
+                                                 "dead_share": current.get("dead_share")},
+                                     "loaded_bytes": calibration.loaded_bytes(record)}
+        limit = self.scenario.max_data_growth_pct
+        if limit is not None:
+            # the scenario's lines hold only on data of the size they were set on: never judged on more
+            growth = calibration.data_growth(record, current.get("database_bytes"), limit)
+            self.facts["data_growth_at_start"] = {k: v for k, v in growth.items() if k != "why"} | {"max_pct": limit}
+            if not growth["ok"]:
+                raise PhaseAbort(f"{self.scenario.id} runs only on data at most {limit:g}% above the loaded size: "
+                                 f"{growth['why']}; reload the data first (a common-workload session reloads it "
+                                 "before this scenario when it started the workload)")
         n = keep.get(f"{window_s:g}") or {}
         self.disclosures.append(
             f"Judged against the calibration {record['id']} ({record.get('status')}): normal for {window_s:g} s windows "

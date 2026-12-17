@@ -18,6 +18,8 @@ environment:
 
 requires: [transactional_markers, structural_integrity_check, tpcc_workload, logical_backup]
 needs_infra: [backup_scratch_dir]
+max_data_growth_pct: 5            # NEEDS SIGN-OFF: the lines hold for data near the loaded size; a
+                                  # session reloads it before this scenario when it grew more
 
 steady_state:
   tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
@@ -54,6 +56,7 @@ fault:
     disk_guard_factor: 1.5       # the plan: free space at least 1.5x the expected dump
     cleanup_wait_s: 900          # the plan: 15 minutes for autovacuum to clean up
     disk_read_ratio_min: 2.0     # the plan: disk reads at least 2x the baseline in the first minute
+    recovery_watch_s: 600        # watch up to 10 min for back to normal (ends as soon as it is)
 
 blast_radius:
   max_nodes_affected: 1
@@ -74,6 +77,7 @@ measure:
   - dump_duration_s                 # reported
   - dump_bytes                      # reported: tunes expected_dump_fraction
   - oltp_tps_ratio                  # reported
+  - data_growth_at_dump_pct         # reported: the data at the job's start against the loaded size
   - customer_tps_lost_pct
   - oltp_p99_ratio
   - customer_type_p99_ratio_max

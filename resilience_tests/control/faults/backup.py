@@ -38,7 +38,6 @@ READ_BACK_TIMEOUT_S = 1800.0
 CUSTOMER_TABLES = ("stock", "customer", "district", "warehouse")
 # "Back to normal" (Framework §6.2), watched from T1: the recovery phase must last until a return
 # starting at the 60 s limit has been held for the whole sustain period.
-RECOVERY_LIMIT_S = 60.0
 RECOVERY_WATCH_SLACK_S = 10.0
 P99_RATIO_MAX = 1.5            # the document's pass line (NEEDS SIGN-OFF); stated in the disclosures
 
@@ -106,8 +105,23 @@ class BackupAtPeakFault(HeldFault):
         return rto_decomposer.SLO_SUSTAIN_S
 
     def _recovery_extension_s(self) -> float:
-        needed = RECOVERY_LIMIT_S + rto_decomposer.SLO_SUSTAIN_S + RECOVERY_WATCH_SLACK_S
+        """The recovery phase watches up to the plan's recovery_watch_s for a return to normal (it ends
+        as soon as one is seen): a window starting that late still needs its whole 60 s to be seen.
+        Was: just the 60 s limit, so on 15-16 Dec 2026 every run stopped watching after ~127 s with
+        rto_to_slo_s not measured, and the real time back to normal was never known."""
+        needed = self.plan.recovery_watch_s + rto_decomposer.SLO_SUSTAIN_S + RECOVERY_WATCH_SLACK_S
         return max(0.0, needed - self.ctx.phase_timeout_s("recovery"))
+
+    def _data_growth(self) -> dict[str, Any]:
+        """Reported: how much larger the data was when the job started than the size the calibration
+        was loaded at -- the starting condition the scenario's lines hold for (max_data_growth_pct)."""
+        loaded = (self.ctx.facts.get("calibration") or {}).get("loaded_bytes")
+        at_job = (self.ctx.facts.get("injector_preflight") or {}).get("database_bytes")
+        if not isinstance(loaded, (int, float)) or not loaded or not isinstance(at_job, (int, float)):
+            self.ctx.not_measured["data_growth_at_dump_pct"] = "the loaded size or the size at the job's start is not known"
+            return {"data_growth_at_dump_pct": NOT_MEASURED}
+        self.ctx.facts["data_bytes_at_job"] = at_job
+        return {"data_growth_at_dump_pct": round(100.0 * (at_job / loaded - 1.0), 2)}
 
     async def baseline_started(self) -> None:
         self._baseline_ns = [time.monotonic_ns()]
@@ -348,6 +362,7 @@ class LogicalBackupFault(BackupAtPeakFault):
         ctx = self.ctx
         m = await super().measure(events)           # oltp_tps_ratio, oltp_p99_ratio over the dump
         m.update(self._customer_tps_lost(m))
+        m.update(self._data_growth())
         m.update(self._type_p99(events))
         disk = self._disk_read_ratio(events)
         m.update(disk)
@@ -449,6 +464,7 @@ class LogicalBackupFault(BackupAtPeakFault):
             f"  dump: exit {job.get('exit_status')}{' (cap reached)' if job.get('capped') else ''}  "
             f"{m.get('dump_duration_s')} s  {round(size / 1e9, 2) if isinstance(size, int) else '?'} GB  "
             f"read back: exit {read.get('read_back_exit')}, TPC-C tables missing {read.get('tpcc_tables_missing')}",
+            f"  data at the dump's start: {m.get('data_growth_at_dump_pct')}% above the loaded size",
             f"  customers: TPS lost {m.get('customer_tps_lost_pct')}%  p99 x{m.get('oltp_p99_ratio')} (all)  "
             f"worst type x{m.get('customer_type_p99_ratio_max')}  disk reads x{m.get('disk_read_ratio')}",
             f"  past the autovacuum trigger during the dump: {cleanup.get('crossed')}  cleaned within "

@@ -91,6 +91,7 @@ class CommonWorkload:
     reload_if_grown: bool = False            # reload instead of re-calibrating when the data grew past the range
     reload_before_each: bool = False         # reload before every scenario after the first
     reloads: list[dict[str, Any]] = field(default_factory=list)        # every reload, with the ended workload's checks
+    size_checks: list[dict[str, Any]] = field(default_factory=list)    # scenarios with a starting size (max_data_growth_pct)
     _only_this_scenario: bool = False
     # seams for the unit tests: the current fingerprint, a calibration run, the ledger's outstanding entries
     fingerprint_fn: Any = None
@@ -291,8 +292,28 @@ class CommonWorkload:
         self._use(made, f"re-calibrated before {scenario_id}")
         return []
 
-    def before_scenario(self, scenario_id: str) -> list[str]:
-        """Cooldown (not before the first scenario), then the health check. Empty list: go."""
+    def _size_rule(self, scenario_id: str, max_pct: float) -> list[str]:
+        """A scenario whose lines hold only on data near the loaded size (Scenario.max_data_growth_pct):
+        when the data has grown past it, reload it -- only a workload this session started; otherwise
+        only this scenario is not run, with the reason. Empty list: go."""
+        f = cal.data_growth(self.calibration or {}, self._current().get("database_bytes"), max_pct)
+        entry = {"scenario": scenario_id, "max_pct": max_pct, "growth_pct": f["growth_pct"], "reloaded": False}
+        self.size_checks.append(entry)
+        if f["ok"]:
+            return []
+        if f["growth_pct"] is None:
+            self._only_this_scenario = True
+            return [f"{scenario_id} is not run: {f['why']}"]
+        if not self.started_here:
+            self._only_this_scenario = True
+            return [f"{scenario_id} is not run: {f['why']}; this session did not start the workload, so it cannot "
+                    "reload the data"]
+        entry["reloaded"] = True
+        return self._reload(f"before {scenario_id}: {f['why']}")
+
+    def before_scenario(self, scenario_id: str, max_data_growth_pct: float | None = None) -> list[str]:
+        """Cooldown (not before the first scenario), then the health check. Empty list: go. With
+        `max_data_growth_pct` (the scenario's), the data is reloaded first when it has grown past it."""
         assert self.folder is not None, "start() first"
         if self.scenarios_run and self.cooldown_s:
             self.say(f"cooldown {self.cooldown_s:g} s before {scenario_id}")
@@ -304,7 +325,10 @@ class CommonWorkload:
         elif self.reload_before_each and self.scenarios_run > 1 and (reloaded := self._reload(f"before {scenario_id}")):
             problems = reloaded
         else:
-            problems = self.check_calibration(scenario_id) or wait_for_health(
+            problems = self.check_calibration(scenario_id)
+            if not problems and max_data_growth_pct is not None:
+                problems = self._size_rule(scenario_id, max_data_growth_pct)
+            problems = problems or wait_for_health(
                 AttachedWorkload(self.folder, None, calibration=self.calibration), self.health_wait_s)
         if problems and self.refusal is not None:
             self.unhealthy = f"not run before {scenario_id}: {self.refusal}"
@@ -343,7 +367,7 @@ class CommonWorkload:
             "grafana_link": self._grafana_link(),
             "calibrations": list(self.calibrations),
             "backlog_waits": list(self.backlog_waits), "not_run": list(self.not_run),
-            "reloads": list(self.reloads),
+            "reloads": list(self.reloads), "size_checks": list(self.size_checks),
         }
 
     def _grafana_link(self) -> str | None:

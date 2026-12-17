@@ -139,6 +139,7 @@ class PhysicalBackupFault(BackupAtPeakFault):
         ctx = self.ctx
         m = await super().measure(events)           # oltp_tps_ratio, oltp_p99_ratio over the backup
         m.update(self._customer_tps_lost(m))
+        m.update(self._data_growth())
         m.update(self._type_p99(events))
         disk = self._disk_read_ratio(events)
         m.update(disk)

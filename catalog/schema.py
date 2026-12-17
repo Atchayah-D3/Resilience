@@ -474,13 +474,16 @@ class LogicalBackup(_Model):
     free space required before the fault, as a multiple of that estimate. `cleanup_wait_s`: how
     long after the dump autovacuum has to clean the tables that went past their trigger.
     `disk_read_ratio_min`: disk reads in the dump's first minute against the baseline's, for the
-    fault to count as confirmed."""
+    fault to count as confirmed. `recovery_watch_s`: how long after the dump the run waits for the
+    service to be back to normal -- the watch ends as soon as it is, so a longer watch costs time
+    only when recovery is slow, and records the real time instead of "not measured"."""
 
     jobs: int = Field(default=4, ge=1, le=16)
     expected_dump_fraction: float = Field(default=0.5, gt=0, le=2.0)
     disk_guard_factor: float = Field(default=1.5, ge=1.0)
     cleanup_wait_s: float = Field(default=900.0, gt=0)
     disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
+    recovery_watch_s: float = Field(default=600.0, ge=60.0, le=3600.0)
 
 
 class PhysicalBackup(_Model):
@@ -497,7 +500,9 @@ class PhysicalBackup(_Model):
     them (each run records the real sizes). `disk_guard_factor`: the free space required before the fault,
     as a multiple of those estimates (repository) and of the database's size (scratch restore).
     `disk_read_ratio_min`: disk reads in the backup's first minute against the baseline's, for the fault
-    to count as confirmed. `restore_timeout_s`: the restore and the start of the server on it."""
+    to count as confirmed. `restore_timeout_s`: the restore and the start of the server on it.
+    `recovery_watch_s`: how long after the backup the run waits for the service to be back to normal
+    (the watch ends as soon as it is)."""
 
     process_max: int = Field(default=1, ge=1, le=16)
     expected_backup_fraction: float = Field(default=0.8, gt=0, le=2.0)
@@ -505,6 +510,7 @@ class PhysicalBackup(_Model):
     disk_guard_factor: float = Field(default=1.5, ge=1.0)
     disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
     restore_timeout_s: float = Field(default=3600.0, gt=0)
+    recovery_watch_s: float = Field(default=600.0, ge=60.0, le=3600.0)
 
 
 class Fault(_Model):
@@ -618,6 +624,13 @@ class Scenario(_Model):
     # journalled in the ledger first, so the kill switch restores it after a crash. A value
     # already in effect is left alone. Values are given as the engine's own settings syntax.
     server_settings: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    # The data at the scenario's start may be at most this many percent above the size the common
+    # workload's calibration was loaded at (its smallest size, right after the load). For a scenario
+    # whose cost grows with the amount of data (a full backup: a longer run, a bigger cache refill),
+    # so its pass lines hold only on data of that size. A common-workload session reloads the data
+    # before the scenario when it is larger (or, with a workload it did not start, does not run it);
+    # the run itself refuses at init if it still is. None: any size the calibration accepts.
+    max_data_growth_pct: float | None = Field(default=None, gt=0, le=100)
     measure: list[str] = Field(min_length=1)
     accept: list[str] = Field(min_length=1)
     priority: Priority
