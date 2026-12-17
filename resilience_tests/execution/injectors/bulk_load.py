@@ -140,7 +140,8 @@ class OsSshBulkLoadDriver(FaultInjector):
         table = await adapter.prepare_load_table()
         path = data_paths(self.run_root())[0]
         detail = dict(await adapter.start_load(file_path=str(path), file_rows=self.plan.file_rows,
-                                               row_cap=self.row_cap, passes_max=self.plan.passes_max))
+                                               row_cap=self.row_cap, passes_max=self.plan.passes_max,
+                                               batch_rows=self.plan.batch_rows))
         if not detail.get("supported"):
             raise FaultNotLanded(f"load not started: {detail.get('error')}", detail)
         detail.update(action="bulk_load", load_table=table, file=str(path))

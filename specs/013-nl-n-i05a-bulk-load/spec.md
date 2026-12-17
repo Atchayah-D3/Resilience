@@ -69,6 +69,17 @@ any change to the target's server settings, a separate WAL volume.
 - Q: Does the integrity check include the load table? → A: Yes. An index built during a checkpoint
   storm must come out intact; that is part of data safety.
 
+### Session 2026-12-17 (after the first two live runs)
+
+- Q: The customers lost most of their throughput in both live runs (TPS 0.38 with 4 active warehouses,
+  0.52 with 7), while dead rows rose from 3.5 to 13.5 million behind the import's one 20-27 minute
+  transaction, and the import itself slowed after 3-4 minutes. Was it the WAL / checkpoint storm or the
+  long transaction? → A: A control run, `NL-N-I05c`: everything as 5a (login, data file, indexed table,
+  WAL target, caps, pilot, disk guard, customers, rules), except that the loader ends the COPY and
+  commits every 100,000 rows (`fault.bulk_load.batch_rows`, NEEDS SIGN-OFF) and goes on where the last
+  COPY stopped in the file, so no transaction stays open longer than one batch. Run with the same layout
+  and rate as 5a; its results are compared with 5a's rule by rule.
+
 ## Target facts (read on e2-u22-3, 15 December 2026)
 
 | Fact | Value |

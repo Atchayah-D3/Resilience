@@ -482,13 +482,17 @@ class BulkLoad(_Model):
     server's counter) and in the server log. `wal_rate_ratio_min`: the WAL rate in the load's first
     `first_minute_s` against the baseline's, at least. `disk_reserve_gb`: free space kept on the data
     filesystem beyond the load and the WAL directory's growth (the session's TPC-C growth, the end
-    checks' temporary tables, a margin)."""
+    checks' temporary tables, a margin). `batch_rows`: None (5a) sends everything in ONE COPY, one
+    transaction; a number (the control run NL-N-I05c) ends the COPY and commits every `batch_rows` rows,
+    then goes on with the next COPY where the last one stopped in the file -- the same import without
+    the long transaction."""
 
     wal_target_x_max_wal_size: float = Field(default=3.0, gt=0)
     row_cap: int = Field(default=100_000_000, ge=1)
     row_cap_margin: float = Field(default=1.25, ge=1.0)
     file_rows: int = Field(default=8_500_000, ge=1000)
     passes_max: int | None = Field(default=None, ge=1)
+    batch_rows: int | None = Field(default=None, ge=1000)
     forced_checkpoints_min: int = Field(default=3, ge=1)
     wal_rate_ratio_min: float = Field(default=5.0, gt=0)
     first_minute_s: float = Field(default=60.0, gt=0)

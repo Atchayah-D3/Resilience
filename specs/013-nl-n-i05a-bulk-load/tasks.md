@@ -49,6 +49,13 @@
 - [ ] T017 Docs: CLAUDE.md (scenario, owner), README/infra notes only with the owner's consent
 - [ ] T018 Live run of NL-N-I05a on e2-u22-3 after the operator creates `loader_role` (owner)
 
+## Phase 9: The control run (added 17 Dec 2026)
+
+- [X] T019 `fault.bulk_load.batch_rows` in catalog/schema.py; the loader's feed and COPY loop commit one batch after another, continuing in the file (resilience_tests/adapters/postgresql/load_process.py); passed through the interface, adapter and driver; disclosure and summary say batches or one transaction
+- [X] T020 The control scenario catalog/NL/NL-N-I05c.yaml (5a plus `batch_rows: 100000`)
+- [X] T021 Tests: batches send exactly one COPY's rows, each committed; finish and abort between batches; the control equals 5a but for the batch size; a run of it (tests/test_bulk_load.py, tests/test_bulk_load_run.py)
+- [ ] T022 Live run of NL-N-I05c on e2-u22-3 with the same layout and rate as run A (owner)
+
 ## Dependencies
 
 T002-T005 before everything; T006 before T007; T007 before T008-T009; T009 before T011-T012; T013

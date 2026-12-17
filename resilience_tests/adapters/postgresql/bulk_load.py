@@ -255,7 +255,7 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
                                                                           f"{LOAD_SCHEMA}.{LOAD_INDEX}"]}
 
     async def start_load(self, *, file_path: str, file_rows: int, row_cap: int,
-                         passes_max: int | None) -> dict[str, Any]:
+                         passes_max: int | None, batch_rows: int | None = None) -> dict[str, Any]:
         login = self._loader_endpoint()
         if login is None:
             return {"supported": False, "error": "the environment names no loader login (node.loader)"}
@@ -265,14 +265,14 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
         loader = LoaderProcess(
             {"host": login.host, "port": login.port, "database": login.dbname, "user": login.user},
             {"file_path": file_path, "file_rows": file_rows, "row_cap": row_cap, "passes_max": passes_max,
-             "table": LOAD_TABLE, "schema": LOAD_SCHEMA, "columns": list(COLUMNS)})
+             "batch_rows": batch_rows, "table": LOAD_TABLE, "schema": LOAD_SCHEMA, "columns": list(COLUMNS)})
         try:
             pid, backend = await loader.start()
         except Exception as exc:  # noqa: BLE001 -- the load did not start: the driver refuses
             return {"supported": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
         self._loader = loader
         self._load = {"started": True, "file": file_path, "file_rows": file_rows, "row_cap": row_cap,
-                      "passes_max": passes_max, "loader_pid": pid, "backend_pid": backend, "login": login.user,
+                      "passes_max": passes_max, "batch_rows": batch_rows, "loader_pid": pid, "backend_pid": backend, "login": login.user,
                       "wal_lsn_start": lsn, "checkpoints_start": checkpoints, "wal_lsn_end": None,
                       "checkpoints_end": None, "finish": None}
         first = await loader.begin()
@@ -284,7 +284,7 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
         return {"supported": True, "t0_mono_ns": first.get("started_mono_ns") or time.monotonic_ns(),
                 "loader_pid": pid, "backend_pid": backend, "login": login.user,
                 "application_name": LOADER_APPLICATION_NAME, "table": QUALIFIED, "row_cap": row_cap,
-                "file_rows": file_rows, "passes_max": passes_max, "wal_lsn_start": lsn,
+                "file_rows": file_rows, "passes_max": passes_max, "batch_rows": batch_rows, "wal_lsn_start": lsn,
                 "checkpoints_start": checkpoints}
 
     async def load_progress(self) -> dict[str, Any]:
@@ -358,7 +358,8 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
                 "passes": state.get("passes"), "bytes_sent": state.get("bytes_sent"),
                 "committed_mono_ns": state.get("committed_mono_ns"), "error": finish.get("error") or state.get("error"),
                 "load": list(state.get("load") or []), "cpu_pct_mean": state.get("cpu_pct_mean"),
-                "cpu_pct_max": state.get("cpu_pct_max"), "loop_lag_max_s": state.get("loop_lag_max_s")}
+                "cpu_pct_max": state.get("cpu_pct_max"), "loop_lag_max_s": state.get("loop_lag_max_s"),
+                "commits": state.get("commits")}
 
     # --- revert --------------------------------------------------------------------------------
 

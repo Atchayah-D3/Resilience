@@ -91,10 +91,12 @@ def test_a_bulk_load_plan_belongs_to_the_bulk_load_fault_only():
 
 def test_the_loader_login_feature_needs_the_nodes_endpoint():
     profile = load_profile("e2-u22-3")
+    without = [n.model_copy(update={"loader": None}).model_dump() for n in profile.nodes]
     with pytest.raises(ValidationError, match="loader_login needs every node's `loader`"):
-        type(profile).model_validate({**profile.model_dump(), "infra": [*profile.infra, "loader_login"]})
+        type(profile).model_validate({**profile.model_dump(), "nodes": without,
+                                      "infra": sorted({*profile.infra, "loader_login"})})
     node = profile.nodes[0].model_copy(update={"loader": DbEndpoint(host="h", port=1, dbname="d", user="loader_role")})
-    ok = type(profile).model_validate({**profile.model_dump(), "infra": [*profile.infra, "loader_login"],
+    ok = type(profile).model_validate({**profile.model_dump(), "infra": sorted({*profile.infra, "loader_login"}),
                                        "nodes": [node.model_dump()]})
     assert ok.nodes[0].loader.user == "loader_role"
 
@@ -653,3 +655,84 @@ def test_the_summary_shows_the_load_its_checkpoints_and_cycles_and_nothing_for_o
     assert "60000000 rows sent in 8 pass(es)" in text and "ended by wal_target" in text
     assert "cycle 1 (from 70.0 s, 150.0 s)" in text and "customers p99 31.5 ms" in text
     assert "difference 0" in text and "1.375 x max_wal_size" in text
+
+
+# --- the control run: the same import committed in batches (NL-N-I05c) ------------------------------
+
+from resilience_tests.adapters.postgresql.load_process import Loader  # noqa: E402
+
+
+def test_the_control_run_is_5a_with_only_the_batch_size_added():
+    a, c = scenario(), load_scenario(CATALOG / "NL-N-I05c.yaml")
+    assert c.fault.bulk_load.batch_rows == 100_000 and a.fault.bulk_load.batch_rows is None
+    assert c.fault.bulk_load.model_copy(update={"batch_rows": None}) == a.fault.bulk_load
+    assert c.accept == a.accept and c.measure == a.measure and c.workload == a.workload
+    assert c.fault.duration == a.fault.duration and c.steady_state == a.steady_state
+
+
+def batches(feed: Feed) -> list[bytes]:
+    """Every COPY's data, as the loader sends them: one COPY after another until the feed is done."""
+    async def go() -> list[bytes]:
+        out = []
+        while not feed.done:
+            out.append(b"".join([b async for b in feed.blocks()]))
+        return out
+    return asyncio.run(go())
+
+
+def test_batches_send_exactly_the_rows_of_one_copy_in_pieces(small_file):
+    one = drain(Feed(small_file, 1000, row_cap=2500, passes_max=None, block_bytes=4096))
+    feed = Feed(small_file, 1000, row_cap=2500, passes_max=None, block_bytes=4096, batch_rows=300)
+    parts = batches(feed)
+    assert [p.count(b"\n") for p in parts] == [300] * 8 + [100]
+    assert b"".join(parts) == one and feed.ended_by == "row_cap" and feed.passes == 3
+
+
+class FakeCopy:
+    """asyncpg's copy_to_table as the loader uses it: reads the COPY's data to its end; an exception
+    raised by the data fails this COPY (nothing of it counts). `after(n)` runs after the n-th COPY."""
+
+    def __init__(self, after: Any = None) -> None:
+        self.copies: list[int] = []
+        self.after = after
+
+    async def copy_to_table(self, table, *, schema_name, columns, source, format, timeout):
+        rows = b"".join([b async for b in source]).count(b"\n")
+        self.copies.append(rows)
+        if self.after:
+            self.after(len(self.copies))
+        return f"COPY {rows}"
+
+
+def loader(small_file: str, conn: FakeCopy, batch_rows: int | None) -> Loader:
+    feed = Feed(small_file, 1000, row_cap=2500, passes_max=None, block_bytes=4096, batch_rows=batch_rows)
+    return Loader(conn, "order_import", "resilience_load", list(lf.COLUMNS), feed)
+
+
+def test_each_batch_is_committed_on_its_own_and_one_copy_stays_one(small_file):
+    conn = FakeCopy()
+    batched = loader(small_file, conn, 300)
+    asyncio.run(batched._copy())
+    assert conn.copies == [300] * 8 + [100] and batched.commits == 9
+    assert batched.rows_copied == 2500 and batched.phase == "committed"
+    assert batched.state()["commits"] == 9 and batched.state()["batch_rows"] == 300
+    conn = FakeCopy()
+    single = loader(small_file, conn, None)
+    asyncio.run(single._copy())
+    assert conn.copies == [2500] and single.commits == 1 and single.rows_copied == 2500
+
+
+def test_a_finish_at_a_batch_end_starts_no_empty_copy(small_file):
+    conn = FakeCopy()
+    lo = loader(small_file, conn, 300)
+    conn.after = lambda n: setattr(lo.feed, "finish_reason", "wal_target") if n == 2 else None
+    asyncio.run(lo._copy())
+    assert conn.copies == [300, 300] and lo.phase == "committed" and lo.feed.ended_by == "wal_target"
+
+
+def test_an_abort_between_batches_keeps_what_was_committed(small_file):
+    conn = FakeCopy()
+    lo = loader(small_file, conn, 300)
+    conn.after = lambda n: setattr(lo.feed, "abort_reason", "reverted") if n == 2 else None
+    asyncio.run(lo._copy())
+    assert lo.phase == "aborted" and lo.commits == 2 and lo.rows_copied == 600

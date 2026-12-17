@@ -441,11 +441,16 @@ class BulkLoadFault(HeldFault):
                  "its role was read, never written. The load table resilience_load.order_import is the harness's own "
                  "(primary key on import_id, index on item_id, autovacuum off on it), made before the load and dropped "
                  "at cleanup; the login was given USAGE on its schema and INSERT on it, nothing else.")
-        d.append(f"Data: one file of {n(meta.get('rows'))} order-line rows ({(meta.get('bytes') or 0) / GB:.2f} GB, fixed "
-                 f"seed {meta.get('seed')}) on the harness host, sent again and again within ONE COPY from a process of "
-                 "its own: one transaction, so every row is committed at the end and none before. While it runs the "
-                 "database may not clean dead rows anywhere such an old transaction could still need: that held-back "
-                 "cleanup in the TPC-C tables is part of what such an import does.")
+        source = (f"Data: one file of {n(meta.get('rows'))} order-line rows ({(meta.get('bytes') or 0) / GB:.2f} GB, "
+                  f"fixed seed {meta.get('seed')}) on the harness host, sent again and again from a process of its own ")
+        if plan.batch_rows:
+            d.append(source + f"in COPYs of {n(plan.batch_rows)} rows, each committed when it ends (the control run: "
+                     "the same import as NL-N-I05a without its one long transaction, so the database may clean dead rows "
+                     "between the batches; NEEDS SIGN-OFF).")
+        else:
+            d.append(source + "within ONE COPY: one transaction, so every row is committed at the end and none before. "
+                     "While it runs the database may not clean dead rows anywhere such an old transaction could still "
+                     "need: that held-back cleanup in the TPC-C tables is part of what such an import does.")
         d.append(f"The load ends at {plan.wal_target_x_max_wal_size:g} x max_wal_size ({o.get('max_wal_size')}) = "
                  f"{wal_target_bytes(plan, max_wal) / GB:.1f} GB of WAL since it started, at {n(detail.get('row_cap'))} rows "
                  f"(the catalog's {n(plan.row_cap)}, at most {plan.row_cap_margin:g} x the rows the pilot's "
@@ -823,7 +828,10 @@ class BulkLoadFault(HeldFault):
                  f"  load: {m.get('load_rows_sent')} rows sent in {m.get('load_passes')} pass(es) of the file, "
                  f"{m.get('load_duration_s')} s, ended by {hold.get('ended_by')} (committed {hold.get('committed')}); "
                  f"WAL {(m.get('load_wal_bytes') or 0) / GB:.2f} GB of a {(hold.get('wal_target_bytes') or 0) / GB:.2f} GB "
-                 f"target; row cap {state.get('row_cap')}; confirmed: {m.get('fault_confirmed')}",
+                 f"target; row cap {state.get('row_cap')}; "
+                 + (f"{state.get('commits')} commits of {state.get('batch_rows')} rows; " if state.get('batch_rows')
+                    else "one transaction; ")
+                 + f"confirmed: {m.get('fault_confirmed')}",
                  f"  WAL rate: baseline {m.get('baseline_wal_mb_s')} MB/s, first minute "
                  f"{(facts.get('load_wal_rates_mb_s') or {}).get('first_minute')} MB/s, whole load "
                  f"{m.get('load_wal_mb_s')} MB/s; first minute / baseline {m.get('load_wal_rate_ratio')} "

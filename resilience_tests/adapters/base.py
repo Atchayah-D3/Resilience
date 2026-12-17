@@ -891,9 +891,10 @@ class BulkLoadSupport:
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
     async def start_load(self, *, file_path: str, file_rows: int, row_cap: int,
-                         passes_max: int | None) -> dict[str, Any]:
+                         passes_max: int | None, batch_rows: int | None = None) -> dict[str, Any]:
         """Start the loader process as the loader login and its one COPY from `file_path` (CSV of
-        `file_rows` rows, sent again and again, at most `passes_max` times and `row_cap` rows); returns
+        `file_rows` rows, sent again and again, at most `passes_max` times and `row_cap` rows; with
+        `batch_rows`, one COPY after another of that many rows, each committed); returns
         once rows flow: {supported: True, t0_mono_ns, loader_pid, backend_pid, login, application_name,
         wal_lsn_start, checkpoints_start} or {supported: False, error}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")

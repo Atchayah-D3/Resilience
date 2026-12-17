@@ -107,8 +107,9 @@ class LoadEngine(OutageAdapter):
         Load.table = True
         return {"table": "resilience_load.order_import"}
 
-    async def start_load(self, *, file_path, file_rows, row_cap, passes_max) -> dict[str, Any]:
+    async def start_load(self, *, file_path, file_rows, row_cap, passes_max, batch_rows=None) -> dict[str, Any]:
         Load.calls.append("start")
+        Load.batch_rows = batch_rows
         Load.lsn_start = Load.lsn()
         Load.started_ns, Load.running, Load.phase = time.monotonic_ns(), True, "streaming"
         Load.checkpoints_start = {"requested": Load.requested}
@@ -218,8 +219,8 @@ def load_env(env, monkeypatch, tmp_path):
     return profile
 
 
-def short(**plan: Any) -> Any:
-    sc = scenario("NL-N-I05a")
+def short(sid: str = "NL-N-I05a", **plan: Any) -> Any:
+    sc = scenario(sid)
     marker = scenario("NL-C-01").workload.model_copy(update={"latency_from": "intended_start"})
     load = sc.fault.bulk_load.model_copy(update={"file_rows": FILE_ROWS, "disk_reserve_gb": 0.0, **plan})
     return sc.model_copy(update={
@@ -319,3 +320,11 @@ def test_the_kill_switch_ends_a_load_left_by_a_crashed_run(load_env):
     Load.table = True
     results = asyncio.run(killswitch.revert_outstanding(load_env, ledger, run_id="crashed-1"))
     assert [o for _, o in results] == ["reverted"] and "revert" in Load.calls and Load.table is False
+
+
+def test_the_control_run_loads_in_batches_and_is_judged_by_5as_rules(load_env):
+    results = run(load_env, short("NL-N-I05c"))
+    assert results["status"] == "passed", why(results)
+    assert Load.batch_rows == 100_000
+    assert any("in COPYs of 100,000 rows, each committed" in d for d in results["disclosures"])
+    assert not any("within ONE COPY" in d for d in results["disclosures"])

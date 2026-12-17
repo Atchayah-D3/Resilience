@@ -3,7 +3,8 @@
 One connection as the loader login, tagged application_name = 'resilience-loader', and ONE
 `COPY <table> (<columns>) FROM STDIN (FORMAT csv)` fed from the data file: read in BLOCK_BYTES blocks
 cut at a line end, the file again and again. One statement is one transaction: every row is committed
-when the COPY ends, none before. Rows are counted as they are sent (the newlines in each block), so
+when the COPY ends, none before. The control run (batch_rows) sends the same rows as one COPY after
+another of `batch_rows` rows each, each committed when it ends. Rows are counted as they are sent (the newlines in each block), so
 the run knows exactly what it sent; the server's own count comes back in the COPY's command tag.
 
 It runs here, apart from the harness's main event loop (log reader, samplers, probes), for the same
@@ -70,46 +71,76 @@ def file_blocks(path: str, block_bytes: int = BLOCK_BYTES) -> Iterator[bytes]:
 
 
 class Feed:
-    """The COPY's data: the file again and again, counted, until told to finish or a cap is reached."""
+    """The COPYs' data: the file again and again, counted, until told to finish or a cap is reached.
+
+    Without `batch_rows` (5a) one COPY takes all of it. With `batch_rows` (the control run) each COPY's
+    `blocks()` ends after that many rows, and the next COPY's continues from the same place in the file
+    (a block cut at a batch's end keeps its other part for the next one), so the rows sent are exactly
+    those of one COPY, only committed in pieces."""
 
     def __init__(self, path: str, file_rows: int, row_cap: int, passes_max: int | None,
-                 block_bytes: int = BLOCK_BYTES) -> None:
+                 block_bytes: int = BLOCK_BYTES, batch_rows: int | None = None) -> None:
         self.path, self.file_rows, self.row_cap, self.passes_max = path, file_rows, row_cap, passes_max
-        self.block_bytes = block_bytes
+        self.block_bytes, self.batch_rows = block_bytes, batch_rows
         self.rows_sent = self.bytes_sent = self.passes = 0
         self.finish_reason: str | None = None
         self.abort_reason: str | None = None
         self.ended_by: str | None = None
+        self.done = False                       # the whole load is over (cap, passes, finish)
         self.first_block_mono_ns: int | None = None
         self.flowing = asyncio.Event()
+        self._source = self._passes()
+        self._pending: bytes | None = None
 
-    async def blocks(self) -> AsyncIterator[bytes]:
+    def _passes(self) -> Iterator[bytes]:
         while True:
             if self.passes_max is not None and self.passes >= self.passes_max:
-                self.ended_by = "passes"
+                self.ended_by = self.ended_by or "passes"
                 return
             self.passes += 1
-            for block in file_blocks(self.path, self.block_bytes):
-                if self.abort_reason:
-                    self.ended_by = "abort"
-                    raise LoadAborted(self.abort_reason)
-                if self.finish_reason:
-                    self.ended_by = self.finish_reason
-                    return
-                left = self.row_cap - self.rows_sent
-                rows = block.count(b"\n")
-                if rows >= left:
-                    block, rows = cut_rows(block, left), left
-                self.rows_sent += rows
-                self.bytes_sent += len(block)
-                if self.first_block_mono_ns is None:
-                    self.first_block_mono_ns = time.monotonic_ns()
-                    self.flowing.set()
-                yield block
-                await asyncio.sleep(0)          # let the pipe and the recorder run between blocks
-                if self.rows_sent >= self.row_cap:
-                    self.ended_by = "row_cap"
-                    return
+            yield from file_blocks(self.path, self.block_bytes)
+
+    def _next_block(self) -> bytes | None:
+        if self._pending is not None:
+            block, self._pending = self._pending, None
+            return block
+        return next(self._source, None)
+
+    async def blocks(self) -> AsyncIterator[bytes]:
+        """One COPY's data: up to `batch_rows` rows (without batches: all of the load)."""
+        in_batch = 0
+        while True:
+            if self.abort_reason:
+                self.ended_by = "abort"
+                raise LoadAborted(self.abort_reason)
+            if self.finish_reason:
+                self.ended_by, self.done = self.finish_reason, True
+                return
+            block = self._next_block()
+            if block is None:
+                self.done = True                # every pass sent (ended_by "passes")
+                return
+            rows = block.count(b"\n")
+            left = self.row_cap - self.rows_sent
+            if self.batch_rows is not None:
+                left = min(left, self.batch_rows - in_batch)
+            if rows > left:
+                head = cut_rows(block, left)
+                self._pending = block[len(head):]
+                block, rows = head, left
+            self.rows_sent += rows
+            self.bytes_sent += len(block)
+            in_batch += rows
+            if self.first_block_mono_ns is None:
+                self.first_block_mono_ns = time.monotonic_ns()
+                self.flowing.set()
+            yield block
+            await asyncio.sleep(0)          # let the pipe and the recorder run between blocks
+            if self.rows_sent >= self.row_cap:
+                self.ended_by, self.done = "row_cap", True
+                return
+            if self.batch_rows is not None and in_batch >= self.batch_rows:
+                return                          # this batch is complete; the load goes on
 
 
 class Loader:
@@ -119,6 +150,7 @@ class Loader:
         self.conn, self.table, self.schema, self.columns, self.feed = conn, table, schema, columns, feed
         self.phase = "connected"
         self.rows_copied: int | None = None
+        self.commits = 0
         self.committed_mono_ns: int | None = None
         self.error: str | None = None
         self.load: list[dict[str, Any]] = []
@@ -130,15 +162,29 @@ class Loader:
         self.task = asyncio.create_task(self._copy(), name="bulk-load-copy")
 
     async def _copy(self) -> None:
+        """One COPY (5a), or one COPY per batch, each committed, until the feed is done (the control
+        run). Each COPY is one statement and so one transaction: committed when it ends."""
+        feed = self.feed
+        self.rows_copied = 0
         try:
-            status = await self.conn.copy_to_table(self.table, schema_name=self.schema, columns=self.columns,
-                                                   source=self.feed.blocks(), format="csv", timeout=None)
-            self.committed_mono_ns = time.monotonic_ns()
-            self.rows_copied = int(str(status).split()[-1])
+            while True:
+                status = await self.conn.copy_to_table(self.table, schema_name=self.schema, columns=self.columns,
+                                                       source=feed.blocks(), format="csv", timeout=None)
+                self.rows_copied += int(str(status).split()[-1])
+                self.commits += 1
+                self.committed_mono_ns = time.monotonic_ns()
+                if feed.done or feed.batch_rows is None:
+                    break
+                if feed.finish_reason:          # asked to finish right at a batch's end: no empty COPY
+                    feed.ended_by, feed.done = feed.finish_reason, True
+                    break
+                if feed.abort_reason:
+                    feed.ended_by = "abort"
+                    raise LoadAborted(feed.abort_reason)
             self.phase = "committed"
         except LoadAborted as exc:
             self.phase, self.error = "aborted", str(exc)[:300]
-        except Exception as exc:  # noqa: BLE001 -- recorded: the COPY failed, nothing of it is committed
+        except Exception as exc:  # noqa: BLE001 -- recorded: the running COPY failed, nothing of it is committed
             self.phase, self.error = "failed", f"{type(exc).__name__}: {exc}"[:300]
             self.feed.ended_by = self.feed.ended_by or "error"
         finally:
@@ -149,6 +195,7 @@ class Loader:
         cpu = [s["cpu_pct"] for s in self.load]
         return {"phase": self.phase, "rows_sent": f.rows_sent, "bytes_sent": f.bytes_sent, "passes": f.passes,
                 "ended_by": f.ended_by, "rows_copied": self.rows_copied, "committed_mono_ns": self.committed_mono_ns,
+                "commits": self.commits, "batch_rows": f.batch_rows,
                 "started_mono_ns": f.first_block_mono_ns, "error": self.error, "load": list(self.load),
                 "cpu_pct_mean": round(sum(cpu) / len(cpu), 1) if cpu else None,
                 "cpu_pct_max": max(cpu) if cpu else None,
@@ -205,7 +252,8 @@ async def _serve(pipe: Connection, connect: dict[str, Any], copy: dict[str, Any]
     except Exception as exc:  # noqa: BLE001 -- reported to the run, which then refuses the load
         reply(("error", f"the loader login could not connect: {type(exc).__name__}: {exc}"[:300]))
         return
-    feed = Feed(copy["file_path"], int(copy["file_rows"]), int(copy["row_cap"]), copy.get("passes_max"))
+    feed = Feed(copy["file_path"], int(copy["file_rows"]), int(copy["row_cap"]), copy.get("passes_max"),
+                batch_rows=copy.get("batch_rows"))
     loader = Loader(conn, copy["table"], copy["schema"], list(copy["columns"]), feed)
     loop.add_reader(pipe.fileno(), readable)
     helpers = [asyncio.create_task(loader.lag_timer()), asyncio.create_task(loader.recorder())]
