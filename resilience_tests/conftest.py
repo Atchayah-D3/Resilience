@@ -39,6 +39,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     g.addoption("--reload-if-grown", action="store_true",
                 help="with --common-workload: when the data has grown past the calibration's size range, reload it "
                      "(about 30 min) instead of re-calibrating; the same calibration then fits again")
+    g.addoption("--repeat", action="store", type=int, default=1,
+                help="run the selected scenarios this many times in a row, in the order given (rounds: A, B, A, B, "
+                     "...); with a common workload all on the same one -- e.g. to see whether a result repeats, or "
+                     "how it changes as the data grows (default 1)")
+    g.addoption("--allow-data-growth", action="store_true",
+                help="run scenarios with a starting size (max_data_growth_pct) on grown data on purpose: no reload "
+                     "for it and no refusal; each run records the growth and says in its report that its lines were "
+                     "set on data near the loaded size (for a study of how results change as the data grows)")
     g.addoption("--reload-before-each-scenario", action="store_true",
                 help="with --common-workload: reload the data before every scenario after the first, so each "
                      "starts on freshly loaded data (about 30 min each); one session, one report")

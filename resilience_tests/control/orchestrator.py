@@ -145,6 +145,8 @@ class RunOptions:
     tpcc_fresh_load: bool = False
     # attach to the running common workload instead of starting the scenario's own (specs/007)
     attach_workload: bool = False
+    # run a scenario with a starting size (max_data_growth_pct) on grown data on purpose (--allow-data-growth)
+    allow_data_growth: bool = False
 
 
 @dataclass
@@ -1458,8 +1460,14 @@ class TestOrchestrator:
         if limit is not None:
             # the scenario's lines hold only on data of the size they were set on: never judged on more
             growth = calibration.data_growth(record, current.get("database_bytes"), limit)
-            self.facts["data_growth_at_start"] = {k: v for k, v in growth.items() if k != "why"} | {"max_pct": limit}
-            if not growth["ok"]:
+            self.facts["data_growth_at_start"] = ({k: v for k, v in growth.items() if k != "why"}
+                                                  | {"max_pct": limit, "allowed": self.options.allow_data_growth})
+            if self.options.allow_data_growth:
+                self.disclosures.append(
+                    f"Run on grown data on purpose (--allow-data-growth): the data was {growth['growth_pct']}% above "
+                    f"the loaded size at the start; this scenario's lines were set on data at most {limit:g}% above "
+                    "it, so this run shows how the result changes with the data's size -- not a verdict on them.")
+            elif not growth["ok"]:
                 raise PhaseAbort(f"{self.scenario.id} runs only on data at most {limit:g}% above the loaded size: "
                                  f"{growth['why']}; reload the data first (a common-workload session reloads it "
                                  "before this scenario when it started the workload)")

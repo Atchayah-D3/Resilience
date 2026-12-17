@@ -456,3 +456,44 @@ def test_the_growth_check_is_against_the_calibrations_loaded_size():
     assert over["ok"] is False and over["growth_pct"] == 20.67 and "36.20 GB, 20.7% above the 30.00 GB" in over["why"]
     assert cal.data_growth(r, None, 5)["ok"] is False
     assert cal.data_growth({"ranges": {}}, 30e9, 5)["ok"] is False
+
+
+def run_session(calls, monkeypatch, pytester, tmp_path, *args):
+    import resilience_tests.test_scenarios as ts
+    ran = []
+
+    async def run_item(item, profile, options):
+        ran.append((item.scenario.id, options.allow_data_growth))
+        run = tmp_path / f"{item.scenario.id}-run-{len(ran)}"
+        run.mkdir(exist_ok=True)
+        (run / "results.json").write_text('{"status": "passed", "scenario": {"id": "%s"}}' % item.scenario.id)
+        return {"run_id": run.name, "status": "passed", "error": None, "evidence_dir": str(run), "measured": {}}
+    monkeypatch.setattr(ts, "run_item", run_item)
+    monkeypatch.setattr(ts, "render_run", lambda d: Path(d) / "report.html")
+    pytester.chdir()
+    result = pytester.runpytest_inprocess(
+        str(REPO / "resilience_tests" / "test_scenarios.py"), "--rootdir", str(REPO), "-p", "no:cacheprovider",
+        "--env", "e2-u22-3", "--common-workload", "workloads/oltp-common.yaml", "--cooldown", "5", *args, "-q")
+    return result, ran
+
+
+def test_repeat_runs_the_scenarios_in_rounds_on_one_workload(calls, monkeypatch, pytester, tmp_path):
+    result, ran = run_session(calls, monkeypatch, pytester, tmp_path,
+                              "--repeat", "3", "--scenario", "NL-N-I03b", "--scenario", "NL-N-I03a")
+    result.assert_outcomes(passed=6)
+    assert [sid for sid, _ in ran] == ["NL-N-I03b", "NL-N-I03a"] * 3
+    assert [c[0] for c in calls].count("start") == 1 and [c[0] for c in calls].count("stop") == 1   # one workload
+
+
+def test_allow_data_growth_runs_a_scenario_with_a_starting_size_without_a_reload(calls, monkeypatch, pytester, tmp_path):
+    """Without the option the stand-in calibration (no loaded size) means 6b is not run; with it, 6b
+    runs on whatever data there is, twice, never reloaded, and the run is told so."""
+    result, ran = run_session(calls, monkeypatch, pytester, tmp_path, "--scenario", "NL-N-I06b")
+    result.assert_outcomes(failed=1)
+    assert ran == [] and not any(c[0] == "start" and "fresh load" in c for c in calls[1:])
+    calls.clear()
+    result, ran = run_session(calls, monkeypatch, pytester, tmp_path,
+                              "--allow-data-growth", "--repeat", "2", "--scenario", "NL-N-I06b")
+    result.assert_outcomes(passed=2)
+    assert ran == [("NL-N-I06b", True), ("NL-N-I06b", True)]
+    assert [c[0] for c in calls].count("start") == 1 and [c[0] for c in calls].count("stop") == 1   # no reload

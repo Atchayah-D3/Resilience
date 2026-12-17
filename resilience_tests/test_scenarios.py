@@ -48,7 +48,12 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     plan, skipped = expand(catalog, profile, reference_env_class=metafunc.config.getoption("--reference-class"), only=only)
     order = {sid: i for i, sid in enumerate(metafunc.config.getoption("--scenario"))}
     plan.sort(key=lambda it: order.get(it.scenario.id, len(order)))     # the order given on the command line
-    params = [pytest.param(item, id=item.run_key) for item in plan]
+    repeat = metafunc.config.getoption("--repeat")
+    if repeat < 1:
+        raise pytest.UsageError(f"--repeat must be at least 1, got {repeat}")
+    # rounds in the order given: A, B, A, B, ... (each id once per round, so the ids stay unique)
+    params = [pytest.param(item, id=item.run_key if repeat == 1 else f"{item.run_key}-r{n}")
+              for n in range(1, repeat + 1) for item in plan]
     params += [pytest.param(None, id=s.scenario_id, marks=pytest.mark.skip(reason=s.reason)) for s in skipped]
     metafunc.parametrize("plan_item", params)
 
@@ -88,8 +93,9 @@ def test_scenario(plan_item: RunPlanItem, request: pytest.FixtureRequest, common
     if common_workload is not None:
         if common_workload.unhealthy:
             pytest.skip(f"not run: {common_workload.unhealthy}")
-        problems = common_workload.before_scenario(plan_item.scenario.id,
-                                                   max_data_growth_pct=plan_item.scenario.max_data_growth_pct)
+        allow_growth = cfg.getoption("--allow-data-growth")
+        problems = common_workload.before_scenario(
+            plan_item.scenario.id, max_data_growth_pct=None if allow_growth else plan_item.scenario.max_data_growth_pct)
         if problems:
             pytest.fail(common_workload.unhealthy or "not run: " + "; ".join(problems), pytrace=False)
     options = RunOptions(
@@ -98,6 +104,7 @@ def test_scenario(plan_item: RunPlanItem, request: pytest.FixtureRequest, common
         workload_note=tpcc_override_note(warehouses) if warehouses else None,
         tpcc_fresh_load=cfg.getoption("--tpcc-fresh-load"),
         attach_workload=common_workload is not None,
+        allow_data_growth=cfg.getoption("--allow-data-growth"),
     )
     results = asyncio.run(run_item(plan_item, profile, options))
     props = request.node.user_properties
