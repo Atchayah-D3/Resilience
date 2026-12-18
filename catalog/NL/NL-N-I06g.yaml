@@ -9,10 +9,14 @@
 #
 # Lines set from the runs of 15-18 Dec 2026 (11 runs of 6b with 4 jobs on fresh data), every one
 # NEEDS SIGN-OFF by the lead:
-#   customer_tps_lost_pct <= 32          11 runs: 24.4-29.1%
-#   oltp_p99_calibrated_ratio <= 5.5     the p99 during the dump against the calibration's high-normal
+#   customer_tps_lost_pct <= 40          11 runs of 6b: 24.4-29.1%; 6g on 18 Dec (2e618c): 35.1% (its dump
+#                                        took 544 s against 468-499 s; no outside cause found). Set wide on
+#                                        purpose (user's decision, 18 Dec): catches a severe change only --
+#                                        the 2-job dump (34.4%) would pass, the 1-job dump (50.5%) fails
+#   oltp_p99_calibrated_ratio <= 10      the p99 during the dump against the calibration's high-normal
 #                                        p99 for 600 s windows: 4 runs 4.59-5.07 (306.8-338.8 ms vs
-#                                        66.8 ms); the run's own baseline is not used for this line, it
+#                                        66.8 ms), 6g on 18 Dec 6.83; wide on purpose as above (2 jobs 5.6
+#                                        would pass, 1 job 10.35 fails); the run's own baseline is not used, it
 #                                        varies 7-12 ms between runs (the same dump read as 26x or 42x)
 #   rto_to_slo_s <= 600                  back to normal from the dump's end, the VACUUM included: 4 runs
 #                                        58-400 s. REPLACES Framework §6.2's 60 s for a backup plus
@@ -113,8 +117,8 @@ accept:
   - fault_confirmed == true
   - dump_finished == true
   - dump_valid == true
-  - customer_tps_lost_pct <= 32           # NEEDS SIGN-OFF: 11 runs 24.4-29.1%
-  - oltp_p99_calibrated_ratio <= 5.5      # NEEDS SIGN-OFF: 4 runs 4.59-5.07
+  - customer_tps_lost_pct <= 40           # NEEDS SIGN-OFF: 12 runs 24.4-35.1%, wide on purpose
+  - oltp_p99_calibrated_ratio <= 10       # NEEDS SIGN-OFF: 5 runs 4.59-6.83, wide on purpose
   - vacuum_after_done == true
   - dead_rows_cleaned == true
   - rto_to_slo_s <= 600                   # NEEDS SIGN-OFF: replaces Framework §6.2's 60 s (4 runs 58-400 s)
@@ -135,7 +139,7 @@ see_also: [NL-N-I06b]
 description: >
   NL-N-I06b's full logical backup (4 parallel jobs) at peak, followed by the cleanup a DBA does after a
   backup: the run VACUUMs stock, customer and new_order as soon as the dump ends. Lines set from the
-  15-18 Dec 2026 runs: TPS lost at most 32%, p99 during the dump at most 5.5x the calibration's
+  15-18 Dec 2026 runs, wide on purpose: TPS lost at most 40%, p99 during the dump at most 10x the calibration's
   high-normal p99, back to normal within 600 s of the dump's end (VACUUM included), the VACUUM done;
   the dump finished and read back whole; nothing lost, damaged or left. Every new line NEEDS SIGN-OFF;
   the 600 s replaces the Framework's 60 s for this variant only.
