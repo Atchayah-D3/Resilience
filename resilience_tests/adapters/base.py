@@ -885,6 +885,11 @@ class BulkLoadSupport:
         login: loader_login, role_exists, role_can_login, role_superuser, role_config."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
+    async def loader_login_check(self) -> dict[str, Any]:
+        """One test login as the loader login (its password, its pg_hba.conf line), closed at once:
+        {ok, login, user, seconds} or {ok: False, login, seconds, error}."""
+        raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
+
     async def prepare_load_table(self) -> dict[str, Any]:
         """Create the harness-owned load table (dropping one left over) and let the loader login insert
         into it: {table, columns, indexes}."""

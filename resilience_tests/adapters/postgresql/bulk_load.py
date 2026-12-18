@@ -238,6 +238,24 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
         return {"table": QUALIFIED if row["present"] else None, "indexes": list(row["indexes"] or []),
                 "bytes": None if row["bytes"] is None else int(row["bytes"])}
 
+    async def loader_login_check(self) -> dict[str, Any]:
+        login = self._loader_endpoint()
+        if login is None:
+            return {"ok": False, "login": None, "error": "the environment names no loader login (node.loader)"}
+        started = time.monotonic()
+        try:
+            conn = await self._connect(endpoint=login, timeout_s=CONNECT_TIMEOUT_S,
+                                       server_settings={"application_name": LOADER_APPLICATION_NAME})
+        except Exception as exc:  # noqa: BLE001 -- the reason is the answer (password, pg_hba.conf, network)
+            return {"ok": False, "login": login.user, "seconds": round(time.monotonic() - started, 3),
+                    "error": f"{type(exc).__name__}: {exc}"[:300]}
+        try:
+            user = await conn.fetchval("SELECT current_user")
+        finally:
+            await conn.close()
+        return {"ok": user == login.user, "login": login.user, "user": user,
+                "seconds": round(time.monotonic() - started, 3)}
+
     # --- the load ------------------------------------------------------------------------------
 
     async def prepare_load_table(self) -> dict[str, Any]:

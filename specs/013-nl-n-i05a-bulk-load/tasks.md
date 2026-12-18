@@ -56,6 +56,11 @@
 - [X] T021 Tests: batches send exactly one COPY's rows, each committed; finish and abort between batches; the control equals 5a but for the batch size; a run of it (tests/test_bulk_load.py, tests/test_bulk_load_run.py)
 - [ ] T022 Live run of NL-N-I05c on e2-u22-3 with the same layout and rate as run A (owner)
 
+## Phase 10: Checks at init (added 18 Dec 2026)
+
+- [X] T023 A test login as the loader login at init (`loader_login_check` in the interface and the PostgreSQL adapter); the data file, pilot and disk guard checked at init in `check_ready` and again before the load (resilience_tests/control/faults/bulk_load.py)
+- [X] T024 Tests: a failed login and a disk that cannot fit are refused in init, before the baseline; the disk checked again before the load (tests/test_bulk_load.py, tests/test_bulk_load_run.py)
+
 ## Dependencies
 
 T002-T005 before everything; T006 before T007; T007 before T008-T009; T009 before T011-T012; T013

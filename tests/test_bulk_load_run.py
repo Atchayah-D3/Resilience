@@ -64,6 +64,7 @@ class Load:
         cls.checkpoint_total_s, cls.completes = 0.3, True
         cls.wal_dir_base, cls.wal_dir_extra = 300_000, 0
         cls.calls: list[str] = []
+        cls.login_ok, cls.avail = True, 44 * GB
 
     @classmethod
     def lsn(cls) -> int:
@@ -140,7 +141,13 @@ class LoadEngine(OutageAdapter):
         return Load.wal_dir_base + (Load.wal_dir_extra if Load.started_ns else 0)
 
     async def data_filesystem_space(self) -> dict[str, Any]:
-        return {"size_bytes": 97 * GB, "used_bytes": 53 * GB, "avail_bytes": 44 * GB, "wal_same_filesystem": True}
+        return {"size_bytes": 97 * GB, "used_bytes": 53 * GB, "avail_bytes": Load.avail, "wal_same_filesystem": True}
+
+    async def loader_login_check(self) -> dict[str, Any]:
+        Load.calls.append("login_check")
+        if Load.login_ok:
+            return {"ok": True, "login": "loader_role", "user": "loader_role", "seconds": 0.01}
+        return {"ok": False, "login": "loader_role", "error": "no pg_hba.conf entry for host, user loader_role"}
 
     async def load_table_rows(self) -> int:
         return Load.rows_sent() - Load.missing
@@ -245,7 +252,7 @@ def test_a_load_that_forces_checkpoints_and_leaves_nothing_passes(load_env):
     m, facts = results["measured"], results["facts"]
     assert m["fault_confirmed"] is True and m["forced_checkpoints_logged"] >= 3 and m["forced_checkpoints_counter"] >= 3
     assert m["load_wal_rate_ratio"] >= 5.0 and m["load_rows_difference"] == 0 and m["load_table_checked"] is True
-    assert facts["hold"]["ended_by"] == "wal_target" and Load.calls[:3] == ["prepare", "start", "finish:wal_target"]
+    assert facts["hold"]["ended_by"] == "wal_target" and Load.calls[:4] == ["login_check", "prepare", "start", "finish:wal_target"]
     assert "revert" in Load.calls and m["load_table_left"] is False
     assert len(facts["load_cycles"]) == m["forced_checkpoints_logged"]
     assert any("ONE COPY" in d for d in results["disclosures"])
@@ -328,3 +335,21 @@ def test_the_control_run_loads_in_batches_and_is_judged_by_5as_rules(load_env):
     assert Load.batch_rows == 100_000
     assert any("in COPYs of 100,000 rows, each committed" in d for d in results["disclosures"])
     assert not any("within ONE COPY" in d for d in results["disclosures"])
+
+
+def init_aborted(results) -> bool:
+    return any(p["phase"] == "init" and p["outcome"] not in ("ok", "running") for p in results["phases"])
+
+
+def test_a_loader_login_that_cannot_log_in_is_refused_in_init_before_the_baseline(load_env):
+    Load.login_ok = False
+    results = run(load_env, short())
+    assert results["status"] == "aborted" and "could not log in" in (results.get("error") or ""), why(results)
+    assert init_aborted(results) and "start" not in Load.calls
+
+
+def test_a_load_that_would_not_fit_is_refused_in_init_before_the_baseline(load_env):
+    Load.avail = 1_000_000              # 1 MB free: the short run's 9 MB worst case cannot fit
+    results = run(load_env, short())
+    assert results["status"] == "aborted" and "disk guard at init" in (results.get("error") or ""), why(results)
+    assert init_aborted(results) and "start" not in Load.calls

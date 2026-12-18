@@ -334,7 +334,11 @@ class Adapter:
                                            "indexes": ["resilience_load.order_import_item_id",
                                                        "resilience_load.order_import_pkey"], "bytes": 1}
         self.space, self.wal_dir = dict(SPACE), int(6.1 * GB)
+        self.login = {"ok": True, "login": "loader_role", "user": "loader_role", "seconds": 0.02}
         self.__dict__.update(kw)
+
+    async def loader_login_check(self) -> dict[str, Any]:
+        return dict(self.login)
 
     async def observe_load_settings(self) -> dict[str, Any]:
         return dict(self.settings)
@@ -736,3 +740,36 @@ def test_an_abort_between_batches_keeps_what_was_committed(small_file):
     conn.after = lambda n: setattr(lo.feed, "abort_reason", "reverted") if n == 2 else None
     asyncio.run(lo._copy())
     assert lo.phase == "aborted" and lo.commits == 2 and lo.rows_copied == 600
+
+
+# --- checked at init, before the warm-up and the baseline ------------------------------------------
+
+def test_at_init_the_login_file_pilot_and_disk_are_checked_and_recorded(tmp_path):
+    ctx = ready(tmp_path)
+    run(behaviour(ctx, load=None).check_ready())
+    assert ctx.facts["loader_login_check"]["ok"] and ctx.facts["load_guard_init"]["ok"]
+    assert ctx.facts["load_guard_init"]["when"] == "at init" and "load_guard" not in ctx.facts
+
+
+def test_a_loader_login_that_cannot_log_in_is_refused_at_init(tmp_path):
+    ctx = ready(tmp_path)
+    ctx.adapter.login = {"ok": False, "login": "loader_role",
+                         "error": 'InvalidPasswordError: password authentication failed for user "loader_role"'}
+    with pytest.raises(PhaseAbort, match="could not log in .*password authentication failed.*~/.pgpass"):
+        run(behaviour(ctx, load=None).check_ready())
+
+
+def test_a_run_that_would_not_fit_is_refused_at_init(tmp_path):
+    ctx = ready(tmp_path)
+    ctx.adapter.space = {**SPACE, "avail_bytes": 20 * GB}
+    with pytest.raises(PhaseAbort, match="disk guard at init"):
+        run(behaviour(ctx, load=None).check_ready())
+
+
+def test_the_disk_is_checked_again_right_before_the_load(tmp_path):
+    ctx = ready(tmp_path)
+    b = behaviour(ctx, load=None)
+    run(b.check_ready())                                   # fits at init
+    ctx.adapter.space = {**SPACE, "avail_bytes": 20 * GB}  # the disk filled during the baseline
+    with pytest.raises(PhaseAbort, match="disk guard before the load"):
+        run(b.before_inject())

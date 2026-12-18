@@ -27,11 +27,13 @@ and T1 is the commit. Then:
 Every threshold is NEEDS SIGN-OFF (I5 is not a Framework row) except data safety (Framework §16.3).
 
 The run is INVALID (stopped, never a pass) when it could not be valid: the loader login is missing,
-cannot log in or is a superuser; max_wal_size or checkpoint_timeout cannot be read; the baseline missed
+cannot log in (a test login at init) or is a superuser; max_wal_size or checkpoint_timeout cannot be read; the baseline missed
 the planned rate; the data file is not the one the scenario names; there is no pilot, or one measured
 with anything it depends on different (pilot version, harness host, server version, the file); the
 disk guard fails (the load's worst case, the WAL directory's growth to 1.5 x max_wal_size and the
-reserve do not fit, or would cross the standing disk abort); and, after the load, when the workload
+reserve do not fit, or would cross the standing disk abort) -- the login, file, pilot and disk guard are
+checked at init, so such a run is refused in seconds, and all but the login again right before the load;
+and, after the load, when the workload
 driver's event loop ran DRIVER_LAG_MAX_S late during it, or the storm fell short (WAL rate, or forced
 checkpoints of a committed COPY) while the loader's own process averaged LOADER_CPU_MAX_PCT of a core or
 more (or was not measured): the harness, not the database, may have been the limit.
@@ -335,7 +337,7 @@ class BulkLoadFault(HeldFault):
     async def before_inject(self) -> None:
         """The validity rules that need the baseline, checked before anything is applied."""
         await super().before_inject()
-        ctx, plan = self.ctx, self.plan
+        ctx = self.ctx
         rate, baseline = self.planned_rate(), ctx.baseline
         if not rate:
             raise PhaseAbort("invalid run: the customers' planned rate is not known, so the baseline cannot be "
@@ -343,6 +345,34 @@ class BulkLoadFault(HeldFault):
         if baseline is not None and baseline.tps < RATE_KEPT_FRACTION * rate:
             raise PhaseAbort(f"invalid run: the baseline delivered {baseline.tps:.1f} TPS, below "
                              f"{RATE_KEPT_FRACTION:.0%} of the planned {rate:g} TPS")
+        await self._check_load_ready("before the load")
+        driver_cap = (ctx.facts.get("injector_preflight") or {}).get("row_cap")
+        if driver_cap is not None and int(driver_cap) != self._run_cap:
+            raise PhaseAbort(f"invalid run: the loader's row cap ({driver_cap:,}, from the pilot read in pre_fault) is "
+                             f"not the one the disk guard checked ({self._run_cap:,}): the pilot changed during the run")
+
+    async def check_ready(self) -> None:
+        """Init, before the warm-up and the baseline: what can be checked now is checked now, so a run
+        that cannot work is refused in seconds instead of after the baseline -- the loader login really
+        logs in (its password in ~/.pgpass, its pg_hba.conf line), the data file and the pilot are
+        usable, and the load's worst case fits on the disk. The data file, pilot and disk guard are
+        checked again right before the load (before_inject): the disk may fill during the baseline."""
+        ctx = self.ctx
+        try:
+            login = await ctx.adapter.loader_login_check()
+        except Exception as exc:  # noqa: BLE001 -- the login could not be tried: refused, with why
+            login = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+        ctx.facts["loader_login_check"] = login
+        if not login.get("ok"):
+            raise PhaseAbort(f"invalid run: the loader login {login.get('login')!r} could not log in "
+                             f"({login.get('error') or 'logged in as ' + repr(login.get('user'))}); check its password "
+                             "in ~/.pgpass on the harness host and its pg_hba.conf line on the target")
+        await self._check_load_ready("at init")
+
+    async def _check_load_ready(self, when: str) -> None:
+        """The data file, the pilot (and that it still holds), the run's row cap and the disk guard.
+        Refuses the run (PhaseAbort) with the reason; nothing is applied."""
+        ctx, plan = self.ctx, self.plan
         command = "`python -m resilience_tests.control.load_pilot --env <profile>` (with no workload running)"
         problem = file_problem(self.run_root(), plan.file_rows)
         if problem:
@@ -364,23 +394,19 @@ class BulkLoadFault(HeldFault):
         max_wal = self.max_wal_size_bytes()
         assert max_wal is not None     # _check_target refused otherwise
         cap = run_row_cap(plan, max_wal, float(pilot["wal_bytes_per_row"]))
-        driver_cap = (ctx.facts.get("injector_preflight") or {}).get("row_cap")
-        if driver_cap is not None and int(driver_cap) != cap:
-            raise PhaseAbort(f"invalid run: the loader's row cap ({driver_cap:,}, from the pilot read at init) is not the "
-                             f"one the disk guard would check ({cap:,}, from the pilot read now): the pilot changed "
-                             "during the run")
         self._run_cap = cap
         try:
             space = await ctx.adapter.data_filesystem_space()
             wal_now = await ctx.adapter.wal_directory_bytes()
         except Exception as exc:  # noqa: BLE001 -- without the figures the guard cannot be shown to hold
             raise PhaseAbort(f"invalid run: the data filesystem's space or the WAL directory's size could not be read "
-                             f"for the disk guard: {type(exc).__name__}: {exc}") from None
+                             f"for the disk guard {when}: {type(exc).__name__}: {exc}") from None
         guard = disk_guard(space, wal_now, max_wal, cap, float(pilot["disk_bytes_per_row"]),
                            plan.disk_reserve_gb * GB, ctx.max_data_fs_used_pct)
-        ctx.facts["load_guard"] = guard
+        guard["when"] = when
+        ctx.facts["load_guard" if when == "before the load" else "load_guard_init"] = guard
         if not guard["ok"]:
-            raise PhaseAbort(f"invalid run: disk guard: {guard['why']} (NEEDS SIGN-OFF)")
+            raise PhaseAbort(f"invalid run: disk guard {when}: {guard['why']} (NEEDS SIGN-OFF)")
 
     async def hold_and_release(self) -> dict[str, Any]:
         """The load: polled every second until the WAL target, the time cap, or the loader's own end
