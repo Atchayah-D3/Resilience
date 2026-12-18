@@ -48,6 +48,42 @@ SESSIONS_POLL_S = 0.5
 JOB_BACKSTOP_S = 120.0          # the SSH command's own bound beyond the cap (the behaviour ends it at the cap)
 END_WAIT_S = 60.0               # revert: how long the job may take to exit once its sessions ended
 ERROR_TAIL_CHARS = 2000
+TASKSET = "/usr/bin/taskset"    # util-linux: the CPU limit (cpu_share) pins the backup's processes
+NPROC = "/usr/bin/nproc"
+TRUE = "/usr/bin/true"
+AFFINITY_WAIT_S = 15.0          # inject: the backup's processes must be found within this
+
+
+def allowed_cpus(cores: int, share: float) -> tuple[int, str]:
+    """The cores a backup limited to `share` of `cores` may use: at least one, the highest-numbered
+    (core 0 takes most interrupts). (how many, taskset's list)."""
+    n = max(1, math.floor(cores * share + 1e-9))
+    first = cores - n
+    return n, (str(first) if n == 1 else f"{first}-{cores - 1}")
+
+
+def parse_cpu_list(text: str) -> set[int]:
+    """taskset's list ("6,7", "6-7", "0-3,6") as a set; ValueError on anything else."""
+    out: set[int] = set()
+    for part in text.strip().split(","):
+        lo, _, hi = part.partition("-")
+        out.update(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def parse_affinities(text: str) -> list[dict[str, Any]]:
+    """`taskset -cp <pid>` lines: "pid 123's current affinity list: 6,7" -> [{pid, cpus}]."""
+    out = []
+    for line in text.splitlines():
+        head, sep, cpus = line.partition("current affinity list:")
+        if not sep:
+            continue
+        pid = "".join(ch for ch in head.split("'")[0] if ch.isdigit())
+        try:
+            out.append({"pid": int(pid), "cpus": sorted(parse_cpu_list(cpus))})
+        except ValueError:
+            continue
+    return out
 
 
 def removable(path: str | None, parent: str | None, prefix: str = RESTORE_PREFIX) -> str | None:
@@ -75,6 +111,8 @@ class OsSshPhysicalBackupDriver(FaultInjector):
         self.cap_s: float | None = None
         self.token: str | None = None
         self.restore_path: str | None = None
+        self.cpus: str | None = None              # cpu_share: taskset's list of the cores the backup may use
+        self.process_max: int | None = None
         self._host: RemoteHost | None = None
         self._job: asyncio.Task[dict[str, Any]] | None = None
         self._started_mono_ns: int | None = None
@@ -142,13 +180,55 @@ class OsSshPhysicalBackupDriver(FaultInjector):
             raise DriverNotAvailable(
                 f"disk guard: {restore_free / 1e9:.1f} GB free under {setup.restore_dir}, the restore check needs "
                 f"{restore_needed / 1e9:.1f} GB ({p.disk_guard_factor:g} x the database's {db_bytes / 1e9:.1f} GB)")
+        cpu = await self._cpu_limit(node) if p.cpu_share is not None else {}
+        self.cpus = cpu.get("cpus")
+        self.process_max = p.process_max if p.process_max is not None else cpu["cores_allowed"]
         self.token = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
         self.restore_path = posixpath.join(posixpath.normpath(setup.restore_dir), f"{RESTORE_PREFIX}{self.token}")
         return {"service": node.service, "stanza": setup.stanza, "repo_dir": setup.repo_dir,
                 "restore_dir": setup.restore_dir, "restore_path": self.restore_path, "token": self.token,
                 "repo_free_bytes": repo_free, "restore_free_bytes": restore_free, "same_filesystem": same_fs,
                 "database_bytes": db_bytes, "repo_needed_bytes": repo_needed, "restore_needed_bytes": restore_needed,
-                "plan": p.model_dump()}
+                "process_max": self.process_max, "cpu_limit": cpu or None, "plan": p.model_dump()}
+
+    async def _cpu_limit(self, node: Node) -> dict[str, Any]:
+        """cpu_share: the target's cores (read, never assumed), the cores the backup may use, and proof
+        that the cluster's OS user can run a program under taskset -- refused before the fault otherwise."""
+        assert self.plan is not None and self.plan.cpu_share is not None
+        async with RemoteHost(node.ssh) as host:
+            r = await host.run(NPROC + " --all", timeout_s=SSH_TIMEOUT_S, check=False)
+        try:
+            cores = int(r.stdout.strip())
+        except ValueError:
+            raise DriverNotAvailable(f"the CPU cores of {node.name} could not be read: {(r.stderr or r.stdout).strip()[:200]}") from None
+        n, cpus = allowed_cpus(cores, self.plan.cpu_share)
+        probe = await self._run(node, [TASKSET, "-c", cpus, TRUE], user=node.os_user)
+        if probe.exit_status != 0:
+            raise DriverNotAvailable(f"{node.os_user} cannot run a program under {TASKSET} on {node.name} (needed for "
+                                     f"the CPU limit): {(probe.stderr or probe.stdout).strip()[:300]}")
+        return {"cores_total": cores, "cores_allowed": n, "cpus": cpus, "share": self.plan.cpu_share}
+
+    async def _affinities(self, node: Node) -> dict[str, Any]:
+        """The CPU affinity of every backup process of the tool now (its main process and workers, the
+        cluster's OS user's; archive-push processes are not the backup's). Read as the SSH user: reading
+        a process's affinity needs no rights."""
+        setup = node.physical_backup
+        assert setup is not None and self.cpus is not None
+        pattern = f"{posixpath.basename(setup.tool)}.* backup(:[a-z]+)?( |$)"
+        command = (f"for p in $(pgrep -u {shlex.quote(node.os_user)} -f {shlex.quote(pattern)}); "
+                   f"do {TASKSET} -cp $p 2>/dev/null; done")
+        allowed = sorted(parse_cpu_list(self.cpus))
+        found: list[dict[str, Any]] = []
+        deadline = time.monotonic() + AFFINITY_WAIT_S
+        while True:
+            async with RemoteHost(node.ssh) as host:
+                r = await host.run(command, timeout_s=SSH_TIMEOUT_S, check=False)
+            found = parse_affinities(r.stdout or "")
+            if found or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(1.0)
+        return {"allowed": allowed, "processes": found,
+                "limited": bool(found) and all(f["cpus"] == allowed for f in found)}
 
     async def _same_filesystem(self, node: Node, a: str, b: str) -> bool:
         """Whether two paths are on one filesystem (then the guards add up). Unreadable: assumed one."""
@@ -171,7 +251,8 @@ class OsSshPhysicalBackupDriver(FaultInjector):
         if self.plan is None or self.token is None:
             raise DriverNotAvailable("physical_backup: preflight did not run")
         adapter = self._database_adapter(node)
-        command = adapter.physical_backup_command(self.token, self.plan.process_max)
+        prefix = [TASKSET, "-c", self.cpus] if self.cpus else []
+        command = adapter.physical_backup_command(self.token, self.process_max, prefix)
         self._host = RemoteHost(node.ssh)
         await self._host.connect()
         self._started_mono_ns, self._started_wall_s = time.monotonic_ns(), time.time()
@@ -193,8 +274,9 @@ class OsSshPhysicalBackupDriver(FaultInjector):
                                  + (f": the backup ended with {ended.get('exit_status')} "
                                     f"{ended.get('stderr_tail') or ended.get('error') or ''}"[:400]
                                     if ended else f" within {SESSIONS_WAIT_S:g} s"), detail)
+        cpu_limit = await self._affinities(node) if self.cpus else None
         return {"action": "physical_backup", "token": self.token, "restore_path": self.restore_path,
-                "command": command, "process_max": self.plan.process_max, "sessions_seen": len(seen),
+                "command": command, "process_max": self.process_max, "cpu_limit": cpu_limit, "sessions_seen": len(seen),
                 "t0_mono_ns": time.monotonic_ns(), "job_started_mono_ns": self._started_mono_ns,
                 "job_started_wall_s": self._started_wall_s}
 
@@ -212,8 +294,9 @@ class OsSshPhysicalBackupDriver(FaultInjector):
         return out
 
     async def confirm(self, node: Node, detail: Mapping[str, Any]) -> dict[str, Any]:
-        seen = int(((detail.get("inject") or {}).get("sessions_seen")) or 0)
-        return {"fault_confirmed": seen > 0, "sessions_seen": seen}
+        inject = detail.get("inject") or {}
+        seen = int(inject.get("sessions_seen") or 0)
+        return {"fault_confirmed": seen > 0, "sessions_seen": seen, "cpu_limit": inject.get("cpu_limit")}
 
     async def revert(self, node: Node, detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
         detail = detail or {}

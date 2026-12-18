@@ -516,15 +516,26 @@ class PhysicalBackup(_Model):
     `disk_read_ratio_min`: disk reads in the backup's first minute against the baseline's, for the fault
     to count as confirmed. `restore_timeout_s`: the restore and the start of the server on it.
     `recovery_watch_s`: how long after the backup the run waits for the service to be back to normal
-    (the watch ends as soon as it is)."""
+    (the watch ends as soon as it is). `cpu_share`: the share of the target's CPU cores the backup may
+    use (NL-N-I06c: 0.25, "limited to a quarter of the CPU cores"); its processes are pinned to that many
+    cores (at least one), read from the target, never assumed. `process_max` empty (null): as many
+    processes as the cores the share allows; it needs cpu_share."""
 
-    process_max: int = Field(default=1, ge=1, le=16)
+    process_max: int | None = Field(default=1, ge=1, le=16)
+    cpu_share: float | None = Field(default=None, gt=0, le=1)
     expected_backup_fraction: float = Field(default=0.8, gt=0, le=2.0)
     expected_archive_fraction: float = Field(default=1.5, gt=0, le=10.0)
     disk_guard_factor: float = Field(default=1.5, ge=1.0)
     disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
     restore_timeout_s: float = Field(default=3600.0, gt=0)
     recovery_watch_s: float = Field(default=600.0, ge=60.0, le=3600.0)
+
+    @model_validator(mode="after")
+    def _processes(self) -> PhysicalBackup:
+        if self.process_max is None and self.cpu_share is None:
+            raise ValueError("physical_backup.process_max may be left empty only with cpu_share "
+                             "(then it is the number of cores the share allows)")
+        return self
 
 
 class Fault(_Model):

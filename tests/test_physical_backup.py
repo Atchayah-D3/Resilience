@@ -252,8 +252,8 @@ class FakeAdapter:
     async def database_bytes(self):
         return self.db_bytes
 
-    def physical_backup_command(self, token, process_max):
-        return f"pgbackrest backup {token} {process_max}"
+    def physical_backup_command(self, token, process_max, prefix=()):
+        return " ".join([*prefix, f"pgbackrest backup {token} {process_max}"])
 
     async def stop_restore_server(self, path):
         self.stopped.append(path)
@@ -640,5 +640,6 @@ def test_the_phases_have_room_for_verify_and_restore_and_back_to_normal_is_a_60_
 def test_the_summary_section_appears_only_for_this_fault():
     assert fpb.PhysicalBackupFault.summary_lines({"facts": {"backup_job": {}}}) == []
     lines = fpb.PhysicalBackupFault.summary_lines({"facts": {"backup_job": {"exit_status": 0}, "physical_backup_check": {}},
-                                                   "measured": {"backup_repo_bytes": 4_000_000_000}})
+                                                   "measured": {"backup_repo_bytes": 4_000_000_000},
+                                                   "scenario": {"id": "NL-N-I06a"}})
     assert any("NL-N-I06a" in line for line in lines) and any("4.0 GB" in line for line in lines)

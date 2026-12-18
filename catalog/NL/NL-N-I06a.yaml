@@ -118,6 +118,8 @@ measure:
   - customer_tps_lost_pct
   - oltp_p99_ratio
   - customer_type_p99_ratio_max
+  - oltp_p99_ms                     # reported
+  - oltp_p99_calibrated_ratio       # reported
   - archive_failures_new
   - pg_wal_ratio_max
   - server_restarts

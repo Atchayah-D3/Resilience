@@ -1,0 +1,148 @@
+# NL-N-I06c -- Backup at peak, run 6c: NL-N-I06a's full physical backup with WAL archiving, LIMITED TO A
+# QUARTER OF THE CPU CORES (R5 plan docs/r5-internal-scenarios-plan.md 6.4 and its table of runs: "6c
+# (optional): as 6a, limited to a quarter of the CPU cores ... against p99 <= 2x and TPS >= 70%"; Spec Kit
+# feature specs/015-nl-n-i06c-physical-backup-cpu-limit).
+#
+# The limit: the backup tool's processes are pinned to a quarter of the target's cores (cpu_share 0.25;
+# the highest-numbered cores; at least one), read from the target, never assumed -- 2 of 8 on the lab's
+# target -- and the tool runs that many parallel processes (process_max empty). 6a's one process already
+# uses at most one core, so 6c is the faster backup with a hard ceiling. The run reads the CPU affinity of
+# the running backup processes: one outside the allowed cores, or none found, fails (backup_cpu_limited).
+# The WAL archiving (archive-push, started by the server) is not limited. Everything else as NL-N-I06a
+# (same infrastructure: physical_backup_repo; same calibration settings: calibrate --with-settings-of).
+#
+# Judged as NL-N-I06a, except the customers' lines, which are the plan's for 6c (NEEDS SIGN-OFF):
+#   customer_tps_lost_pct <= 30          "TPS >= 70%"
+#   oltp_p99_ratio <= 2                  "p99 <= 2x" (all types, exact, against the run's own baseline as
+#                                        the plan says); customer_type_p99_ratio_max <= 2 (each type)
+#   backup_cpu_limited == true           the limit really applied
+# Reported: oltp_p99_calibrated_ratio (against the calibration's high-normal p99, steadier between runs).
+id: NL-N-I06c
+name: Backup at peak (6c, physical backup limited to a quarter of the CPU cores)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, physical_backup]
+needs_infra: [physical_backup_repo]
+max_data_growth_pct: 5            # NEEDS SIGN-OFF: the lines hold for data near the loaded size; a
+                                  # session reloads it before this scenario when it grew more
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline (R5 decision D7)
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: physical_backup
+  section: os_ssh
+  target: primary
+  duration: 3600                 # the backup's cap (NEEDS SIGN-OFF: the plan asks for 3x a pilot's time)
+  physical_backup:
+    cpu_share: 0.25              # the plan's 6c: a quarter of the target's CPU cores
+    process_max: null            # as many processes as those cores (2 of 8 on the lab)
+    expected_backup_fraction: 0.8   # the guards' estimates until a pilot measures them (each run records the sizes)
+    expected_archive_fraction: 1.5
+    disk_guard_factor: 1.5       # the plan: free space at least 1.5x what is expected
+    disk_read_ratio_min: 2.0     # the plan: disk reads at least 2x the baseline in the first minute
+    restore_timeout_s: 3600      # the restore and the start of a server on it
+    recovery_watch_s: 600        # watch up to 10 min for back to normal (ends as soon as it is)
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed
+  - disk_read_ratio                 # reported (part of fault_confirmed)
+  - archived_during_backup          # reported (part of fault_confirmed)
+  - backup_finished
+  - backup_listed
+  - backup_verified
+  - backup_restorable
+  - backup_duration_s               # reported
+  - backup_repo_bytes               # reported: tunes expected_backup_fraction
+  - oltp_tps_ratio                  # reported
+  - data_growth_at_dump_pct         # reported: the data at the job's start against the loaded size
+  - customer_tps_lost_pct
+  - oltp_p99_ratio
+  - customer_type_p99_ratio_max
+  - oltp_p99_ms                     # reported
+  - oltp_p99_calibrated_ratio       # reported
+  - backup_cpu_limited
+  - backup_cpu_cores                # reported
+  - archive_failures_new
+  - pg_wal_ratio_max
+  - server_restarts
+  - backup_sessions_left
+  - restore_removed
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - backup_finished == true
+  - backup_listed == true
+  - backup_verified == true
+  - backup_restorable == true
+  - customer_tps_lost_pct <= 30           # the plan's 6c: TPS >= 70% (NEEDS SIGN-OFF)
+  - oltp_p99_ratio <= 2                   # the plan's 6c: p99 <= 2x (NEEDS SIGN-OFF)
+  - customer_type_p99_ratio_max <= 2
+  - backup_cpu_limited == true
+  - archive_failures_new == 0
+  - pg_wal_ratio_max <= 1.5
+  - server_restarts == 0
+  - rto_to_slo_s <= 60
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+  - backup_sessions_left == 0
+  - restore_removed == true
+  - settings_unchanged == true
+
+priority: P1
+
+see_also: [NL-N-I06a, NL-N-I06b]
+
+description: >
+  NL-N-I06a's full physical backup with WAL archiving, its processes pinned to a quarter of the target's
+  CPU cores (as many parallel processes as those cores), while the customers work. The customers must
+  keep TPS at 70% or more and p99 (all types and each type) within 2x; the limit must be seen applied
+  on the running backup processes; the backup must finish, be listed, verify and restore to a server
+  that starts; archiving must keep up; no restart; back to normal within 60 s; nothing lost, damaged or
+  left. Optional run 6c of the R5 plan; its lines NEED SIGN-OFF except rto and the data-safety gates.

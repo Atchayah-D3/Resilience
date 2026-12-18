@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from resilience_tests.adapters.base import PhysicalBackupSupport
@@ -64,11 +65,11 @@ class PhysicalBackupMixin(PhysicalBackupSupport, PostgreSQLCore):
             raise RuntimeError(f"{self.node.name} has no physical_backup setup (infrastructure feature physical_backup_repo)")
         return setup
 
-    def _tool(self, *args: str) -> str:
-        """One run of the node's backup tool on the target, as the cluster's OS user."""
+    def _tool(self, *args: str, prefix: Sequence[str] = ()) -> str:
+        """One run of the node's backup tool on the target, as the cluster's OS user (under `prefix`)."""
         setup = self._setup()
         argv = [setup.tool] + ([f"--config={setup.config}"] if setup.config else []) + [f"--stanza={setup.stanza}", *args]
-        return privileged(self.node.ssh, argv, user=self.node.os_user, cwd="/tmp")
+        return privileged(self.node.ssh, [*prefix, *argv], user=self.node.os_user, cwd="/tmp")
 
     async def _remote(self, command: str, timeout_s: float) -> Any:
         async with RemoteHost(self.node.ssh) as host:
@@ -88,9 +89,9 @@ class PhysicalBackupMixin(PhysicalBackupSupport, PostgreSQLCore):
                 "check_exit": check.exit_status,
                 "check_output": ((check.stderr or "") + (check.stdout or "")).strip()[-1000:]}
 
-    def physical_backup_command(self, annotation: str, process_max: int) -> str:
+    def physical_backup_command(self, annotation: str, process_max: int, prefix: Sequence[str] = ()) -> str:
         return self._tool("--type=full", "--start-fast", f"--process-max={int(process_max)}",
-                          f"--annotation={ANNOTATION_KEY}={annotation}", "backup")
+                          f"--annotation={ANNOTATION_KEY}={annotation}", "backup", prefix=prefix)
 
     async def physical_backup_sessions(self) -> list[dict[str, Any]]:
         conn = await self._connect(timeout_s=10.0)

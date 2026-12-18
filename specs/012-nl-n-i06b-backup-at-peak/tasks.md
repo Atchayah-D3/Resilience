@@ -12,3 +12,5 @@
 - [X] T010 Full suite, catalog checks, docs (`docs/infra-requirements.md`: the operator's dump directory)
 - [X] T011 Live run on the lab target (15 Dec 2026, `NL-N-I06b-20261215T025756Z-ad4700`): FAILED for real -- dump exit 0, 489 s, 10 GB, read back whole, cleanup in 45 s, data safe; customers TPS lost 26.3%, p99 41x (CPU 85%: dump with compression on the 8-core database server)
 - [X] T012 Back to normal judged over a whole 60 s window (`slo_tps_window_s`), as NL-N-I03: the live run's per-second check never held on the quiet baseline, so rto_to_slo_s was not measured
+- [X] T013 Cause of the slow recovery (17-18 Dec): dead rows the dump's snapshot leaves in stock (~2.27 M) and customer (~0.47 M); autovacuum's 20% trigger does not reach them for hours. Experiment (not a harness feature): VACUUM of both right after the dump, 4 runs -> back to normal in 181, 104, 400, 58 s, against > 11 min without. Report: `docs/6b-backup-at-peak-findings.md`
+- [ ] T014 Lead decisions: backup alone or backup + cleanup; lines from the runs (TPS lost) or keep as a known failure

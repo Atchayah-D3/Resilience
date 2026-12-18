@@ -123,6 +123,12 @@ class PhysicalBackupFault(BackupAtPeakFault):
             f"the environment's tool, stanza {setup.stanza if setup else '?'}, into the repository {setup.repo_dir if setup else '?'}; "
             "the WAL is archived through the same tool for the whole run (archive_mode and archive_command set before "
             "the baseline, restored after the run).")
+        limit = detail.get("cpu_limit")
+        if self.plan.cpu_share is not None:
+            ctx.disclosures.append(
+                f"CPU limit: the backup's processes are pinned to {len((limit or {}).get('allowed') or [])} of the "
+                f"target's cores ({self.plan.cpu_share:g} of them, taskset), checked on the running processes; the WAL "
+                "archiving (archive-push, started by the server) is not limited.")
         ctx.disclosures.append(
             f"Customers' p99 of all transactions is judged against the Framework's NL-N-06 line (impact < "
             f"{FRAMEWORK_P99_IMPACT:.0%}, so at most {1 + FRAMEWORK_P99_IMPACT:g}x); TPS lost and each type's p99 "
@@ -141,6 +147,9 @@ class PhysicalBackupFault(BackupAtPeakFault):
         m.update(self._customer_tps_lost(m))
         m.update(self._data_growth())
         m.update(self._type_p99(events))
+        m.update(self._calibrated_p99())
+        if self.plan.cpu_share is not None:
+            m.update(self._cpu_limited())
         disk = self._disk_read_ratio(events)
         m.update(disk)
         archive = await self._archiving(events)
@@ -157,6 +166,17 @@ class PhysicalBackupFault(BackupAtPeakFault):
         m.update(await self._restarts())
         m.update(await self._leftovers())
         return m
+
+    def _cpu_limited(self) -> dict[str, Any]:
+        """cpu_share: every backup process found running was pinned to exactly the allowed cores; none
+        found is not a pass (NOT_MEASURED)."""
+        ctx, name = self.ctx, "backup_cpu_limited"
+        limit = (ctx.facts.get("fault_confirmation") or {}).get("cpu_limit")
+        if not limit or not limit.get("processes"):
+            ctx.not_measured[name] = "the backup's processes and their CPU affinity were not read"
+            return {name: NOT_MEASURED}
+        ctx.facts["backup_cpu_affinity"] = limit
+        return {name: bool(limit.get("limited")), "backup_cpu_cores": len(limit.get("allowed") or [])}
 
     def _confirmed(self, disk_ratio: Any, archived: Any) -> dict[str, Any]:
         """All three: the backup's sessions seen (the driver), disk reads up, WAL archived during it."""
@@ -316,14 +336,18 @@ class PhysicalBackupFault(BackupAtPeakFault):
         size = m.get("backup_repo_bytes")
         return [
             "",
-            "full physical backup at peak with WAL archiving (NL-N-I06a):",
+            f"full physical backup at peak with WAL archiving ({(r.get('scenario') or {}).get('id') or 'physical_backup'}):",
             f"  backup: exit {job.get('exit_status')}{' (cap reached)' if job.get('capped') else ''}  "
             f"{m.get('backup_duration_s')} s  {round(size / 1e9, 2) if isinstance(size, int) else '?'} GB in the "
             f"repository  listed {m.get('backup_listed')} ({info.get('label')})  verified {m.get('backup_verified')}",
             f"  restore check: restored {restore.get('restore_exit')}  started {restore.get('started')}  "
             f"tables missing {restore.get('tables_missing')}  counts {restore.get('counts')} vs live {restore.get('live_counts')}",
             f"  customers: TPS lost {m.get('customer_tps_lost_pct')}%  p99 x{m.get('oltp_p99_ratio')} (all)  "
-            f"worst type x{m.get('customer_type_p99_ratio_max')}  disk reads x{m.get('disk_read_ratio')}",
+            f"worst type x{m.get('customer_type_p99_ratio_max')}  disk reads x{m.get('disk_read_ratio')}  "
+            f"p99 {m.get('oltp_p99_ms')} ms = x{m.get('oltp_p99_calibrated_ratio')} the calibration's high-normal",
+            *([] if "backup_cpu_limited" not in m else [
+                f"  CPU limit: pinned to {m.get('backup_cpu_cores')} cores, every backup process within it: "
+                f"{m.get('backup_cpu_limited')} {((facts.get('backup_cpu_affinity') or {}).get('processes'))}"]),
             f"  archiving: {m.get('archived_during_backup')} WAL files during the backup, new failures "
             f"{m.get('archive_failures_new')}, pg_wal at most x{m.get('pg_wal_ratio_max')} of max_wal_size  "
             f"server restarts {m.get('server_restarts')}",

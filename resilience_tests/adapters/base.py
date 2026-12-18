@@ -930,9 +930,11 @@ class PhysicalBackupSupport:
         reaches the repository): {version, check_exit, check_output}."""
         raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
 
-    def physical_backup_command(self, annotation: str, process_max: int) -> str:
+    def physical_backup_command(self, annotation: str, process_max: int, prefix: Sequence[str] = ()) -> str:
         """The shell command (for RemoteHost.run) that takes a full backup with `process_max` processes,
-        starting at once (a fast checkpoint) and labelled with `annotation` (the run's id)."""
+        starting at once (a fast checkpoint) and labelled with `annotation` (the run's id). `prefix`: an
+        OS program (full path, with its arguments) the tool runs under, as the same user -- the driver's
+        CPU limit (`taskset -c <cores>`); the adapter adds nothing of its own."""
         raise NotImplementedError(f"{type(self).__name__} cannot take a physical backup")
 
     async def physical_backup_sessions(self) -> list[dict[str, Any]]:
