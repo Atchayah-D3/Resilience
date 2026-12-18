@@ -476,14 +476,28 @@ class LogicalBackup(_Model):
     `disk_read_ratio_min`: disk reads in the dump's first minute against the baseline's, for the
     fault to count as confirmed. `recovery_watch_s`: how long after the dump the run waits for the
     service to be back to normal -- the watch ends as soon as it is, so a longer watch costs time
-    only when recovery is slow, and records the real time instead of "not measured"."""
+    only when recovery is slow, and records the real time instead of "not measured".
+    `vacuum_after`: workload tables (TPC-C names) the run VACUUMs itself right after the dump ends,
+    the cleanup a DBA would do after a backup (NL-N-I06g, "backup plus cleanup"); empty: none, the
+    database is left to its autovacuum (NL-N-I06b, "backup alone")."""
 
     jobs: int = Field(default=4, ge=1, le=16)
+    vacuum_after: list[str] = Field(default_factory=list, max_length=9)
     expected_dump_fraction: float = Field(default=0.5, gt=0, le=2.0)
     disk_guard_factor: float = Field(default=1.5, ge=1.0)
     cleanup_wait_s: float = Field(default=900.0, gt=0)
     disk_read_ratio_min: float = Field(default=2.0, gt=1.0)
     recovery_watch_s: float = Field(default=600.0, ge=60.0, le=3600.0)
+
+    @field_validator("vacuum_after")
+    @classmethod
+    def _table_names(cls, v: list[str]) -> list[str]:
+        bad = [t for t in v if not re.fullmatch(r"[a-z_][a-z0-9_]*", t)]
+        if bad:
+            raise ValueError(f"vacuum_after holds plain table names (lower case, no schema), got {bad}")
+        if len(set(v)) != len(v):
+            raise ValueError(f"vacuum_after names a table twice: {v}")
+        return v
 
 
 class PhysicalBackup(_Model):

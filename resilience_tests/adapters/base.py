@@ -906,6 +906,12 @@ class BackupSupport:
         it), vacuuming (now), since_vacuum_s (None: never), autovacuum_count, vacuum_count}."""
         raise NotImplementedError(f"{type(self).__name__} cannot read its tables' vacuum state")
 
+    async def vacuum_tables(self, tables: list[str], timeout_s: float) -> list[dict[str, Any]]:
+        """VACUUM each schema-qualified table in turn, as the harness's role (the cleanup a DBA does
+        after a backup; no setting is written): [{table, ok, seconds, error}] in the order given. A
+        table that fails or passes `timeout_s` is reported with ok False; the others still run."""
+        raise NotImplementedError(f"{type(self).__name__} cannot vacuum tables")
+
 
 class PhysicalBackupSupport:
     """NL-N-I06a, a full physical backup at peak with WAL archiving (fault type physical_backup): the

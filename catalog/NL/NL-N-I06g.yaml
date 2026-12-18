@@ -1,0 +1,141 @@
+# NL-N-I06g -- Backup at peak with cleanup ("option B"): NL-N-I06b's full logical backup (4 parallel
+# jobs) while the customers work, PLUS the cleanup a DBA does after a backup: right after the dump ends
+# the run itself VACUUMs stock, customer and new_order. NL-N-I06b stays the backup alone (the database
+# left to its autovacuum). Findings behind this variant: docs/6b-backup-at-peak-findings.md -- the dump's
+# snapshot leaves ~2.3 M dead rows in stock and ~0.5 M in customer that autovacuum's 20% trigger does
+# not clean for hours; without cleanup the service was not back to normal within 11 minutes, with a
+# VACUUM of stock and customer in 58-400 s (4 runs; the 400 s run was slow again until autovacuum
+# cleaned new_order, hence new_order here too). Spec Kit: specs/014-backup-data-size-and-repeat.
+#
+# Lines set from the runs of 15-18 Dec 2026 (11 runs of 6b with 4 jobs on fresh data), every one
+# NEEDS SIGN-OFF by the lead:
+#   customer_tps_lost_pct <= 32          11 runs: 24.4-29.1%
+#   oltp_p99_calibrated_ratio <= 5.5     the p99 during the dump against the calibration's high-normal
+#                                        p99 for 600 s windows: 4 runs 4.59-5.07 (306.8-338.8 ms vs
+#                                        66.8 ms); the run's own baseline is not used for this line, it
+#                                        varies 7-12 ms between runs (the same dump read as 26x or 42x)
+#   rto_to_slo_s <= 600                  back to normal from the dump's end, the VACUUM included: 4 runs
+#                                        58-400 s. REPLACES Framework §6.2's 60 s for a backup plus
+#                                        cleanup -- needs the lead's explicit sign-off
+#   vacuum_after_done == true            the cleanup really ran on every named table
+# Reported, not judged here: oltp_p99_ratio and customer_type_p99_ratio_max (against the run's own
+# baseline: not consistent between runs). Every other line as NL-N-I06b.
+id: NL-N-I06g
+name: Backup at peak with cleanup (6b plus VACUUM after the dump)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, logical_backup]
+needs_infra: [backup_scratch_dir]
+max_data_growth_pct: 5            # NEEDS SIGN-OFF: the lines hold for data near the loaded size; a
+                                  # session reloads it before this scenario when it grew more
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline (R5 decision D7)
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: logical_backup
+  section: os_ssh
+  target: primary
+  duration: 3600                 # the dump's cap (NEEDS SIGN-OFF: the plan asks for 3x a pilot's time)
+  logical_backup:
+    jobs: 4                      # the plan: 4 parallel jobs
+    expected_dump_fraction: 0.5  # the guard's estimate until a pilot measures it (each run records the size)
+    disk_guard_factor: 1.5       # the plan: free space at least 1.5x the expected dump
+    cleanup_wait_s: 900          # the plan: 15 minutes for autovacuum to clean up
+    disk_read_ratio_min: 2.0     # the plan: disk reads at least 2x the baseline in the first minute
+    recovery_watch_s: 600        # watch up to 10 min for back to normal (ends as soon as it is)
+    vacuum_after: [stock, customer, new_order]   # the DBA's cleanup, right after the dump ends
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed
+  - disk_read_ratio                 # reported (part of fault_confirmed)
+  - tables_past_trigger             # reported (part of fault_confirmed)
+  - dump_finished
+  - dump_valid
+  - dump_duration_s                 # reported
+  - dump_bytes                      # reported: tunes expected_dump_fraction
+  - oltp_tps_ratio                  # reported
+  - data_growth_at_dump_pct         # reported: the data at the job's start against the loaded size
+  - customer_tps_lost_pct
+  - oltp_p99_ratio                  # reported (own baseline: varies between runs)
+  - customer_type_p99_ratio_max     # reported (own baseline)
+  - oltp_p99_ms                     # reported: p99 during the dump
+  - oltp_p99_calibrated_ratio
+  - vacuum_after_done
+  - vacuum_after_s                  # reported
+  - dead_rows_cleaned
+  - backup_sessions_left
+  - dump_dir_removed
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - dump_finished == true
+  - dump_valid == true
+  - customer_tps_lost_pct <= 32           # NEEDS SIGN-OFF: 11 runs 24.4-29.1%
+  - oltp_p99_calibrated_ratio <= 5.5      # NEEDS SIGN-OFF: 4 runs 4.59-5.07
+  - vacuum_after_done == true
+  - dead_rows_cleaned == true
+  - rto_to_slo_s <= 600                   # NEEDS SIGN-OFF: replaces Framework §6.2's 60 s (4 runs 58-400 s)
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+  - backup_sessions_left == 0
+  - dump_dir_removed == true
+  - settings_unchanged == true
+
+priority: P1
+
+see_also: [NL-N-I06b]
+
+description: >
+  NL-N-I06b's full logical backup (4 parallel jobs) at peak, followed by the cleanup a DBA does after a
+  backup: the run VACUUMs stock, customer and new_order as soon as the dump ends. Lines set from the
+  15-18 Dec 2026 runs: TPS lost at most 32%, p99 during the dump at most 5.5x the calibration's
+  high-normal p99, back to normal within 600 s of the dump's end (VACUUM included), the VACUUM done;
+  the dump finished and read back whole; nothing lost, damaged or left. Every new line NEEDS SIGN-OFF;
+  the 600 s replaces the Framework's 60 s for this variant only.

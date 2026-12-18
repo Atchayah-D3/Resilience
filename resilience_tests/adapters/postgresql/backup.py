@@ -40,6 +40,7 @@ SIZE_TIMEOUT_S = 300.0           # the dump's size and its listing
 # (dump, restore) program pairs, in the order they are looked for in pg_bin
 BACKUP_TOOL_PAIRS = (("pg_dump", "pg_restore"), ("sdb_dump", "sdb_restore"))
 # a table-data line of `pg_restore -l`: "<id>; <oid> <oid> TABLE DATA <schema> <table> <owner>"
+QUALIFIED_RE = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
 TABLE_DATA_RE = re.compile(r"^\d+;\s+\d+\s+\d+\s+TABLE DATA\s+(\S+)\s+(\S+)\s", re.MULTILINE)
 
 
@@ -93,6 +94,28 @@ class BackupMixin(BackupSupport, PostgreSQLCore):
             return [dict(r) for r in await conn.fetch(SESSIONS_SQL)]
         finally:
             await conn.close()
+
+    async def vacuum_tables(self, tables: list[str], timeout_s: float) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        conn = await self._connect(timeout_s=10.0)
+        try:
+            for table in tables:
+                if not QUALIFIED_RE.fullmatch(table):
+                    out.append({"table": table, "ok": False, "seconds": 0.0, "error": "not a schema-qualified name"})
+                    continue
+                schema, name = table.split(".")
+                started = time.monotonic()
+                try:   # VACUUM cannot run in a transaction block: asyncpg's execute runs it on its own
+                    await conn.execute(f'VACUUM "{schema}"."{name}"', timeout=timeout_s)
+                    out.append({"table": table, "ok": True, "seconds": round(time.monotonic() - started, 3), "error": None})
+                except Exception as exc:  # noqa: BLE001 -- reported per table, never assumed done
+                    out.append({"table": table, "ok": False, "seconds": round(time.monotonic() - started, 3),
+                                "error": f"{type(exc).__name__}: {exc}"[:300]})
+                    if conn.is_closed():
+                        conn = await self._connect(timeout_s=10.0)
+        finally:
+            await conn.close()
+        return out
 
     async def end_backup_sessions(self) -> int:
         async with RemoteHost(self.node.ssh) as host:
