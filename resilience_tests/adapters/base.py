@@ -890,16 +890,20 @@ class BulkLoadSupport:
         {ok, login, user, seconds} or {ok: False, login, seconds, error}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
-    async def prepare_load_table(self) -> dict[str, Any]:
-        """Create the harness-owned load table (dropping one left over) and let the loader login insert
-        into it: {table, columns, indexes}."""
+    async def prepare_load_table(self, kind: str = "import") -> dict[str, Any]:
+        """Create a harness-owned table (dropping one left over) -- `import`: the indexed load table (5a,
+        5c); `staging`: the plain staging table (5b) -- and give the loader login what the load needs:
+        {table, columns, indexes}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
-    async def start_load(self, *, file_path: str, file_rows: int, row_cap: int,
-                         passes_max: int | None, batch_rows: int | None = None) -> dict[str, Any]:
+    async def start_load(self, *, file_path: str, file_rows: int, row_cap: int, passes_max: int | None,
+                         batch_rows: int | None = None, mode: str = "import",
+                         table: str | None = None) -> dict[str, Any]:
         """Start the loader process as the loader login and its one COPY from `file_path` (CSV of
         `file_rows` rows, sent again and again, at most `passes_max` times and `row_cap` rows; with
-        `batch_rows`, one COPY after another of that many rows, each committed); returns
+        `batch_rows`, one COPY after another of that many rows, each committed; `mode` `reload`: into the
+        staging table, rounds of TRUNCATE + COPY of one pass, each committed, until finished; `table`
+        overrides the table kind, as the pilot does); returns
         once rows flow: {supported: True, t0_mono_ns, loader_pid, backend_pid, login, application_name,
         wal_lsn_start, checkpoints_start} or {supported: False, error}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
@@ -934,11 +938,11 @@ class BulkLoadSupport:
         wal_same_filesystem (the WAL directory on it too)}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
-    async def load_table_rows(self) -> int:
-        """Rows in the load table now (every committed row)."""
+    async def load_table_rows(self, kind: str = "import") -> int:
+        """Rows in the harness table of `kind` now (every committed row)."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
-    async def load_table_relations(self) -> dict[str, Any]:
+    async def load_table_relations(self, kind: str = "import") -> dict[str, Any]:
         """{table: the table's name or None when it is not there, indexes: [names], bytes: table and
         indexes}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
@@ -953,7 +957,8 @@ class BulkLoadSupport:
         table is still there}."""
         raise NotImplementedError(f"{type(self).__name__} cannot run a bulk load")
 
-    async def load_pilot(self, *, file_path: str, file_rows: int, seconds: float) -> dict[str, Any]:
+    async def load_pilot(self, *, file_path: str, file_rows: int, seconds: float,
+                         kind: str = "import") -> dict[str, Any]:
         """The pilot: a fresh load table, a load of `seconds` from the file, committed, then dropped:
         {seconds, rows, rows_per_s, wal_bytes, wal_bytes_per_row, wal_mb_s, disk_bytes_per_row,
         loader_cpu_pct_mean, loader_cpu_pct_max, server_version}."""

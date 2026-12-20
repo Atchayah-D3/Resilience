@@ -346,7 +346,7 @@ class Adapter:
     def checkpoint_log_entry(self, line: str) -> dict[str, Any] | None:
         return checkpoint_log_entry(line)
 
-    async def load_table_rows(self) -> int:
+    async def load_table_rows(self, kind: str = "import") -> int:
         return self.rows
 
     async def data_filesystem_space(self) -> dict[str, Any]:
@@ -773,3 +773,236 @@ def test_the_disk_is_checked_again_right_before_the_load(tmp_path):
     ctx.adapter.space = {**SPACE, "avail_bytes": 20 * GB}  # the disk filled during the baseline
     with pytest.raises(PhaseAbort, match="disk guard before the load"):
         run(b.before_inject())
+
+
+# --- 5b: the staging table emptied and reloaded (NL-N-I05b) ----------------------------------------
+
+from resilience_tests.control.load_pilot import merge_pilot  # noqa: E402
+from resilience_tests.execution.injectors.bulk_load import confirm_rounds, pilot_figures  # noqa: E402
+
+
+def test_5b_is_a_reload_judged_by_its_rounds_and_a_sustained_wal_rate():
+    sc = load_scenario(CATALOG / "NL-N-I05b.yaml")
+    plan = sc.fault.bulk_load
+    assert plan.mode == "reload" and sc.fault.duration == 600 and plan.round_finish_cap_s == 120 and plan.min_rounds == 2
+    for rule in ("load_wal_rate_ok == true", "load_wal_rate_sustained_ok == true", "load_rounds_failed == 0",
+                 "load_rounds_short == 0", "load_rows_difference == 0", "fault_confirmed == true"):
+        assert rule in sc.accept
+    assert "forced_checkpoints_ok == true" not in sc.accept          # reported, not judged
+    assert "forced_checkpoints_logged" in sc.measure
+
+
+def test_a_reload_cannot_also_be_batched():
+    raw = scenario_with()
+    raw["fault"]["bulk_load"] = {**raw["fault"]["bulk_load"], "mode": "reload", "batch_rows": 100_000}
+    with pytest.raises(ValidationError, match="batch_rows is only defined for mode import"):
+        Scenario.model_validate(raw)
+
+
+class FakeTx:
+    """The loader's connection in reload mode: a transaction (rolled back when its block raises), TRUNCATE,
+    and a COPY that reads its data to the end. `during(n, feed)` runs while round n's data is read;
+    `fail_round` makes that round's COPY fail on the server."""
+
+    def __init__(self, during: Any = None, fail_round: int | None = None) -> None:
+        self.copies, self.rolled_back, self.truncates, self.round = [], [], 0, 0
+        self.during, self.fail_round = during, fail_round
+
+    def transaction(self) -> Any:
+        tx = self
+
+        class Tx:
+            async def __aenter__(self) -> None:
+                tx.round += 1
+
+            async def __aexit__(self, kind: Any, exc: Any, tb: Any) -> bool:
+                if exc is not None:
+                    tx.rolled_back.append(tx.round)
+                return False
+        return Tx()
+
+    async def execute(self, sql: str) -> None:
+        assert sql.startswith("TRUNCATE resilience_load.")
+        self.truncates += 1
+
+    async def copy_to_table(self, table, *, schema_name, columns, source, format, timeout):
+        rows = 0
+        async for block in source:
+            rows += block.count(b"\n")
+            if self.during:
+                self.during(self.round, rows)
+        if self.round == self.fail_round:
+            raise RuntimeError("could not extend file: No space left on device")
+        self.copies.append(rows)
+        return f"COPY {rows}"
+
+
+def reloader(small_file: str, conn: FakeTx) -> Loader:
+    feed = Feed(small_file, 1000, row_cap=1000, passes_max=None, block_bytes=4096)
+    return Loader(conn, "order_staging", "resilience_load", list(lf.COLUMNS), feed, mode="reload")
+
+
+def test_each_round_empties_the_table_and_loads_the_whole_file_in_one_transaction(small_file):
+    conn = FakeTx()
+    lo = reloader(small_file, conn)
+    conn.during = lambda n, rows: setattr(lo.feed, "finish_reason", "time_cap") if n == 3 else None
+    asyncio.run(lo._reload())
+    assert conn.copies == [1000, 1000, 1000] and conn.truncates == 3 and not conn.rolled_back
+    assert [r["outcome"] for r in lo.rounds] == ["committed"] * 3 and lo.phase == "committed"
+    assert all(r["rows_copied"] == r["rows_sent"] == 1000 and r["truncate_s"] is not None for r in lo.rounds)
+    assert lo.rows_copied == 3000 and lo.commits == 3 and lo.feed.ended_by == "time_cap"
+
+
+def test_a_round_still_running_at_the_finish_cap_is_cancelled_and_rolled_back(small_file):
+    conn = FakeTx()
+    lo = reloader(small_file, conn)
+
+    def at_cap(n: int, rows: int) -> None:
+        if n == 2 and rows >= 100:                     # the time is up, and the cap too
+            lo.feed.finish_reason, lo.feed.abort_reason = "time_cap", "cancelled at the round finish cap"
+    conn.during = at_cap
+    asyncio.run(lo._reload())
+    assert [r["outcome"] for r in lo.rounds] == ["committed", "cancelled"] and conn.rolled_back == [2]
+    assert lo.phase == "committed" and lo.commits == 1 and lo.rows_copied == 1000
+
+
+def test_a_failed_round_is_rolled_back_and_ends_the_load(small_file):
+    conn = FakeTx(fail_round=2)
+    lo = reloader(small_file, conn)
+    asyncio.run(lo._reload())
+    assert [r["outcome"] for r in lo.rounds] == ["committed", "failed"] and conn.rolled_back == [2]
+    assert lo.phase == "failed" and "No space left" in lo.error and lo.commits == 1
+
+
+def test_a_revert_during_a_round_aborts_it(small_file):
+    conn = FakeTx()
+    lo = reloader(small_file, conn)
+    conn.during = lambda n, rows: setattr(lo.feed, "abort_reason", "reverted by the harness") if n == 2 else None
+    asyncio.run(lo._reload())
+    assert [r["outcome"] for r in lo.rounds] == ["committed", "aborted"] and lo.phase == "aborted"
+
+
+RELOAD = BulkLoad(mode="reload", file_rows=8_500_000)
+
+
+def rounds_state(*outcomes: str) -> dict[str, Any]:
+    return {"started": True, "rows_copied": 8_500_000 * outcomes.count("committed"),
+            "rounds": [{"round": i + 1, "outcome": o} for i, o in enumerate(outcomes)]}
+
+
+@pytest.mark.parametrize("outcomes, ok, note", [
+    (("committed", "committed"), True, None),
+    (("committed", "committed", "cancelled"), True, None),
+    (("committed",), False, "1 round(s) committed, fewer than 2"),
+    (("committed", "committed", "failed"), False, "round 3 failed"),
+])
+def test_a_reload_is_confirmed_by_its_committed_rounds(outcomes, ok, note):
+    c = confirm_rounds(rounds_state(*outcomes), RELOAD)
+    assert c["fault_confirmed"] is ok
+    assert (c["note"] is None) if note is None else note in c["note"]
+
+
+def reload_ctx(tmp_path: Path, **kw: Any) -> Ctx:
+    ctx = Ctx(tmp_path, **kw)
+    ctx.scenario = load_scenario(CATALOG / "NL-N-I05b.yaml")
+    return ctx
+
+
+def committed(*rows: int) -> dict[str, Any]:
+    return {"rows_sent": sum(rows), "rounds": [{"round": i + 1, "outcome": "committed", "rows_sent": r,
+                                                 "rows_copied": r} for i, r in enumerate(rows)]}
+
+
+def test_every_round_must_load_the_whole_file_and_the_table_must_end_complete(tmp_path):
+    ctx = reload_ctx(tmp_path, adapter=Adapter(rows=8_500_000))
+    m = run(behaviour(ctx)._rows(committed(8_500_000, 8_500_000)))
+    assert (m["load_rounds"], m["load_rounds_short"], m["load_rows_difference"]) == (2, 0, 0)
+    m = run(behaviour(ctx)._rows(committed(8_500_000, 8_499_999)))
+    assert m["load_rounds_short"] == 1                                # one row short in a round
+    ctx = reload_ctx(tmp_path, adapter=Adapter(rows=0))
+    m = run(behaviour(ctx)._rows(committed(8_500_000, 8_500_000)))
+    assert m["load_rows_difference"] == 8_500_000                     # the table ended empty
+
+
+def test_the_storm_must_last_the_whole_reload_not_only_its_first_minute(tmp_path):
+    def samples(first_mb_s: float, then_mb_s: float) -> list[Ev]:
+        out, lsn = [], 0
+        for t in range(0, 401):
+            out.append(Ev("db_activity", "sample", t * S, wal_lsn_bytes=int(lsn)))
+            lsn += (7.0 if t < 100 else first_mb_s if t < 160 else then_mb_s) * 1e6
+        return out
+    for then, ok in ((40.0, True), (20.0, False)):
+        ctx = reload_ctx(tmp_path, events=samples(45.0, then))
+        b = behaviour(ctx)
+        b._baseline_ns = {"start": 0, "end": 90 * S}
+        m = b._wal_rate(ctx.events())
+        assert m["load_wal_rate_ok"] is True and m["load_wal_rate_sustained_ok"] is ok, m
+
+
+def test_the_staging_table_has_no_index_and_is_still_checked(tmp_path):
+    ctx = reload_ctx(tmp_path)
+    ctx.facts.update(load_table_at_check={"table": "resilience_load.order_staging", "indexes": [], "bytes": 1},
+                     integrity_check={"databases": ["resilience"], "excluded_relations": []})
+    assert behaviour(ctx)._table_checked() == {"load_table_checked": True}
+
+
+def test_each_round_has_its_evidence_row(tmp_path):
+    lsn = [Ev("db_activity", "sample", t * S, wal_lsn_bytes=t * 40_000_000, dead_tuples=3_000_000) for t in range(0, 400)]
+    hist = latency_histogram([5.0] * 99 + [300.0])
+    work = [Ev("workload", "sample", t * S, latency_hist=hist) for t in range(100, 400)]
+    ctx = reload_ctx(tmp_path, events=lsn + work)
+    state = {"rounds": [{"round": 1, "outcome": "committed", "started_mono_ns": 100 * S, "committed_mono_ns": 140 * S,
+                         "truncate_s": 0.01, "rows_sent": 8_500_000, "rows_copied": 8_500_000}]}
+    [row] = behaviour(ctx)._round_evidence(state, ctx.events())
+    assert row["length_s"] == 40.0 and row["rows_per_s"] == 212_500 and row["wal_mb"] == 1600.0
+    assert row["start_s"] == 0.0 and row["truncate_s"] == 0.01 and row["customers_p99_ms_at_commit"] is not None
+
+
+def ready_reload(tmp_path: Path) -> Ctx:
+    ctx = ready(tmp_path)
+    ctx.scenario = load_scenario(CATALOG / "NL-N-I05b.yaml")
+    path = ctx.run_dir.parent / PILOT_FILE
+    record = json.loads(path.read_text())
+    node = record[ctx.node.name]
+    node["staging"] = {**{k: v for k, v in node.items() if k != "staging"}, "wal_bytes_per_row": 170.0,
+                       "disk_bytes_per_row": 150.0}
+    path.write_text(json.dumps(record))
+    return ctx
+
+
+def test_the_reload_disk_guard_counts_two_staging_tables(tmp_path):
+    ctx = ready_reload(tmp_path)
+    run(behaviour(ctx, load=None).check_ready())
+    assert ctx.facts["load_guard_init"]["load_bytes_worst"] == 2 * 8_500_000 * 150
+
+
+def test_a_reload_without_a_plain_table_pilot_is_invalid(tmp_path):
+    ctx = ready(tmp_path)                             # only the indexed table's pilot figures
+    ctx.scenario = load_scenario(CATALOG / "NL-N-I05b.yaml")
+    with pytest.raises(PhaseAbort, match="no bulk-load pilot of the plain staging table's figures"):
+        run(behaviour(ctx, load=None).check_ready())
+
+
+def test_the_pilot_keeps_both_tables_figures():
+    data = merge_pilot({}, "n", "import", {"wal_bytes_per_row": 271})
+    data = merge_pilot(data, "n", "staging", {"wal_bytes_per_row": 170})
+    assert data["n"]["wal_bytes_per_row"] == 271 and data["n"]["staging"]["wal_bytes_per_row"] == 170
+    data = merge_pilot(data, "n", "import", {"wal_bytes_per_row": 280})       # a new import pilot keeps staging
+    assert data["n"]["wal_bytes_per_row"] == 280 and data["n"]["staging"]["wal_bytes_per_row"] == 170
+    assert pilot_figures(data["n"], RELOAD)["wal_bytes_per_row"] == 170
+    assert pilot_figures(data["n"], BulkLoad())["wal_bytes_per_row"] == 280
+
+
+def test_the_reload_summary_shows_its_rounds():
+    r = {"scenario": {"id": "NL-N-I05b"},
+         "measured": {"load_rounds": 12, "load_rounds_cancelled": 1, "load_rounds_failed": 0, "load_rounds_short": 0,
+                      "load_wal_rate_ratio_whole": 6.1, "load_wal_rate_sustained_ok": True, "load_rows_difference": 0},
+         "facts": {"bulk_load_state": {"mode": "reload"}, "hold": {"ended_by": "time_cap"},
+                   "load_rows": {"in_table": 8_500_000, "file_rows": 8_500_000},
+                   "load_rounds": [{"round": 1, "outcome": "committed", "start_s": 0.0, "length_s": 41.2, "truncate_s": 0.02,
+                                    "rows": 8_500_000, "rows_per_s": 206_311, "wal_mb": 1450.0,
+                                    "dead_rows_at_commit": 2_900_000, "customers_p99_ms_at_commit": 88.0}]}}
+    text = "\n".join(BulkLoadFault.summary_lines(r))
+    assert "reload: 12 round(s) committed, 1 cancelled, 0 failed, 0 short" in text
+    assert "round 1 (committed, from 0.0 s, 41.2 s): TRUNCATE 0.02 s" in text
+    assert "whole load / baseline 6.1 (ok True)" in text and "holds 8500000 of the file's 8500000" in text

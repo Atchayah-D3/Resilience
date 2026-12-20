@@ -485,7 +485,13 @@ class BulkLoad(_Model):
     checks' temporary tables, a margin). `batch_rows`: None (5a) sends everything in ONE COPY, one
     transaction; a number (the control run NL-N-I05c) ends the COPY and commits every `batch_rows` rows,
     then goes on with the next COPY where the last one stopped in the file -- the same import without
-    the long transaction."""
+    the long transaction.
+
+    `mode`: `import` (5a, 5c: the indexed load table, stopped at the WAL target) or `reload` (5b): a plain
+    staging table emptied and loaded again round after round, each round one transaction (TRUNCATE, COPY
+    of one pass of the file, commit), until fault.duration; the round in progress may then finish within
+    `round_finish_cap_s`, or is cancelled and rolled back. `min_rounds`: rounds that must commit for the
+    fault to count. In `reload` mode the WAL target, the row cap and `batch_rows` do not apply."""
 
     wal_target_x_max_wal_size: float = Field(default=3.0, gt=0)
     row_cap: int = Field(default=100_000_000, ge=1)
@@ -493,6 +499,9 @@ class BulkLoad(_Model):
     file_rows: int = Field(default=8_500_000, ge=1000)
     passes_max: int | None = Field(default=None, ge=1)
     batch_rows: int | None = Field(default=None, ge=1000)
+    mode: Literal["import", "reload"] = "import"
+    round_finish_cap_s: float = Field(default=120.0, gt=0)
+    min_rounds: int = Field(default=2, ge=1)
     forced_checkpoints_min: int = Field(default=3, ge=1)
     wal_rate_ratio_min: float = Field(default=5.0, gt=0)
     first_minute_s: float = Field(default=60.0, gt=0)
@@ -547,6 +556,9 @@ class Fault(_Model):
             raise ValueError("fault.bulk_load is required for, and only defined for, bulk_load")
         if self.bulk_load is not None and self.duration == "permanent":
             raise ValueError("bulk_load is ended by the harness: fault.duration must be seconds (the load's time cap)")
+        if self.bulk_load is not None and self.bulk_load.mode == "reload" and self.bulk_load.batch_rows is not None:
+            raise ValueError("bulk_load mode reload loads one whole pass of the file per round: batch_rows is "
+                             "only defined for mode import")
         return self
 
 

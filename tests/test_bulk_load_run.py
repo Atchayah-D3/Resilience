@@ -43,6 +43,7 @@ GB = 1024 ** 3
 TPCC_ONLY = {"partial_commits == 0", "tpcc_consistency_violations == 0", "aborted_markers_present == 0",
              "load_response_time_ok == true"}
 LINE = "2026-12-16 11:25:14.133 IST [1] LOG:  "
+ROUND_S = 2.0                     # 5b: a reload round of the fake target
 
 
 class Load:
@@ -65,6 +66,8 @@ class Load:
         cls.wal_dir_base, cls.wal_dir_extra = 300_000, 0
         cls.calls: list[str] = []
         cls.login_ok, cls.avail = True, 44 * GB
+        cls.mode, cls.kind, cls.short_rows = "import", None, 0      # 5b: reload rounds, the table kind
+        cls.round_s, cls.fail_round = ROUND_S, None
 
     @classmethod
     def lsn(cls) -> int:
@@ -76,7 +79,33 @@ class Load:
         return int(base + cls.load_rate * max(0, end - cls.started_ns) / 1e9)
 
     @classmethod
+    def rounds(cls) -> list[dict[str, Any]]:
+        """5b: a round committed every ROUND_S seconds of the load (the first `short_rows` short); the one in
+        progress at the end cancelled."""
+        if cls.started_ns is None or cls.mode != "reload":
+            return []
+        end = cls.ended_ns or time.monotonic_ns()
+        done = int((end - cls.started_ns) / 1e9 / cls.round_s)
+        out = []
+        for i in range(done):
+            rows = FILE_ROWS - (cls.short_rows if i == 0 else 0)
+            out.append({"round": i + 1, "outcome": "committed", "truncate_s": 0.01, "rows_sent": rows, "rows_copied": rows,
+                        "started_mono_ns": cls.started_ns + int(i * cls.round_s * 1e9),
+                        "committed_mono_ns": cls.started_ns + int((i + 1) * cls.round_s * 1e9)})
+            if cls.fail_round == i + 1:
+                out[-1].update(outcome="failed", rows_copied=None, committed_mono_ns=None,
+                               error="could not extend file: No space left on device")
+                return out
+        if cls.ended_ns:
+            out.append({"round": done + 1, "outcome": "cancelled", "truncate_s": 0.01, "rows_sent": 10,
+                        "rows_copied": None, "started_mono_ns": cls.started_ns + int(done * cls.round_s * 1e9),
+                        "committed_mono_ns": None})
+        return out
+
+    @classmethod
     def rows_sent(cls) -> int:
+        if cls.mode == "reload":
+            return sum(int(r["rows_sent"]) for r in cls.rounds())
         if cls.started_ns is None:
             return 0
         return int(cls.rows_per_s * ((cls.ended_ns or time.monotonic_ns()) - cls.started_ns) / 1e9)
@@ -103,14 +132,15 @@ class LoadEngine(OutageAdapter):
     async def observe_load_settings(self) -> dict[str, Any]:
         return dict(Load.settings)
 
-    async def prepare_load_table(self) -> dict[str, Any]:
+    async def prepare_load_table(self, kind: str = "import") -> dict[str, Any]:
         Load.calls.append("prepare")
-        Load.table = True
+        Load.table, Load.kind = True, kind
         return {"table": "resilience_load.order_import"}
 
-    async def start_load(self, *, file_path, file_rows, row_cap, passes_max, batch_rows=None) -> dict[str, Any]:
+    async def start_load(self, *, file_path, file_rows, row_cap, passes_max, batch_rows=None, mode="import",
+                         table=None) -> dict[str, Any]:
         Load.calls.append("start")
-        Load.batch_rows = batch_rows
+        Load.batch_rows, Load.mode = batch_rows, mode
         Load.lsn_start = Load.lsn()
         Load.started_ns, Load.running, Load.phase = time.monotonic_ns(), True, "streaming"
         Load.checkpoints_start = {"requested": Load.requested}
@@ -125,8 +155,9 @@ class LoadEngine(OutageAdapter):
         Load.calls.append(f"finish:{ended_by}")
         if Load.running:
             Load.ended_ns, Load.running, Load.phase = time.monotonic_ns(), False, "committed"
+        commits = [r["committed_mono_ns"] for r in Load.rounds() if r["outcome"] == "committed"]
         return {"committed": True, "rows_copied": Load.rows_sent(), "rows_sent": Load.rows_sent(),
-                "committed_mono_ns": Load.ended_ns, "ended_by": ended_by, "error": None}
+                "committed_mono_ns": commits[-1] if commits else Load.ended_ns, "ended_by": ended_by, "error": None}
 
     async def load_state(self) -> dict[str, Any]:
         if Load.started_ns is None:
@@ -135,7 +166,8 @@ class LoadEngine(OutageAdapter):
                 "passes": 1, "row_cap": 10 ** 6, "wal_lsn_start": Load.lsn_start,
                 "wal_lsn_end": Load.lsn() if Load.ended_ns else None, "checkpoints_start": Load.checkpoints_start,
                 "checkpoints_end": {"requested": Load.requested} if Load.ended_ns else None,
-                "cpu_pct_mean": Load.cpu, "cpu_pct_max": Load.cpu, "load": [{"cpu_pct": Load.cpu}]}
+                "cpu_pct_mean": Load.cpu, "cpu_pct_max": Load.cpu, "load": [{"cpu_pct": Load.cpu}],
+                "mode": Load.mode, "rounds": Load.rounds()}
 
     async def wal_directory_bytes(self) -> int:
         return Load.wal_dir_base + (Load.wal_dir_extra if Load.started_ns else 0)
@@ -149,10 +181,13 @@ class LoadEngine(OutageAdapter):
             return {"ok": True, "login": "loader_role", "user": "loader_role", "seconds": 0.01}
         return {"ok": False, "login": "loader_role", "error": "no pg_hba.conf entry for host, user loader_role"}
 
-    async def load_table_rows(self) -> int:
+    async def load_table_rows(self, kind: str = "import") -> int:
+        if kind == "staging":
+            last = [r for r in Load.rounds() if r["outcome"] == "committed"][-1:]
+            return (int(last[0]["rows_copied"]) if last else 0) - Load.missing
         return Load.rows_sent() - Load.missing
 
-    async def load_table_relations(self) -> dict[str, Any]:
+    async def load_table_relations(self, kind: str = "import") -> dict[str, Any]:
         return {"table": "resilience_load.order_import" if Load.table else None,
                 "indexes": ["resilience_load.order_import_item_id", "resilience_load.order_import_pkey"], "bytes": 1}
 
@@ -211,14 +246,15 @@ def load_env(env, monkeypatch, tmp_path):
                                      "infra": ["loader_login"], "nodes": [node]})
     root = tmp_path
     meta = lf.generate(root, FILE_ROWS, free_min_bytes=0)
+    identity = {"pilot_version": behaviour_mod.PILOT_VERSION, "harness_host": socket.gethostname(),
+                "server_version": "17.11.1.0", "file_rows": FILE_ROWS, "file_seed": meta["seed"]}
     (root / PILOT_FILE).write_text(json.dumps({node.name: {
-        "wal_bytes_per_row": 100.0, "disk_bytes_per_row": 200.0, "pilot_version": behaviour_mod.PILOT_VERSION,
-        "harness_host": socket.gethostname(), "server_version": "17.11.1.0", "file_rows": FILE_ROWS,
-        "file_seed": meta["seed"]}}))
+        "wal_bytes_per_row": 100.0, "disk_bytes_per_row": 200.0, **identity,
+        "staging": {"wal_bytes_per_row": 80.0, "disk_bytes_per_row": 150.0, **identity}}}))
     monkeypatch.setattr(driver_mod, "RemoteHost", ActiveService)
     monkeypatch.setattr(orch, "LogTailer", CheckpointTail)
     for name, value in (("PROGRESS_INTERVAL_S", 0.1), ("WAL_DIR_INTERVAL_S", 0.2), ("CHECKPOINT_WAIT_EXTRA_S", 1.0),
-                        ("CHECKPOINT_POLL_S", 0.2), ("FINISH_TIMEOUT_S", 10.0)):
+                        ("CHECKPOINT_POLL_S", 0.2), ("FINISH_TIMEOUT_S", 10.0), ("RELOAD_RECOVERY_WATCH_S", 5.0)):
         monkeypatch.setattr(behaviour_mod, name, value)
     monkeypatch.setattr(orch, "resolve", lambda fault, prof: OsSshBulkLoadDriver(prof, fault.type))
     monkeypatch.setattr(killswitch, "resolve_by_name",
@@ -353,3 +389,44 @@ def test_a_load_that_would_not_fit_is_refused_in_init_before_the_baseline(load_e
     results = run(load_env, short())
     assert results["status"] == "aborted" and "disk guard at init" in (results.get("error") or ""), why(results)
     assert init_aborted(results) and "start" not in Load.calls
+
+
+def test_a_reload_of_the_staging_table_round_after_round_passes(load_env):
+    results = run(load_env, short("NL-N-I05b", round_finish_cap_s=1.0))
+    assert results["status"] == "passed", why(results)
+    m, facts = results["measured"], results["facts"]
+    assert Load.mode == "reload" and Load.kind == "staging" and facts["hold"]["ended_by"] == "time_cap"
+    assert m["load_rounds"] >= 2 and m["load_rounds_failed"] == 0 and m["load_rounds_short"] == 0
+    assert m["load_rounds_cancelled"] == 1 and m["load_rows_difference"] == 0
+    assert m["load_wal_rate_sustained_ok"] is True and m["load_table_checked"] is True
+    assert len(facts["load_rounds"]) == m["load_rounds"] + 1
+    assert any("round after round" in d for d in results["disclosures"])
+    assert not any("within ONE COPY" in d for d in results["disclosures"])
+    summary = (Path(load_env.driver_host.run_dir) / results["run_id"] / "summary.txt").read_text()
+    assert "bulk load (NL-N-I05b)" in summary and "reload:" in summary
+    assert "revert" in Load.calls and m["load_table_left"] is False
+
+
+def test_a_reload_round_one_row_short_fails_the_run(load_env):
+    Load.short_rows = 1
+    results = run(load_env, short("NL-N-I05b", round_finish_cap_s=1.0))
+    m = results["measured"]
+    assert results["status"] == "failed" and m["load_rounds_short"] == 1 and m["load_rows_difference"] == 0
+    assert "load_rounds_short == 0" in failed(results), why(results)
+    assert not failed(results) & {"fault_confirmed == true", "load_rounds_failed == 0", "load_rows_difference == 0"}
+
+
+def test_a_failed_reload_round_fails_the_fault_and_the_run(load_env):
+    Load.fail_round = 2
+    results = run(load_env, short("NL-N-I05b", round_finish_cap_s=1.0))
+    m = results["measured"]
+    assert results["status"] != "passed" and m["load_rounds_failed"] == 1 and m["fault_confirmed"] is False
+    assert {"fault_confirmed == true", "load_rounds_failed == 0"} <= failed(results), why(results)
+
+
+def test_a_reload_with_one_round_only_is_not_confirmed(load_env):
+    Load.round_s = 6.0                       # one round in the 10 s of the short run
+    results = run(load_env, short("NL-N-I05b", round_finish_cap_s=1.0))
+    m = results["measured"]
+    assert m["load_rounds"] == 1 and m["fault_confirmed"] is False
+    assert "fault_confirmed == true" in failed(results) or results["status"] == "invalid", why(results)

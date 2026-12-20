@@ -64,11 +64,36 @@ def requested(counters: Mapping[str, Any] | None) -> int | None:
     return None if value is None else int(value)
 
 
+def table_kind(plan: BulkLoad) -> str:
+    """The harness table a plan loads: the indexed load table (import) or the plain staging table (reload)."""
+    return "staging" if plan.mode == "reload" else "import"
+
+
+def pilot_figures(record: Mapping[str, Any], plan: BulkLoad) -> dict[str, Any]:
+    """The pilot's figures for the plan's table: the node's record (import) or its `staging` part (reload)."""
+    return dict(record.get("staging") or {}) if plan.mode == "reload" else dict(record)
+
+
+def confirm_rounds(state: Mapping[str, Any], plan: BulkLoad) -> dict[str, Any]:
+    """5b: the reload happened as the scenario states -- at least `min_rounds` rounds committed and none
+    failed (a last round cancelled at the finish cap is not a failure)."""
+    rounds = list(state.get("rounds") or [])
+    committed = sum(1 for r in rounds if r.get("outcome") == "committed")
+    failed = [r for r in rounds if r.get("outcome") in ("failed", "aborted")]
+    ok = not failed and committed >= plan.min_rounds
+    why = None if ok else (f"round {failed[0].get('round')} {failed[0].get('outcome')}: {failed[0].get('error')}"
+                           if failed else f"{committed} round(s) committed, fewer than {plan.min_rounds}")
+    return {"fault_confirmed": ok, "committed": committed >= 1, "rounds_committed": committed,
+            "rounds_failed": len(failed), "rows_copied": int(state.get("rows_copied") or 0), "note": why}
+
+
 def confirm_load(state: Mapping[str, Any], plan: BulkLoad) -> dict[str, Any]:
     """Independent evidence that the load happened as the scenario states, from the load's own record:
     {"fault_confirmed": True/False/None, ...}; None when nothing was started."""
     if not state.get("started"):
         return {"fault_confirmed": None, "note": "the load was never started in this process"}
+    if plan.mode == "reload":
+        return confirm_rounds(state, plan)
     before, after = requested(state.get("checkpoints_start")), requested(state.get("checkpoints_end"))
     forced = None if before is None or after is None else after - before
     committed = state.get("phase") == "committed"
@@ -101,7 +126,8 @@ class OsSshBulkLoadDriver(FaultInjector):
         return Path(self.profile.driver_host.run_dir)
 
     def pilot(self, node: Node) -> dict[str, Any]:
-        return read_json(self.run_root() / PILOT_FILE).get(node.name) or {}
+        assert self.plan is not None
+        return pilot_figures(read_json(self.run_root() / PILOT_FILE).get(node.name) or {}, self.plan)
 
     async def preflight(self, node: Node) -> dict[str, Any]:
         if self.plan is None:
@@ -128,7 +154,9 @@ class OsSshBulkLoadDriver(FaultInjector):
         if not max_wal:
             raise DriverNotAvailable(f"max_wal_size could not be read ({settings.get('max_wal_size')!r})")
         pilot = self.pilot(node)
-        self.row_cap = run_row_cap(self.plan, max_wal, pilot.get("wal_bytes_per_row"))
+        # reload: one pass of the file per round, so the row cap is the file's rows
+        self.row_cap = (self.plan.file_rows if self.plan.mode == "reload"
+                        else run_row_cap(self.plan, max_wal, pilot.get("wal_bytes_per_row")))
         return {"service": node.service, "login": node.loader.user, "plan": self.plan.model_dump(),
                 "max_wal_size_bytes": max_wal, "wal_target_bytes": wal_target_bytes(self.plan, max_wal),
                 "row_cap": self.row_cap, "file": str(data_paths(self.run_root())[0]), "removed_leftovers": removed}
@@ -137,11 +165,11 @@ class OsSshBulkLoadDriver(FaultInjector):
         if self.plan is None or self.row_cap is None:
             raise DriverNotAvailable("bulk_load: preflight must run first")
         adapter = self._database_adapter(node)
-        table = await adapter.prepare_load_table()
+        table = await adapter.prepare_load_table(table_kind(self.plan))
         path = data_paths(self.run_root())[0]
         detail = dict(await adapter.start_load(file_path=str(path), file_rows=self.plan.file_rows,
                                                row_cap=self.row_cap, passes_max=self.plan.passes_max,
-                                               batch_rows=self.plan.batch_rows))
+                                               batch_rows=self.plan.batch_rows, mode=self.plan.mode))
         if not detail.get("supported"):
             raise FaultNotLanded(f"load not started: {detail.get('error')}", detail)
         detail.update(action="bulk_load", load_table=table, file=str(path))

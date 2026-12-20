@@ -30,8 +30,8 @@ import asyncpg
 
 from resilience_tests.adapters.base import BulkLoadSupport
 from resilience_tests.adapters.postgresql.leak import ROLE_SQL, parse_role_config
-from resilience_tests.adapters.postgresql.load_process import (DONE_PHASES, LOADER_APPLICATION_NAME,
-                                                               LoaderProcess)
+from resilience_tests.adapters.postgresql.load_process import (CLOSE_TIMEOUT_S, DONE_PHASES, LOADER_APPLICATION_NAME,
+                                                               REPLY_TIMEOUT_S, LoaderProcess)
 from resilience_tests.execution.remote import RemoteHost, privileged
 from resilience_tests.execution.workload.load_file import COLUMNS
 
@@ -44,6 +44,8 @@ LOAD_SCHEMA = "resilience_load"
 LOAD_TABLE = "order_import"
 LOAD_INDEX = "order_import_item_id"
 QUALIFIED = f"{LOAD_SCHEMA}.{LOAD_TABLE}"
+STAGING_TABLE = "order_staging"                 # 5b: the plain staging table, emptied and reloaded
+TABLES = {"import": LOAD_TABLE, "staging": STAGING_TABLE}
 CONNECT_TIMEOUT_S = 10.0
 COUNT_TIMEOUT_S = 900.0
 DROP_LOCK_TIMEOUT = "60s"
@@ -70,11 +72,20 @@ TAGGED_SQL = (f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '
               "AND backend_type = 'client backend'")
 TERMINATE_SQL = (f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
                  f"WHERE application_name = '{LOADER_APPLICATION_NAME}' AND pid <> pg_backend_pid()")
-RELATIONS_SQL = (f"SELECT to_regclass('{QUALIFIED}') IS NOT NULL AS present, "
-                 f"coalesce((SELECT array_agg(i.indexrelid::regclass::text ORDER BY 1) FROM pg_index i "
-                 f"          WHERE i.indrelid = to_regclass('{QUALIFIED}')), '{{}}') AS indexes, "
-                 f"CASE WHEN to_regclass('{QUALIFIED}') IS NULL THEN NULL "
-                 f"     ELSE pg_total_relation_size(to_regclass('{QUALIFIED}')) END AS bytes")
+def qualified(kind: str) -> str:
+    """The harness table of a kind: `import` (5a, 5c) or `staging` (5b)."""
+    return f"{LOAD_SCHEMA}.{TABLES[kind]}"
+
+
+def relations_sql(table: str) -> str:
+    return (f"SELECT to_regclass('{table}') IS NOT NULL AS present, "
+            f"coalesce((SELECT array_agg(i.indexrelid::regclass::text ORDER BY 1) FROM pg_index i "
+            f"          WHERE i.indrelid = to_regclass('{table}')), '{{}}') AS indexes, "
+            f"CASE WHEN to_regclass('{table}') IS NULL THEN NULL "
+            f"     ELSE pg_total_relation_size(to_regclass('{table}')) END AS bytes")
+
+
+RELATIONS_SQL = relations_sql(QUALIFIED)
 
 
 def quote_ident(name: str) -> str:
@@ -103,6 +114,31 @@ def table_ddl(loader: str) -> list[str]:
         f"CREATE INDEX {LOAD_INDEX} ON {QUALIFIED} (item_id)",
         f"GRANT USAGE ON SCHEMA {LOAD_SCHEMA} TO {quote_ident(loader)}",
         f"GRANT INSERT ON {QUALIFIED} TO {quote_ident(loader)}",
+    ]
+
+
+def staging_ddl(loader: str) -> list[str]:
+    """5b's plain staging table: the data file's columns, no key and no index, autovacuum off; the loader may
+    insert into it and empty it (TRUNCATE needs its own privilege), nothing else."""
+    table = qualified("staging")
+    return [
+        f"CREATE SCHEMA IF NOT EXISTS {LOAD_SCHEMA}",
+        f"DROP TABLE IF EXISTS {table}",
+        f"""CREATE TABLE {table} (
+              w_id        int NOT NULL,
+              d_id        int NOT NULL,
+              o_id        int NOT NULL,
+              ol_number   int NOT NULL,
+              item_id     int NOT NULL,
+              supply_w_id int NOT NULL,
+              quantity    int NOT NULL,
+              amount      numeric(6,2) NOT NULL,
+              delivery_d  timestamptz,
+              dist_info   char(24) NOT NULL,
+              note        text
+            ) WITH (autovacuum_enabled = false)""",
+        f"GRANT USAGE ON SCHEMA {LOAD_SCHEMA} TO {quote_ident(loader)}",
+        f"GRANT INSERT, TRUNCATE ON {table} TO {quote_ident(loader)}",
     ]
 
 
@@ -222,20 +258,21 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
             raise RuntimeError(f"df of the data directory failed (exit {r.exit_status}): {(r.stderr or r.stdout).strip()[:200]}")
         return space
 
-    async def load_table_rows(self) -> int:
+    async def load_table_rows(self, kind: str = "import") -> int:
         conn = await self._connect(timeout_s=CONNECT_TIMEOUT_S, command_timeout=COUNT_TIMEOUT_S)
         try:
-            return int(await conn.fetchval(f"SELECT count(*) FROM {QUALIFIED}"))
+            return int(await conn.fetchval(f"SELECT count(*) FROM {qualified(kind)}"))
         finally:
             await conn.close()
 
-    async def load_table_relations(self) -> dict[str, Any]:
+    async def load_table_relations(self, kind: str = "import") -> dict[str, Any]:
+        table = qualified(kind)
         conn = await self._connect(timeout_s=CONNECT_TIMEOUT_S)
         try:
-            row = await conn.fetchrow(RELATIONS_SQL)
+            row = await conn.fetchrow(relations_sql(table))
         finally:
             await conn.close()
-        return {"table": QUALIFIED if row["present"] else None, "indexes": list(row["indexes"] or []),
+        return {"table": table if row["present"] else None, "indexes": list(row["indexes"] or []),
                 "bytes": None if row["bytes"] is None else int(row["bytes"])}
 
     async def loader_login_check(self) -> dict[str, Any]:
@@ -258,39 +295,43 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
 
     # --- the load ------------------------------------------------------------------------------
 
-    async def prepare_load_table(self) -> dict[str, Any]:
+    async def prepare_load_table(self, kind: str = "import") -> dict[str, Any]:
         login = self._loader_endpoint()
         if login is None:
             raise RuntimeError("the environment names no loader login (node.loader)")
         conn = await self._connect(timeout_s=CONNECT_TIMEOUT_S, command_timeout=120.0)
         try:
             async with conn.transaction():
-                for statement in table_ddl(login.user):
+                for statement in (staging_ddl if kind == "staging" else table_ddl)(login.user):
                     await conn.execute(statement)
         finally:
             await conn.close()
-        return {"table": QUALIFIED, "columns": list(COLUMNS), "indexes": [f"{LOAD_SCHEMA}.{LOAD_TABLE}_pkey",
-                                                                          f"{LOAD_SCHEMA}.{LOAD_INDEX}"]}
+        indexes = [] if kind == "staging" else [f"{LOAD_SCHEMA}.{LOAD_TABLE}_pkey", f"{LOAD_SCHEMA}.{LOAD_INDEX}"]
+        return {"table": qualified(kind), "columns": list(COLUMNS), "indexes": indexes}
 
-    async def start_load(self, *, file_path: str, file_rows: int, row_cap: int,
-                         passes_max: int | None, batch_rows: int | None = None) -> dict[str, Any]:
+    async def start_load(self, *, file_path: str, file_rows: int, row_cap: int, passes_max: int | None,
+                         batch_rows: int | None = None, mode: str = "import",
+                         table: str | None = None) -> dict[str, Any]:
         login = self._loader_endpoint()
         if login is None:
             return {"supported": False, "error": "the environment names no loader login (node.loader)"}
         if self._loader is not None and not self._loader.stopped:
             return {"supported": False, "error": "a load is already running in this process"}
+        kind = table or ("staging" if mode == "reload" else "import")
         lsn, checkpoints = await self._wal_and_checkpoints()
         loader = LoaderProcess(
             {"host": login.host, "port": login.port, "database": login.dbname, "user": login.user},
             {"file_path": file_path, "file_rows": file_rows, "row_cap": row_cap, "passes_max": passes_max,
-             "batch_rows": batch_rows, "table": LOAD_TABLE, "schema": LOAD_SCHEMA, "columns": list(COLUMNS)})
+             "batch_rows": batch_rows, "mode": mode, "table": TABLES[kind], "schema": LOAD_SCHEMA,
+             "columns": list(COLUMNS)})
         try:
             pid, backend = await loader.start()
         except Exception as exc:  # noqa: BLE001 -- the load did not start: the driver refuses
             return {"supported": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
         self._loader = loader
         self._load = {"started": True, "file": file_path, "file_rows": file_rows, "row_cap": row_cap,
-                      "passes_max": passes_max, "batch_rows": batch_rows, "loader_pid": pid, "backend_pid": backend, "login": login.user,
+                      "passes_max": passes_max, "batch_rows": batch_rows, "mode": mode, "table": qualified(kind),
+                      "loader_pid": pid, "backend_pid": backend, "login": login.user,
                       "wal_lsn_start": lsn, "checkpoints_start": checkpoints, "wal_lsn_end": None,
                       "checkpoints_end": None, "finish": None}
         first = await loader.begin()
@@ -301,7 +342,7 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
         self._load["started_mono_ns"] = first.get("started_mono_ns")
         return {"supported": True, "t0_mono_ns": first.get("started_mono_ns") or time.monotonic_ns(),
                 "loader_pid": pid, "backend_pid": backend, "login": login.user,
-                "application_name": LOADER_APPLICATION_NAME, "table": QUALIFIED, "row_cap": row_cap,
+                "application_name": LOADER_APPLICATION_NAME, "table": qualified(kind), "mode": mode, "row_cap": row_cap,
                 "file_rows": file_rows, "passes_max": passes_max, "batch_rows": batch_rows, "wal_lsn_start": lsn,
                 "checkpoints_start": checkpoints}
 
@@ -341,6 +382,11 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
         error = None
         try:
             state = await loader.finish(ended_by, timeout_s) if not loader.stopped else (loader.final or {})
+            if load.get("mode") == "reload" and state.get("phase") not in DONE_PHASES and not loader.stopped:
+                # 5b: the round in progress did not commit within the finish cap: cancelled (rolled back),
+                # so the staging table keeps the previous round
+                state = await loader.request("abort", "cancelled at the round finish cap",
+                                             timeout_s=REPLY_TIMEOUT_S + CLOSE_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 -- recorded; the rows check then fails
             state, error = (loader.final or {}), f"{type(exc).__name__}: {exc}"[:300]
         try:
@@ -377,7 +423,7 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
                 "committed_mono_ns": state.get("committed_mono_ns"), "error": finish.get("error") or state.get("error"),
                 "load": list(state.get("load") or []), "cpu_pct_mean": state.get("cpu_pct_mean"),
                 "cpu_pct_max": state.get("cpu_pct_max"), "loop_lag_max_s": state.get("loop_lag_max_s"),
-                "commits": state.get("commits")}
+                "commits": state.get("commits"), "rounds": [dict(r) for r in state.get("rounds") or []]}
 
     # --- revert --------------------------------------------------------------------------------
 
@@ -428,17 +474,18 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
         return detail
 
     async def load_leftovers(self) -> dict[str, Any]:
-        relations = await self.load_table_relations()
-        return {"sessions": await self._tagged(), "table": relations["table"] is not None}
+        left = [kind for kind in TABLES if (await self.load_table_relations(kind))["table"] is not None]
+        return {"sessions": await self._tagged(), "table": bool(left), "tables": [qualified(k) for k in left]}
 
     # --- the pilot -----------------------------------------------------------------------------
 
-    async def load_pilot(self, *, file_path: str, file_rows: int, seconds: float) -> dict[str, Any]:
+    async def load_pilot(self, *, file_path: str, file_rows: int, seconds: float,
+                         kind: str = "import") -> dict[str, Any]:
         await self.revert_load()
-        await self.prepare_load_table()
+        await self.prepare_load_table(kind)
         try:
             started = await self.start_load(file_path=file_path, file_rows=file_rows, row_cap=10 ** 12,
-                                            passes_max=None)
+                                            passes_max=None, table=kind)
             if not started.get("supported"):
                 raise RuntimeError(f"the pilot's load did not start: {started.get('error')}")
             t0 = int(started["t0_mono_ns"])
@@ -452,7 +499,7 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
                 raise RuntimeError(f"the pilot's COPY did not commit: {done.get('error')}")
             rows = int(done["rows_copied"] or 0)
             spent = (int(done["committed_mono_ns"]) - t0) / 1e9
-            relations = await self.load_table_relations()
+            relations = await self.load_table_relations(kind)
             state = await self.load_state()
             wal = int(done["wal_lsn_end"]) - int(started["wal_lsn_start"])
             conn = await self._connect(timeout_s=CONNECT_TIMEOUT_S)
@@ -467,6 +514,6 @@ class BulkLoadMixin(BulkLoadSupport, PostgreSQLCore):
                     "loader_cpu_pct_mean": state.get("cpu_pct_mean"), "loader_cpu_pct_max": state.get("cpu_pct_max"),
                     "checkpoints_requested": int((done["checkpoints_end"] or {}).get("requested") or 0)
                     - int((started["checkpoints_start"] or {}).get("requested") or 0),
-                    "server_version": version}
+                    "server_version": version, "table": kind}
         finally:
             await self.revert_load()

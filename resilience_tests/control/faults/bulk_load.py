@@ -24,6 +24,13 @@ and T1 is the commit. Then:
   data safety    the usual gates, the integrity check covering the load table and its two indexes
   nothing left   no loader session, no load table; settings and the loader login unchanged
 
+NL-N-I05b (`mode: reload`, spec 014) uses the same behaviour on a plain staging table: round after round,
+one transaction each -- TRUNCATE, COPY of one pass of the file, commit -- until fault.duration, the round in
+progress then finishing within round_finish_cap_s or cancelled. It proves the storm by the WAL rate (first
+minute and whole load against the baseline), reports forced checkpoints without judging them, judges every
+round's rows and the table's final rows, records one evidence row per round, and watches recovery up to
+RELOAD_RECOVERY_WATCH_S. NL-N-I05c (`batch_rows`) is 5a committed in batches, its control run.
+
 Every threshold is NEEDS SIGN-OFF (I5 is not a Framework row) except data safety (Framework §16.3).
 
 The run is INVALID (stopped, never a pass) when it could not be valid: the loader login is missing,
@@ -54,8 +61,8 @@ from resilience_tests.analysis import rto_decomposer
 from resilience_tests.analysis.predicates import NOT_MEASURED
 from resilience_tests.control.faults.base import HeldFault, PhaseAbort, Sampler, register_fault
 from resilience_tests.control.faults.connection_leak import driver_figures
-from resilience_tests.execution.injectors.bulk_load import (PILOT_FILE, as_int, requested, run_row_cap,
-                                                           wal_target_bytes)
+from resilience_tests.execution.injectors.bulk_load import (PILOT_FILE, as_int, pilot_figures, requested, run_row_cap,
+                                                           table_kind, wal_target_bytes)
 from resilience_tests.execution.workload import contract
 from resilience_tests.execution.workload.histogram import hist_percentile, merge_histograms
 from resilience_tests.execution.workload.load_file import data_paths, file_problem, read_json, read_meta
@@ -78,6 +85,9 @@ LOADER_CPU_MAX_PCT = 80.0             # a shortfall with the loader this busy is
 DRIVER_LAG_MAX_S = 0.1                # as 2c (NEEDS SIGN-OFF)
 PILOT_VERSION = 1                     # what the pilot measures and how; a pilot of another version is refused
 PILOT_SECONDS = 60.0
+RELOAD_RECOVERY_WATCH_S = 900.0       # 5b: recovery is watched up to 15 minutes, so its time is always measured
+RELOAD_FINISH_MARGIN_S = 60.0         # 5b: beyond the round finish cap, for the cancel and the end readings
+ROUND_P99_EDGE_S = 5.0                # 5b: the customers' p99 is taken this long before and after a round's commit
 WRITE_GAP_EDGE_S = 5.0
 GB = 1024 ** 3
 
@@ -140,6 +150,16 @@ def window_p99_ms(samples: list[dict[str, Any]]) -> float | None:
         return hist_percentile(merge_histograms(s["latency_hist"] for s in samples), 0.99)
     values = [float(s["p99_ms"]) for s in samples if s.get("p99_ms") is not None]
     return max(values) if values else None
+
+
+def value_at(samples: list[tuple[int, int]], t: int) -> int | None:
+    """The last sampled value at or before `t` (samples in time order); None before the first."""
+    best = None
+    for ts, v in samples:
+        if ts > t:
+            break
+        best = v
+    return best
 
 
 def checkpoint_cycles(records: list[dict[str, Any]], load_start: int, load_end: int,
@@ -243,6 +263,11 @@ class BulkLoadFault(HeldFault):
         assert plan is not None      # the catalog requires it for bulk_load
         return plan
 
+    @property
+    def reload(self) -> bool:
+        """5b (mode reload): rounds of TRUNCATE + COPY into the staging table, stopped on time."""
+        return self.plan.mode == "reload"
+
     def _num(self, key: str) -> float | None:
         try:
             return float((self._observed or {}).get(key))      # type: ignore[arg-type]
@@ -300,12 +325,15 @@ class BulkLoadFault(HeldFault):
 
     def phase_extension_s(self, phase: str) -> float:
         if phase == "fault_inject":
-            return (self._hold_s() or 0.0) + FINISH_TIMEOUT_S
+            finish = self.plan.round_finish_cap_s + RELOAD_FINISH_MARGIN_S if self.reload else FINISH_TIMEOUT_S
+            return (self._hold_s() or 0.0) + finish
         if phase == "recovery":
             limit = self.back_to_normal_limit_s()
             if limit is None:
                 return 0.0
             needed = limit + rto_decomposer.SLO_SUSTAIN_S + RECOVERY_WATCH_SLACK_S
+            if self.reload:
+                needed = max(needed, RELOAD_RECOVERY_WATCH_S)
             return max(0.0, needed - self.ctx.phase_timeout_s("recovery"))
         return 0.0
 
@@ -378,9 +406,11 @@ class BulkLoadFault(HeldFault):
         if problem:
             raise PhaseAbort(f"invalid run: {problem}; run {command} first")
         pilot_path = self.run_root() / PILOT_FILE
-        pilot = read_json(pilot_path).get(ctx.node.name) or {}
+        pilot = pilot_figures(read_json(pilot_path).get(ctx.node.name) or {}, plan)
         if not pilot.get("wal_bytes_per_row") or not pilot.get("disk_bytes_per_row"):
-            raise PhaseAbort(f"invalid run: no bulk-load pilot for {ctx.node.name} in {pilot_path}; run {command} first")
+            which = "the plain staging table's " if self.reload else ""
+            raise PhaseAbort(f"invalid run: no bulk-load pilot of {which}figures for {ctx.node.name} in {pilot_path}; "
+                             f"run {command} first")
         here = self.pilot_identity()
         changed = {k: {"pilot": pilot.get(k), "now": v} for k, v in here.items() if pilot.get(k) != v}
         if changed:
@@ -393,7 +423,9 @@ class BulkLoadFault(HeldFault):
         ctx.facts["load_pilot"] = pilot
         max_wal = self.max_wal_size_bytes()
         assert max_wal is not None     # _check_target refused otherwise
-        cap = run_row_cap(plan, max_wal, float(pilot["wal_bytes_per_row"]))
+        # reload: one pass of the file per round; the old table's files stay until the round commits and
+        # the next checkpoint removes them, so the guard counts two tables' worth
+        cap = plan.file_rows if self.reload else run_row_cap(plan, max_wal, float(pilot["wal_bytes_per_row"]))
         self._run_cap = cap
         try:
             space = await ctx.adapter.data_filesystem_space()
@@ -401,7 +433,7 @@ class BulkLoadFault(HeldFault):
         except Exception as exc:  # noqa: BLE001 -- without the figures the guard cannot be shown to hold
             raise PhaseAbort(f"invalid run: the data filesystem's space or the WAL directory's size could not be read "
                              f"for the disk guard {when}: {type(exc).__name__}: {exc}") from None
-        guard = disk_guard(space, wal_now, max_wal, cap, float(pilot["disk_bytes_per_row"]),
+        guard = disk_guard(space, wal_now, max_wal, 2 * cap if self.reload else cap, float(pilot["disk_bytes_per_row"]),
                            plan.disk_reserve_gb * GB, ctx.max_data_fs_used_pct)
         guard["when"] = when
         ctx.facts["load_guard" if when == "before the load" else "load_guard_init"] = guard
@@ -416,7 +448,7 @@ class BulkLoadFault(HeldFault):
         assert hold_s is not None   # before_inject refused otherwise
         max_wal = self.max_wal_size_bytes()
         assert max_wal is not None
-        target = wal_target_bytes(plan, max_wal)
+        target = None if self.reload else wal_target_bytes(plan, max_wal)
         window: dict[str, Any] = {"planned_s": hold_s, "wal_target_bytes": target, "start_wall_s": time.time(),
                                   "start_mono_ns": time.monotonic_ns()}
         ctx.facts["hold"] = window
@@ -435,7 +467,7 @@ class BulkLoadFault(HeldFault):
             if last is not None and last.get("phase") in ("committed", "failed", "aborted"):
                 reason = last.get("ended_by") or last.get("phase")
                 break
-            if last is not None and int(last.get("wal_bytes") or 0) >= target:
+            if target is not None and last is not None and int(last.get("wal_bytes") or 0) >= target:
                 reason = "wal_target"
                 break
             if time.monotonic_ns() >= deadline:
@@ -443,7 +475,9 @@ class BulkLoadFault(HeldFault):
                 break
             await asyncio.sleep(max(0.0, (PROGRESS_INTERVAL_S if last is not None else PROGRESS_RETRY_S)
                                     - (time.monotonic() - started)))
-        finished = await ctx.adapter.finish_load(ended_by=reason, timeout_s=FINISH_TIMEOUT_S)
+        # reload: no new round from here; the one in progress may finish within the cap, else it is cancelled
+        finished = await ctx.adapter.finish_load(
+            ended_by=reason, timeout_s=plan.round_finish_cap_s if self.reload else FINISH_TIMEOUT_S)
         end_ns = int(finished.get("committed_mono_ns") or time.monotonic_ns())
         held = ctx.close_load_window()
         window.update(end_wall_s=time.time(), end_mono_ns=end_ns, ended_by=finished.get("ended_by") or reason,
@@ -463,13 +497,28 @@ class BulkLoadFault(HeldFault):
         meta = read_meta(self.run_root()) or {}
         pilot, guard = self._pilot or {}, self.ctx.facts.get("load_guard") or {}
         max_wal = self.max_wal_size_bytes() or 0
-        d.append(f"Import login: {detail.get('login')!r} (tag {detail.get('application_name')}), created by the operator; "
-                 "its role was read, never written. The load table resilience_load.order_import is the harness's own "
-                 "(primary key on import_id, index on item_id, autovacuum off on it), made before the load and dropped "
-                 "at cleanup; the login was given USAGE on its schema and INSERT on it, nothing else.")
+        if self.reload:
+            d.append(f"Import login: {detail.get('login')!r} (tag {detail.get('application_name')}), created by the "
+                     "operator; its role was read, never written. The staging table resilience_load.order_staging is the "
+                     "harness's own (the data file's columns, no key and no index, autovacuum off on it), made before the "
+                     "load and dropped at cleanup; the login was given USAGE on its schema and INSERT and TRUNCATE on it, "
+                     "nothing else. Each round's TRUNCATE locks the staging table only, which no customer uses.")
+        else:
+            d.append(f"Import login: {detail.get('login')!r} (tag {detail.get('application_name')}), created by the "
+                     "operator; its role was read, never written. The load table resilience_load.order_import is the "
+                     "harness's own (primary key on import_id, index on item_id, autovacuum off on it), made before the "
+                     "load and dropped at cleanup; the login was given USAGE on its schema and INSERT on it, nothing else.")
         source = (f"Data: one file of {n(meta.get('rows'))} order-line rows ({(meta.get('bytes') or 0) / GB:.2f} GB, "
                   f"fixed seed {meta.get('seed')}) on the harness host, sent again and again from a process of its own ")
-        if plan.batch_rows:
+        if self.reload:
+            d.append(source + "round after round: each round one transaction of TRUNCATE and one COPY of the whole file, "
+                     f"committed at its end; rounds start back to back until {self.ctx.scenario.fault.duration:g} s, then "
+                     f"the round in progress may finish within {plan.round_finish_cap_s:g} s or is cancelled and rolled "
+                     "back (NEEDS SIGN-OFF). The storm is proved by the WAL rate (at least "
+                     f"{plan.wal_rate_ratio_min:g}x the baseline's in the first minute and on average over the load); "
+                     "forced checkpoints are reported, not judged (NEEDS SIGN-OFF). Recovery is watched up to "
+                     f"{RELOAD_RECOVERY_WATCH_S / 60:g} minutes so its time is always measured.")
+        elif plan.batch_rows:
             d.append(source + f"in COPYs of {n(plan.batch_rows)} rows, each committed when it ends (the control run: "
                      "the same import as NL-N-I05a without its one long transaction, so the database may clean dead rows "
                      "between the batches; NEEDS SIGN-OFF).")
@@ -477,13 +526,16 @@ class BulkLoadFault(HeldFault):
             d.append(source + "within ONE COPY: one transaction, so every row is committed at the end and none before. "
                      "While it runs the database may not clean dead rows anywhere such an old transaction could still "
                      "need: that held-back cleanup in the TPC-C tables is part of what such an import does.")
-        d.append(f"The load ends at {plan.wal_target_x_max_wal_size:g} x max_wal_size ({o.get('max_wal_size')}) = "
-                 f"{wal_target_bytes(plan, max_wal) / GB:.1f} GB of WAL since it started, at {n(detail.get('row_cap'))} rows "
-                 f"(the catalog's {n(plan.row_cap)}, at most {plan.row_cap_margin:g} x the rows the pilot's "
-                 f"{pilot.get('wal_bytes_per_row')} bytes of WAL per row says the target needs), or at "
-                 f"{self.ctx.scenario.fault.duration:g} s (NEEDS SIGN-OFF).")
+        if not self.reload:
+            d.append(f"The load ends at {plan.wal_target_x_max_wal_size:g} x max_wal_size ({o.get('max_wal_size')}) = "
+                     f"{wal_target_bytes(plan, max_wal) / GB:.1f} GB of WAL since it started, at {n(detail.get('row_cap'))} "
+                     f"rows (the catalog's {n(plan.row_cap)}, at most {plan.row_cap_margin:g} x the rows the pilot's "
+                     f"{pilot.get('wal_bytes_per_row')} bytes of WAL per row says the target needs), or at "
+                     f"{self.ctx.scenario.fault.duration:g} s (NEEDS SIGN-OFF).")
         d.append(f"Disk guard before the load: {guard.get('avail_bytes', 0) / GB:.1f} GB free; worst case "
-                 f"{guard.get('load_bytes_worst', 0) / GB:.1f} GB for the table and its indexes (the pilot's "
+                 f"{guard.get('load_bytes_worst', 0) / GB:.1f} GB for the "
+                 + ("staging table, twice (the old files stay until the round commits and the next checkpoint)"
+                    if self.reload else "table and its indexes") + f" (the pilot's "
                  f"{pilot.get('disk_bytes_per_row')} bytes per row), {guard.get('wal_growth_bytes', 0) / GB:.1f} GB for the "
                  f"WAL directory's growth to {WAL_DIR_GROWTH_X:g} x max_wal_size, {plan.disk_reserve_gb:g} GB kept free "
                  f"(NEEDS SIGN-OFF).")
@@ -504,7 +556,7 @@ class BulkLoadFault(HeldFault):
 
     async def before_integrity_check(self) -> None:
         try:
-            self.ctx.facts["load_table_at_check"] = await self.ctx.adapter.load_table_relations()
+            self.ctx.facts["load_table_at_check"] = await self.ctx.adapter.load_table_relations(table_kind(self.plan))
         except Exception as exc:  # noqa: BLE001 -- recorded; load_table_checked is then not measured
             self.ctx.facts["load_table_at_check"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
 
@@ -536,6 +588,8 @@ class BulkLoadFault(HeldFault):
         m.update(self._response_time(events))
         m.update(self._loader(state))
         m.update(self._held_back(events))
+        if self.reload:
+            ctx.facts["load_rounds"] = self._round_evidence(state, events)
         m.update(await self._rows(state))
         m.update(self._table_checked())
         m.update(self._crash_restarts(ctx.events()))
@@ -582,6 +636,15 @@ class BulkLoadFault(HeldFault):
                    "the WAL rate in the baseline or the load's first minute was not measured")
             out.update(self._not("load_wal_rate_ratio", why))
             out.update(self._not("load_wal_rate_ok", why))
+        if self.reload:
+            # 5b: a steady storm -- the whole load's average WAL rate, too
+            if base and whole is not None:
+                out["load_wal_rate_ratio_whole"] = round(whole / base, 3)
+                out["load_wal_rate_sustained_ok"] = whole / base >= plan.wal_rate_ratio_min
+            else:
+                why = "the WAL rate in the baseline or over the whole load was not measured"
+                out.update(self._not("load_wal_rate_ratio_whole", why))
+                out.update(self._not("load_wal_rate_sustained_ok", why))
         return out
 
     def _counter(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -716,7 +779,67 @@ class BulkLoadFault(HeldFault):
             "longest_transaction_s_max": max((float(d.get("longest_transaction_s") or 0) for d in inside), default=None)}
         return {"dead_tuples_held_back": max(0, peak - start)}
 
+    async def _reload_rows(self, state: dict[str, Any]) -> dict[str, Any]:
+        """5b: every committed round loaded the whole file (its COPY's own count and the rows sent), none
+        failed, and the staging table holds exactly one file's rows -- the last committed round's."""
+        plan, out = self.plan, {}
+        rounds = list(state.get("rounds") or [])
+        committed = [r for r in rounds if r.get("outcome") == "committed"]
+        out["load_rounds"] = len(committed)
+        out["load_rounds_failed"] = sum(1 for r in rounds if r.get("outcome") in ("failed", "aborted"))
+        out["load_rounds_cancelled"] = sum(1 for r in rounds if r.get("outcome") == "cancelled")
+        out["load_rounds_short"] = sum(1 for r in committed
+                                       if r.get("rows_copied") != plan.file_rows or r.get("rows_sent") != plan.file_rows)
+        if state.get("rows_sent") is not None:
+            out["load_rows_sent"] = int(state["rows_sent"])
+        bounds = self._load_bounds()
+        if bounds is not None:
+            out["load_duration_s"] = round((bounds[1] - bounds[0]) / 1e9, 1)
+        try:
+            in_table = await self.ctx.adapter.load_table_rows("staging")
+        except Exception as exc:  # noqa: BLE001 -- recorded; the rows rule is then not measured
+            out.update(self._not("load_rows_in_table", f"the staging table's rows could not be counted: "
+                                                       f"{type(exc).__name__}: {exc}"[:300]))
+            out.update(self._not("load_rows_difference", "the staging table's rows could not be counted"))
+            return out
+        expected = plan.file_rows if committed else 0
+        out["load_rows_in_table"] = in_table
+        out["load_rows_difference"] = abs(int(in_table) - expected)
+        self.ctx.facts["load_rows"] = {"file_rows": plan.file_rows, "in_table": in_table, "expected": expected,
+                                       "rounds_committed": len(committed)}
+        return out
+
+    def _round_evidence(self, state: dict[str, Any], events: list[Any]) -> list[dict[str, Any]]:
+        """5b, one row per round: its length, TRUNCATE time, rows and rows/s, the WAL it wrote, the dead rows
+        at its commit and the customers' p99 around its commit (old data files go at that point)."""
+        bounds = self._load_bounds()
+        origin = bounds[0] if bounds else 0
+        lsn = self._lsn_samples(events)
+        dead = [(e.t_mono_ns, int(e.data["dead_tuples"])) for e in events if e.source == "db_activity"
+                and e.kind == "sample" and e.data.get("dead_tuples") is not None]
+        workload = self._workload_samples(events)
+        edge = int(ROUND_P99_EDGE_S * 1e9)
+        out = []
+        for r in state.get("rounds") or []:
+            start, end = r.get("started_mono_ns"), r.get("committed_mono_ns")
+            row: dict[str, Any] = {"round": r.get("round"), "outcome": r.get("outcome"), "truncate_s": r.get("truncate_s"),
+                                   "rows": r.get("rows_copied") if r.get("rows_copied") is not None else r.get("rows_sent"),
+                                   "start_s": None if start is None else round((start - origin) / 1e9, 1)}
+            if start is not None and end is not None:
+                length = (end - start) / 1e9
+                w0, w1 = value_at(lsn, start), value_at(lsn, end)
+                p99 = window_p99_ms([d for t, d in workload if end - edge < t <= end + edge])
+                row.update(length_s=round(length, 1),
+                           rows_per_s=round(row["rows"] / length) if row["rows"] and length > 0 else None,
+                           wal_mb=None if w0 is None or w1 is None else round((w1 - w0) / 1e6, 1),
+                           dead_rows_at_commit=value_at(dead, end),
+                           customers_p99_ms_at_commit=None if p99 is None else round(p99, 1))
+            out.append(row)
+        return out
+
     async def _rows(self, state: dict[str, Any]) -> dict[str, Any]:
+        if self.reload:
+            return await self._reload_rows(state)
         out: dict[str, Any] = {}
         sent, copied = state.get("rows_sent"), state.get("rows_copied")
         out.update({"load_rows_sent": int(sent)} if sent is not None else self._not(
@@ -745,8 +868,8 @@ class BulkLoadFault(HeldFault):
         return out
 
     def _table_checked(self) -> dict[str, Any]:
-        """The integrity check covered the load table and both its indexes: they were there when it ran,
-        it ran on the harness database, and none was left out."""
+        """The integrity check covered the load table and both its indexes (5b: the staging table, which
+        has none): they were there when it ran, it ran on the harness database, and none was left out."""
         name = "load_table_checked"
         at = self.ctx.facts.get("load_table_at_check") or {}
         check = self.ctx.facts.get("integrity_check")
@@ -757,7 +880,8 @@ class BulkLoadFault(HeldFault):
                              + (f" ({at['error']})" if at.get("error") else ""))
         excluded = set(check.get("excluded_relations") or [])
         relations = {at["table"], *at.get("indexes", [])}
-        ok = (len(at.get("indexes") or []) >= 2 and not any(r in excluded or r.split(".")[-1] in excluded
+        indexes_needed = 0 if self.reload else 2
+        ok = (len(at.get("indexes") or []) >= indexes_needed and not any(r in excluded or r.split(".")[-1] in excluded
                                                             for r in relations)
               and self.ctx.node.db.dbname in (check.get("databases") or []))
         return {name: ok}
@@ -819,7 +943,8 @@ class BulkLoadFault(HeldFault):
                             f"{DRIVER_LAG_MAX_S:g} s, NEEDS SIGN-OFF): the harness host may have slowed the customers; "
                             "this run says nothing about the database; its measures are kept as evidence")
         committed = bool((ctx.facts.get("fault_confirmation") or {}).get("committed"))
-        short = measured.get("load_wal_rate_ok") is False or (measured.get("fault_confirmed") is False and committed)
+        short = (measured.get("load_wal_rate_ok") is False or measured.get("load_wal_rate_sustained_ok") is False
+                 or (measured.get("fault_confirmed") is False and committed))
         if not short:
             return None
         cpu = measured.get("loader_cpu_pct_mean")
@@ -850,18 +975,27 @@ class BulkLoadFault(HeldFault):
             return []
         m = r.get("measured") or {}
         hold, guard, rows = facts.get("hold") or {}, facts.get("load_guard") or {}, facts.get("load_rows") or {}
-        lines = ["", f"bulk load ({(r.get('scenario') or {}).get('id') or 'NL-N-I05a'}):",
-                 f"  load: {m.get('load_rows_sent')} rows sent in {m.get('load_passes')} pass(es) of the file, "
-                 f"{m.get('load_duration_s')} s, ended by {hold.get('ended_by')} (committed {hold.get('committed')}); "
-                 f"WAL {(m.get('load_wal_bytes') or 0) / GB:.2f} GB of a {(hold.get('wal_target_bytes') or 0) / GB:.2f} GB "
-                 f"target; row cap {state.get('row_cap')}; "
-                 + (f"{state.get('commits')} commits of {state.get('batch_rows')} rows; " if state.get('batch_rows')
-                    else "one transaction; ")
-                 + f"confirmed: {m.get('fault_confirmed')}",
+        reload = state.get("mode") == "reload"
+        if reload:
+            head = (f"  reload: {m.get('load_rounds')} round(s) committed, {m.get('load_rounds_cancelled')} cancelled, "
+                    f"{m.get('load_rounds_failed')} failed, {m.get('load_rounds_short')} short of the file's rows; "
+                    f"{m.get('load_rows_sent')} rows sent in {m.get('load_duration_s')} s, ended by {hold.get('ended_by')}; "
+                    f"WAL {(m.get('load_wal_bytes') or 0) / GB:.2f} GB; confirmed: {m.get('fault_confirmed')}")
+        else:
+            head = (f"  load: {m.get('load_rows_sent')} rows sent in {m.get('load_passes')} pass(es) of the file, "
+                    f"{m.get('load_duration_s')} s, ended by {hold.get('ended_by')} (committed {hold.get('committed')}); "
+                    f"WAL {(m.get('load_wal_bytes') or 0) / GB:.2f} GB of a {(hold.get('wal_target_bytes') or 0) / GB:.2f} GB "
+                    f"target; row cap {state.get('row_cap')}; "
+                    + (f"{state.get('commits')} commits of {state.get('batch_rows')} rows; " if state.get('batch_rows')
+                       else "one transaction; ")
+                    + f"confirmed: {m.get('fault_confirmed')}")
+        lines = ["", f"bulk load ({(r.get('scenario') or {}).get('id') or 'NL-N-I05a'}):", head,
                  f"  WAL rate: baseline {m.get('baseline_wal_mb_s')} MB/s, first minute "
                  f"{(facts.get('load_wal_rates_mb_s') or {}).get('first_minute')} MB/s, whole load "
                  f"{m.get('load_wal_mb_s')} MB/s; first minute / baseline {m.get('load_wal_rate_ratio')} "
-                 f"(ok {m.get('load_wal_rate_ok')})",
+                 f"(ok {m.get('load_wal_rate_ok')})"
+                 + (f"; whole load / baseline {m.get('load_wal_rate_ratio_whole')} (ok {m.get('load_wal_rate_sustained_ok')})"
+                    if reload else ""),
                  f"  checkpoints: forced by WAL {m.get('forced_checkpoints_logged')} in the log, "
                  f"{m.get('forced_checkpoints_counter')} by the server's counter; incomplete "
                  f"{m.get('checkpoints_incomplete')}; longest {m.get('checkpoint_max_s')} s (checkpoint_timeout "
@@ -870,13 +1004,23 @@ class BulkLoadFault(HeldFault):
                     if facts.get("checkpoints_too_often") else ""),
                  f"  WAL directory: peak {(m.get('wal_dir_peak_bytes') or 0) / GB:.2f} GB = {m.get('wal_dir_peak_ratio')} x "
                  f"max_wal_size"]
+        for rd in facts.get("load_rounds") or []:
+            lines.append(f"  round {rd.get('round')} ({rd.get('outcome')}, from {rd.get('start_s')} s, {rd.get('length_s')} s): "
+                         f"TRUNCATE {rd.get('truncate_s')} s, {rd.get('rows')} rows ({rd.get('rows_per_s')}/s), WAL "
+                         f"{rd.get('wal_mb')} MB, dead rows at commit {rd.get('dead_rows_at_commit')}, customers p99 "
+                         f"around the commit {rd.get('customers_p99_ms_at_commit')} ms")
         for c in facts.get("load_cycles") or []:
             lines.append(f"  cycle {c['cycle']} (from {c['start_s']} s, {c['length_s']} s): WAL directory peak "
                          f"{(c.get('wal_dir_peak_bytes') or 0) / GB:.2f} GB, checkpoint {c.get('checkpoint_total_s')} s "
                          f"(completed {c.get('completed')}), customers p99 {c.get('customers_p99_ms')} ms")
-        lines.append(f"  rows: sent {rows.get('sent')}, the COPY's count {rows.get('copied')}, in the table "
-                     f"{rows.get('in_table')} -> difference {m.get('load_rows_difference')}; integrity check covered the "
-                     f"table: {m.get('load_table_checked')}")
+        if reload:
+            lines.append(f"  rows: the staging table holds {rows.get('in_table')} of the file's {rows.get('file_rows')} -> "
+                         f"difference {m.get('load_rows_difference')}; integrity check covered the table: "
+                         f"{m.get('load_table_checked')}")
+        else:
+            lines.append(f"  rows: sent {rows.get('sent')}, the COPY's count {rows.get('copied')}, in the table "
+                         f"{rows.get('in_table')} -> difference {m.get('load_rows_difference')}; integrity check covered "
+                         f"the table: {m.get('load_table_checked')}")
         lines.append(f"  loader process CPU mean {m.get('loader_cpu_pct_mean')}% of a core; dead rows held back "
                      f"{m.get('dead_tuples_held_back')}; disk guard: {guard.get('avail_bytes', 0) / GB:.1f} GB free, "
                      f"worst case {guard.get('load_bytes_worst', 0) / GB:.1f} GB + WAL growth "

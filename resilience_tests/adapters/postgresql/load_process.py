@@ -4,7 +4,8 @@ One connection as the loader login, tagged application_name = 'resilience-loader
 `COPY <table> (<columns>) FROM STDIN (FORMAT csv)` fed from the data file: read in BLOCK_BYTES blocks
 cut at a line end, the file again and again. One statement is one transaction: every row is committed
 when the COPY ends, none before. The control run (batch_rows) sends the same rows as one COPY after
-another of `batch_rows` rows each, each committed when it ends. Rows are counted as they are sent (the newlines in each block), so
+another of `batch_rows` rows each, each committed when it ends. The reload mode (5b) repeats rounds of
+`TRUNCATE` + one COPY of one pass of the file, each round one transaction. Rows are counted as they are sent (the newlines in each block), so
 the run knows exactly what it sent; the server's own count comes back in the COPY's command tag.
 
 It runs here, apart from the harness's main event loop (log reader, samplers, probes), for the same
@@ -106,6 +107,23 @@ class Feed:
             return block
         return next(self._source, None)
 
+    async def round_blocks(self, rec: dict[str, Any]) -> AsyncIterator[bytes]:
+        """One reload round's COPY data (5b): one whole pass of the file, counted into the round's record.
+        A finish does not cut it short (finishing means no new round); only an abort does."""
+        self.passes += 1
+        for block in file_blocks(self.path, self.block_bytes):
+            if self.abort_reason:
+                raise LoadAborted(self.abort_reason)
+            rows = block.count(b"\n")
+            self.rows_sent += rows
+            self.bytes_sent += len(block)
+            rec["rows_sent"] += rows
+            if self.first_block_mono_ns is None:
+                self.first_block_mono_ns = time.monotonic_ns()
+                self.flowing.set()
+            yield block
+            await asyncio.sleep(0)
+
     async def blocks(self) -> AsyncIterator[bytes]:
         """One COPY's data: up to `batch_rows` rows (without batches: all of the load)."""
         in_batch = 0
@@ -146,8 +164,11 @@ class Feed:
 class Loader:
     """The COPY on one connection, and this process's own load."""
 
-    def __init__(self, conn: Any, table: str, schema: str, columns: list[str], feed: Feed) -> None:
+    def __init__(self, conn: Any, table: str, schema: str, columns: list[str], feed: Feed,
+                 mode: str = "import") -> None:
         self.conn, self.table, self.schema, self.columns, self.feed = conn, table, schema, columns, feed
+        self.mode = mode
+        self.rounds: list[dict[str, Any]] = []
         self.phase = "connected"
         self.rows_copied: int | None = None
         self.commits = 0
@@ -159,7 +180,50 @@ class Loader:
 
     def begin(self) -> None:
         self.phase = "streaming"
-        self.task = asyncio.create_task(self._copy(), name="bulk-load-copy")
+        work = self._reload() if self.mode == "reload" else self._copy()
+        self.task = asyncio.create_task(work, name="bulk-load-copy")
+
+    async def _reload(self) -> None:
+        """5b: round after round, each one transaction -- TRUNCATE, COPY of one pass of the file, commit --
+        until told to finish (no new round then) or aborted (the round in progress is rolled back: the
+        table keeps the previous round). A round that fails ends the load."""
+        feed, rec = self.feed, None
+        self.rows_copied = 0
+        try:
+            while not feed.finish_reason and not feed.abort_reason:
+                rec = {"round": len(self.rounds) + 1, "started_mono_ns": time.monotonic_ns(), "truncate_s": None,
+                       "rows_sent": 0, "rows_copied": None, "committed_mono_ns": None, "outcome": "running"}
+                self.rounds.append(rec)
+                try:
+                    async with self.conn.transaction():
+                        started = time.monotonic()
+                        await self.conn.execute(f"TRUNCATE {self.schema}.{self.table}")
+                        rec["truncate_s"] = round(time.monotonic() - started, 4)
+                        status = await self.conn.copy_to_table(self.table, schema_name=self.schema,
+                                                               columns=self.columns, source=feed.round_blocks(rec),
+                                                               format="csv", timeout=None)
+                except LoadAborted as exc:
+                    # rolled back: cancelled at the finish cap (a finish was asked) or aborted (a revert)
+                    rec.update(outcome="cancelled" if feed.finish_reason else "aborted", error=str(exc)[:300])
+                    break
+                rows = int(str(status).split()[-1])
+                rec.update(rows_copied=rows, committed_mono_ns=time.monotonic_ns(), outcome="committed")
+                self.rows_copied += rows
+                self.commits += 1
+                self.committed_mono_ns = rec["committed_mono_ns"]
+            aborted = bool(self.rounds) and self.rounds[-1]["outcome"] == "aborted"
+            feed.ended_by = "abort" if aborted else (feed.finish_reason or feed.ended_by)
+            feed.done = True
+            self.phase = "aborted" if aborted or not self.commits else "committed"
+            if aborted:
+                self.error = self.rounds[-1].get("error")
+        except Exception as exc:  # noqa: BLE001 -- the round failed and was rolled back; the load ends
+            if rec is not None:
+                rec.update(outcome="failed", error=f"{type(exc).__name__}: {exc}"[:300])
+            self.phase, self.error = "failed", f"{type(exc).__name__}: {exc}"[:300]
+            feed.ended_by, feed.done = feed.ended_by or "error", True
+        finally:
+            feed.flowing.set()
 
     async def _copy(self) -> None:
         """One COPY (5a), or one COPY per batch, each committed, until the feed is done (the control
@@ -195,7 +259,8 @@ class Loader:
         cpu = [s["cpu_pct"] for s in self.load]
         return {"phase": self.phase, "rows_sent": f.rows_sent, "bytes_sent": f.bytes_sent, "passes": f.passes,
                 "ended_by": f.ended_by, "rows_copied": self.rows_copied, "committed_mono_ns": self.committed_mono_ns,
-                "commits": self.commits, "batch_rows": f.batch_rows,
+                "commits": self.commits, "batch_rows": f.batch_rows, "mode": self.mode,
+                "rounds": [dict(r) for r in self.rounds],
                 "started_mono_ns": f.first_block_mono_ns, "error": self.error, "load": list(self.load),
                 "cpu_pct_mean": round(sum(cpu) / len(cpu), 1) if cpu else None,
                 "cpu_pct_max": max(cpu) if cpu else None,
@@ -254,7 +319,7 @@ async def _serve(pipe: Connection, connect: dict[str, Any], copy: dict[str, Any]
         return
     feed = Feed(copy["file_path"], int(copy["file_rows"]), int(copy["row_cap"]), copy.get("passes_max"),
                 batch_rows=copy.get("batch_rows"))
-    loader = Loader(conn, copy["table"], copy["schema"], list(copy["columns"]), feed)
+    loader = Loader(conn, copy["table"], copy["schema"], list(copy["columns"]), feed, mode=copy.get("mode") or "import")
     loop.add_reader(pipe.fileno(), readable)
     helpers = [asyncio.create_task(loader.lag_timer()), asyncio.create_task(loader.recorder())]
     reply(("ready", os.getpid(), backend_pid))

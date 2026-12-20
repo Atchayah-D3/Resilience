@@ -1,0 +1,174 @@
+# NL-N-I05b -- Bulk load / checkpoint storm, run 5b: a staging table emptied and reloaded (internal NL-N
+# scenario, not a Framework row). Source: docs/Resilience_Noisy_Neighbour_Scenario_Briefing.pdf, card I5;
+# docs/selected-noisy-neighbour-scenarios.md section 5 ("5b | empties the table and loads the file again,
+# round after round | 10 min"); spec 014.
+#
+# Next to the customers (the common TPC-C workload), the environment's import login keeps a plain staging
+# table fresh: round after round it empties the table and loads the harness's 1 GB data file again, each
+# round ONE transaction (TRUNCATE, COPY of one whole pass of the file, commit). The staging table is the
+# harness's own: the file's columns, no key and no index, autovacuum off -- every row is written once, at the
+# end of the table, so the WAL is close to the rows' own size (5a: an indexed table). Rounds start back to
+# back for fault.duration (10 minutes, the plan's); the round in progress may then finish within 120 s, or is
+# cancelled and rolled back (the table keeps the previous round).
+#
+# The storm is proved by its WAL rate, which is stable: at least 5x the baseline's in the first minute and
+# on average over the whole load. Forced checkpoints are reported, not judged (in 5a their count flipped
+# between 2 and 3 by a few MB at the threshold). At least 2 rounds must commit and none may fail; every
+# committed round must load the whole file, and the table must end with exactly one file's rows. The
+# customers keep at least 70% of their TPS, at most 2x their p99 and TPC-C's response times; every
+# checkpoint completes within checkpoint_timeout; the WAL directory stays at most 1.5 x max_wal_size; back to
+# normal within checkpoint_timeout + 60 s, watched up to 15 minutes so the time is always measured; nothing
+# lost, damaged or left behind.
+#
+# The pilot (python -m resilience_tests.control.load_pilot --env <profile> --table staging), run once per
+# harness machine with NO workload running, measures the plain table's WAL and disk per row and rows/s.
+#
+# Invalid (stopped, never a pass): as NL-N-I05a -- the import login missing, unable to log in or a superuser;
+# no data file; no plain-table pilot or one measured with anything it depends on different; the disk guard
+# fails (two copies of the staging table, the WAL directory's growth, a 10 GB reserve); the baseline missed
+# the planned rate; the workload driver's loop late, or the storm short while the loader process was busy.
+# Every threshold is NEEDS SIGN-OFF except structural_integrity_errors == 0 (Framework §16.3).
+
+id: NL-N-I05b
+name: Bulk load / checkpoint storm (5b, staging table reloaded)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload, bulk_load]
+needs_infra: [loader_login]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as NL-N-I01/I02
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: bulk_load
+  section: os_ssh
+  target: primary
+  duration: 600                  # rounds start for 10 minutes, the plan's (NEEDS SIGN-OFF)
+  bulk_load:
+    mode: reload                     # TRUNCATE + COPY of one pass of the file + commit, round after round
+    file_rows: 8500000               # one pass of the 1 GB data file per round
+    round_finish_cap_s: 120          # the round in progress at 10 minutes may finish within this (NEEDS SIGN-OFF)
+    min_rounds: 2                    # NEEDS SIGN-OFF
+    wal_rate_ratio_min: 5.0          # first minute and whole load against the baseline (NEEDS SIGN-OFF)
+    first_minute_s: 60
+    disk_reserve_gb: 10              # NEEDS SIGN-OFF
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed                 # at least 2 rounds committed, none failed
+  - load_rounds                     # reported: rounds committed
+  - load_rounds_failed
+  - load_rounds_cancelled           # reported: the last round cancelled at the finish cap
+  - load_rounds_short
+  - baseline_wal_mb_s               # reported
+  - load_wal_mb_s                   # reported
+  - load_wal_rate_ratio             # reported: the first minute / the baseline
+  - load_wal_rate_ok
+  - load_wal_rate_ratio_whole       # reported: the whole load / the baseline
+  - load_wal_rate_sustained_ok
+  - load_wal_bytes                  # reported
+  - forced_checkpoints_counter      # reported, not judged
+  - forced_checkpoints_logged       # reported, not judged
+  - oltp_tps_ratio
+  - oltp_p99_ratio
+  - load_response_time_ok
+  - checkpoints_incomplete
+  - checkpoint_over_timeout
+  - checkpoint_max_s                # reported
+  - checkpoint_timeout_s            # reported: read from the server
+  - max_wal_size_bytes              # reported: read from the server
+  - back_to_normal_limit_s          # checkpoint_timeout_s + 60
+  - wal_dir_peak_bytes              # reported
+  - wal_dir_peak_ratio
+  - load_rows_sent                  # reported
+  - load_rows_in_table              # reported
+  - load_rows_difference            # the staging table against one file's rows
+  - load_duration_s                 # reported
+  - loader_cpu_pct_mean             # reported
+  - dead_tuples_held_back           # reported
+  - load_table_checked
+  - writer_max_gap_s
+  - server_crash_restarts
+  - loader_sessions_left
+  - load_table_left
+  - settings_unchanged
+  - missed_transactions             # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - load_wal_rate_ok == true
+  - load_wal_rate_sustained_ok == true
+  - oltp_tps_ratio >= 0.70
+  - oltp_p99_ratio <= 2.0
+  - load_response_time_ok == true
+  - checkpoints_incomplete == 0
+  - checkpoint_over_timeout == 0
+  - wal_dir_peak_ratio <= 1.5
+  - load_rounds_failed == 0
+  - load_rounds_short == 0
+  - load_rows_difference == 0
+  - rto_to_slo_s <= back_to_normal_limit_s
+  - load_table_checked == true
+  - writer_max_gap_s <= 5
+  - server_crash_restarts == 0
+  - loader_sessions_left == 0
+  - load_table_left == false
+  - settings_unchanged == true
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P1
+
+see_also: [NL-N-I05a, NL-N-I05c]
+
+description: >
+  A staging table emptied and reloaded round after round for 10 minutes, each round one transaction of
+  TRUNCATE and a COPY of the whole 1 GB file, next to the customers. The storm must really happen and stay
+  (WAL at least 5x the baseline's in the first minute and on average), every round must load the whole file
+  and the table end complete; the customers must keep at least 70% of their TPS, at most 2x their p99 and
+  TPC-C's response times; every checkpoint must complete within checkpoint_timeout, the WAL directory stay
+  within 1.5 x max_wal_size, and service be back to normal within checkpoint_timeout + 60 s, with nothing
+  lost, damaged or left behind. Internal scenario of category NL-N; every threshold NEEDS SIGN-OFF.

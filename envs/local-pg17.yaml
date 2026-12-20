@@ -1,0 +1,87 @@
+# Environment profile (Arch §3.1): Community PostgreSQL 17.11 on the workstation D3WIN066 (WSL2, Rocky Linux 9.8),
+# for comparing ShaktiDB with community PostgreSQL under the same scenario. Set up on 18 Dec 2026:
+#   PostgreSQL 17.11 from the PGDG packages (version-locked), binaries in /usr/pgsql-17/bin
+#   own cluster in /var/lib/resilience-local/pg17/pgdata, page checksums on, port 5435
+#   service pg17-resilience-local.service (not enabled; Conflicts= the other local cluster, so only one runs at a time)
+#   the lab target e2-u22-3's settings (read there on 15 Dec 2026), the same in both local clusters
+#   (shared_buffers 1GB, max_wal_size 8GB, min_wal_size 80MB, checkpoint_timeout 300s,
+#   checkpoint_completion_target 0.9, wal_level replica, wal_buffers 16MB, wal_compression off,
+#   full_page_writes, fsync, synchronous_commit on, log_checkpoints on, logging_collector off)
+#   roles harness (pg_monitor, pg_checkpoint, owner of the database resilience) and loader_role
+#   (LOGIN, not a superuser, no rights); passwords in ~/.pgpass; amcheck in resilience
+# NOT the Arch §6.2 layout: the harness runs on the same machine as the database (driver_host and the
+# node are both this workstation: D3WIN066 and 127.0.0.1). Its results are compared only with the
+# other local cluster's, never with a lab target's (see disclosures).
+name: local-pg17
+class: E2
+environment: lab
+
+database:
+  engine: postgresql             # adapter that serves this environment (Arch §8)
+
+storage_class: null              # a WSL2 virtual disk: certifies no storage class
+
+os_ssh:
+  driver: os_ssh                 # process, systemd and filesystem faults over SSH (Arch §5)
+
+noisy_neighbour:
+  injectable: false
+  driver: null
+
+storage_fault:
+  dm_shim: false
+
+reset:
+  driver: none
+
+sla_tier_target: platinum
+
+driver_host:                     # the same workstation as the node (see the header)
+  host: D3WIN066
+  run_dir: /home/atchayah/resilience-runs-local
+
+nodes:
+  - name: pg17-local
+    role: standalone
+    topology_role: primary
+    ssh: {host: 127.0.0.1, port: 5015, user: atchayah}
+    db: {host: 127.0.0.1, port: 5435, dbname: resilience, user: harness}
+    client: {host: 127.0.0.1, port: 5435, dbname: resilience, user: harness}
+    pgdata: /var/lib/resilience-local/pg17/pgdata
+    config_file: /var/lib/resilience-local/pg17/pgdata/postgresql.conf
+    pg_bin: /usr/pgsql-17/bin
+    os_user: postgres
+    service: pg17-resilience-local.service
+    log_file: /var/lib/resilience-local/pg17/pgdata/logfile
+    # NL-N-I05's import login: LOGIN, not a superuser, no table rights of its own (the harness grants
+    # it what the load needs on its own schema resilience_load, dropped after the run); ~/.pgpass
+    loader: {host: 127.0.0.1, port: 5435, dbname: resilience, user: loader_role}
+
+safety:                          # Arch §15: default deny, plus an operator-created sentinel
+  allowlist:
+    hostname_pattern: '^D3WIN066$'
+    inventory_tag: resilience-local-pg17
+  sentinel_table: resilience.harness_target
+  max_data_fs_used_pct: 90        # standing abort: stop before the data filesystem fills
+  target_lock: {}
+
+infra:
+  - loader_login                 # node.loader: the import login for NL-N-I05
+
+phase_timeouts_s:                # as e2-u22-3
+  reset: 600
+  init: 180
+  baseline: 720
+  pre_fault: 300
+  fault_inject: 120
+  recovery: 120
+  validate: 3600
+  report: 120
+  cleanup: 600
+
+disclosures:
+  - "Workstation target for a database comparison: the harness (workload, probes, loader) runs on the same machine as the database (WSL2 on D3WIN066, 4 CPUs, 12 GB) and shares its CPU, memory and disk; the Arch §6.2 separation is not met. Results are compared only with the other local cluster (local-shaktidb) run the same way, never with a lab target."
+  - "The data directory is on a WSL2 virtual disk (ext4 in a virtual disk file on the Windows host's disk), shared with the OS and the harness's own files: results certify no storage class."
+  - "Both local clusters run the PostgreSQL 17.11 base with the same settings (only the port differs): ShaktiDB 17.11.1.0 (PostgreSQL 17.11 powered, built locally) on port 5436, community PostgreSQL 17.11 (PGDG packages, version-locked) on port 5435."
+  - "Baseline reset is not configured here: the target is not rolled back to a snapshot before a run."
+  - "Local connections use peer authentication (pg_amcheck runs as the postgres OS user); the harness and import logins use scram-sha-256 over 127.0.0.1."
