@@ -156,7 +156,8 @@ def test_every_static_difference_is_unexpected_and_named(change, part):
 
 
 def test_age_and_growth_are_expected_misfits():
-    assert "days old" in cal.fit(record(), current(), now=8200.0 + 8 * 86400)["expected"][0]
+    assert "days old" in cal.fit(record(), current(), now=8200.0 + 15 * 86400)["expected"][0]
+    assert not cal.fit(record(), current(), now=8200.0 + 13 * 86400)["expected"]       # 13 days: still usable
     assert "grew to" in cal.fit(record(), current(database_bytes=40e9), now=9000.0)["expected"][0]
     assert "smaller than" in cal.fit(record(), current(database_bytes=30e9), now=9000.0)["expected"][0]
     assert cal.fit(record(), current(database_bytes=36e9), now=9000.0)["ok"] is True     # within the 5% slack

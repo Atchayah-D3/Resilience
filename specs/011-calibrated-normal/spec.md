@@ -247,7 +247,7 @@ the baseline's other load next to the calibration's.
   cancel wait, pacing, session settings, transaction mix), derived automatically; the data-size range
   it covered; the dead-row and table/index size range it covered; and its time.
 - **FR-009**: A calibration MUST be valid only while its fingerprint matches the current state and
-  it is younger than the maximum age (NEEDS SIGN-OFF: 7 days).
+  it is younger than the maximum age (NEEDS SIGN-OFF: 14 days; 7 until 21 Dec 2026).
 - **FR-010**: A scenario whose server settings are not all on the agreed logging-only list (NEEDS
   SIGN-OFF: the list) MUST use a calibration taken with those settings applied; the harness MUST be
   able to take such a calibration, applying and restoring the settings as the scenario does.

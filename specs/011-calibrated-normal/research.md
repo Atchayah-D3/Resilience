@@ -88,7 +88,7 @@ reviews: `docs/normal-calibration-proposal.md` (v3).
     (SHA-256 of canonical JSON) for lookup; the parts are kept for naming differences.
   - **Ranges**: database size seen during calibration (valid from `DATA_LOWER_SLACK = 5%` below its
     minimum up to its maximum); dead-row share seen (recorded for the
-    reports); age ≤ `MAX_AGE_S = 7 days`. NEEDS SIGN-OFF. A **backlog** is judged per table against
+    reports); age ≤ `MAX_AGE_S = 14 days` (7 until 21 Dec 2026). NEEDS SIGN-OFF. A **backlog** is judged per table against
     autovacuum itself (10 Dec 2026): dead rows past `VACUUM_BEHIND_FACTOR = 1.5` × the table's
     autovacuum trigger, no vacuum running on it and none for `VACUUM_BEHIND_S = 600` s.
 - **Rationale**: the review's points 3 and 5; behaviour constants fingerprinted automatically

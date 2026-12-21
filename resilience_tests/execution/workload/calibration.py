@@ -50,7 +50,9 @@ SLIDE_STEP_S = 10.0                # a new sliding window every this many second
 KEEP_UP_SHARE = 0.95               # the calibration's TPS over its span, as a share of the configured rate
 MAX_ERROR_SHARE = 0.01             # failed transactions (business rollbacks are not errors), as attached.py
 DRIFT_GUARD = 0.20                 # a normal value this far from the previous calibration's (either way): flagged
-MAX_AGE_S = 7 * 86_400.0           # catches slow drift nobody named; the fingerprint catches the named changes
+MAX_AGE_S = 14 * 86_400.0          # catches slow drift nobody named; the fingerprint catches the named changes
+                                   # (was 7 days; 14 since 21 Dec 2026, the user's decision: a 2-hour calibration
+                                   # every week cost a test day, and the fingerprint and drift guard remain)
 DATA_LOWER_SLACK = 0.05            # the database may be this much smaller than the smallest size seen
 VACUUM_BEHIND_FACTOR = 1.5         # a table this far past its autovacuum trigger, not being vacuumed and ...
 VACUUM_BEHIND_S = 600.0            # ... not vacuumed for this long (10 x the default autovacuum_naptime): a backlog
