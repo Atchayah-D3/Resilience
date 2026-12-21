@@ -58,6 +58,15 @@ ROWS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
 )
 
 
+# Display-only adjustments of a panel (its query stays the one a run keeps in metrics.json):
+# Grafana reads a time from milliseconds, the server's start time is kept in seconds; "up" is 0 or 1,
+# so its axis is fixed to that range (auto-scaling around a flat 1 showed ticks 0.5, 1.5, 2).
+PANEL_DISPLAY: dict[str, dict[str, Any]] = {
+    "database_start_time_s": {"expr_suffix": " * 1000"},
+    "database_up": {"defaults": {"min": 0, "max": 1, "decimals": 0}},
+}
+
+
 # The run's markers, one switchable, coloured layer per kind of event (observer.py tags every
 # marker with its event kind; the whole-run band with "run"). A layer shows a marker only when
 # it carries all of its tags, so each layer holds exactly one kind for the selected env and node.
@@ -111,12 +120,13 @@ def build() -> dict[str, Any]:
                        "gridPos": {"h": 1, "w": 24, "x": 0, "y": y}, "panels": []})
         pid, y = pid + 1, y + 1
         for i, (name, panel_title, unit) in enumerate(items):
+            display = PANEL_DISPLAY.get(name, {})
             panels.append({
                 "id": pid, "type": "timeseries", "title": panel_title, "datasource": DATASOURCE,
                 "gridPos": {"h": 8, "w": 12, "x": 12 * (i % 2), "y": y + 8 * (i // 2)},
-                "fieldConfig": {"defaults": {"unit": unit}, "overrides": []},
+                "fieldConfig": {"defaults": {"unit": unit, **display.get("defaults", {})}, "overrides": []},
                 "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
-                "targets": [{"refId": "A", "datasource": DATASOURCE, "expr": _expr(name), "legendFormat": "__auto"}],
+                "targets": [{"refId": "A", "datasource": DATASOURCE, "expr": _expr(name) + display.get("expr_suffix", ""), "legendFormat": "__auto"}],
             })
             pid += 1
         y += 8 * ((len(items) + 1) // 2)

@@ -545,6 +545,9 @@
       },
       "fieldConfig": {
         "defaults": {
+          "decimals": 0,
+          "max": 1,
+          "min": 0,
           "unit": "short"
         },
         "overrides": []
@@ -612,7 +615,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "pg_postmaster_start_time_seconds{env=\"$env\",node=\"$node\"}",
+          "expr": "pg_postmaster_start_time_seconds{env=\"$env\",node=\"$node\"} * 1000",
           "legendFormat": "__auto",
           "refId": "A"
         }
