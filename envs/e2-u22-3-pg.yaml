@@ -1,0 +1,106 @@
+# Environment profile: the same Rocky Linux 9 lab target BDB-QA-U22-3 as e2-u22-3, but with community
+# PostgreSQL 17.11 instead of ShaktiDB 17.11.1.0 (ShaktiDB 17.11.1.0 is built on PostgreSQL 17.11).
+# Purpose: a calibration of the same common workload on plain PostgreSQL, to compare with ShaktiDB's
+# (the lead's request, 29 Dec 2026). Set up as in docs/community-postgres-calibration.md:
+#   PostgreSQL 17.11 (git tag REL_17_11) built on the target with ShaktiDB's own configure flags
+#   (pg_config --configure of /usr/pgsql-17.11.1.0), installed in /usr/pgsql-community-17.11/bin
+#   own cluster in /var/lib/resilience/pgdata-pg17 (same filesystem as ShaktiDB's), page checksums on,
+#   port 5435, ShaktiDB's postgresql.conf, postgresql.auto.conf and pg_hba.conf copied (port changed)
+#   service pg17-community-resilience.service, enabled, Restart=on-failure
+#   Only one of the two clusters runs during a calibration (the other service is stopped).
+# Everything below the header is e2-u22-3's, with the port, paths and service changed.
+# Driver host: BDB-QA-U22-2 (10.11.21.13).
+name: e2-u22-3-pg
+class: E2
+environment: lab
+
+database:
+  engine: postgresql             # adapter that serves this environment (Arch §8)
+
+storage_class: null              # declared once the storage backend is qualified (Framework §3.4)
+
+os_ssh:
+  driver: os_ssh                 # process, systemd and filesystem faults over SSH (Arch §5)
+
+noisy_neighbour:
+  injectable: false
+  driver: null
+
+storage_fault:
+  dm_shim: false                 # set true when PGDATA sits behind a dm-flakey shim (Arch §3)
+
+reset:
+  driver: none                   # snapshot reset driver, when the environment provides one
+
+sla_tier_target: platinum
+
+driver_host:                     # workload driver and marker journals, separate from the target (Arch §6.2)
+  host: 10.11.21.13
+  run_dir: /home/ldap/sivasankari/resilience-runs
+
+nodes:
+  - name: postgres-community-standalone
+    role: standalone
+    topology_role: primary
+    # This account's sudo forbids shells and signs it in automatically (no `-n`): programs are
+    # run directly, by full path (execution/remote.py `privileged`)
+    ssh: {host: 10.11.21.14, port: 5015, user: sivasankari, sudo_shell: false, sudo_noninteractive: false}
+    db: {host: 10.11.21.14, port: 5435, dbname: resilience, user: harness}
+    client: {host: 10.11.21.14, port: 5435, dbname: resilience, user: harness}
+    pgdata: /var/lib/resilience/pgdata-pg17
+    config_file: /var/lib/resilience/pgdata-pg17/postgresql.conf   # catalog server_settings are written here (SHOW config_file)
+    pg_bin: /usr/pgsql-community-17.11/bin
+    os_user: postgres
+    service: pg17-community-resilience.service
+    log_file: /var/lib/resilience/pgdata-pg17/logfile
+    # NL-N-I01's report login, created by the operator on 15 November 2026 with its own limits
+    # (CONNECTION LIMIT 4; max_parallel_workers_per_gather 2, work_mem 16MB, temp_file_limit 4GB,
+    # statement_timeout 2min) and read access to resilience_tpcc; password in ~/.pgpass
+    analytics: {host: 10.11.21.14, port: 5435, dbname: resilience, user: analytics_role}
+    # NL-N-I02's leaking module, created by the operator on 3 December 2026: CONNECTION LIMIT 20,
+    # USAGE on resilience_tpcc, SELECT and UPDATE on resilience_tpcc.district, role setting
+    # idle_in_transaction_session_timeout = 60s; pg_hba.conf line from the harness host; password in ~/.pgpass
+    leak: {host: 10.11.21.14, port: 5435, dbname: resilience, user: leaky_role}
+    # NL-N-I06b's dump directory: created once by the operator and given to the cluster's OS user
+    #   sudo /usr/bin/mkdir /var/lib/resilience/backup-scratch
+    #   sudo /usr/bin/chown postgres:postgres /var/lib/resilience/backup-scratch
+    # on the root filesystem, shared with the database (disclosed). Each run writes and removes its own
+    # resilience-backup-* directory inside it.
+    backup_dir: /var/lib/resilience/backup-scratch
+
+observability:                   # L4 (Arch §9): context only, never pass/fail -- infra/monitoring/README.md
+  prometheus_url: http://localhost:9090
+  grafana_url: http://10.11.21.13:3000             # the report links here: reachable from a browser
+  grafana_token_file: ~/.config/resilience/grafana-token
+  exporters: {node: 9100, postgres: 9187}          # postgres_exporter installed on 20 Nov 2026 (infra/monitoring/README.md)
+
+safety:                          # Arch §15: default deny, plus an operator-created sentinel
+  allowlist:
+    hostname_pattern: '^BDB-QA-U22-3$'
+    inventory_tag: resilience-lab-e2-u22-3
+  sentinel_table: resilience.harness_target
+  max_data_fs_used_pct: 90        # standing abort: stop before the data filesystem fills (operator-owned margin)
+  target_lock: {}                  # one run at a time on this target, whichever harness host starts it
+
+# Infrastructure this environment provides (docs/infra-requirements.md)
+infra:
+  - analytics_login              # node.analytics: the operator's report login for NL-N-I01
+  - leak_login                   # node.leak: the operator's leaking-module login for NL-N-I02
+  - backup_scratch_dir           # node.backup_dir: where NL-N-I06b's dump is written and removed
+
+phase_timeouts_s:                # every phase is bounded; an unbounded wait is a defect (Arch §15)
+  reset: 600
+  init: 180
+  baseline: 720                  # a 10-minute baseline (NL-N-I01) + 120 s; the scenario's warm-up is added on top
+  pre_fault: 300
+  fault_inject: 120
+  recovery: 120
+  validate: 3600                 # integrity check and TPC-C checks over large data (NL-N-I01: about 280 warehouses, ~31 GB)
+  report: 120
+  cleanup: 600
+
+disclosures:                     # stated in every report produced against this environment
+  - "Baseline reset is not configured here: the target is not rolled back to a snapshot before a run."
+  - "Storage class is not declared: results certify no storage class."
+  - "Other software runs on the target VM and shares its CPU and disk: a MailHog container and a ShaktiDB 18.6.3.0 cluster on port 5433 (/var/lib/pgsql/data-replica1); neither was stopped."
+  - "Local connections to the test cluster use trust authentication (pg_hba.conf 'local all all trust'); network access for the harness role uses scram-sha-256 from the driver host only."
