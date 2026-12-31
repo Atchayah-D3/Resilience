@@ -131,5 +131,50 @@ curl -s localhost:9090/api/v1/targets | grep -o '"scrapeUrl":"[^"]*","globalUrl"
 
 On 10.11.21.14 the "I/O pressure" graph stays empty: its kernel has no /proc/pressure (PSI is
 off unless the machine is booted with `psi=1`).
+### Throttling counters (text-file collector) -- for NL-N-E01 (spec 015)
+
+Framework NL-N-02 asks for the database unit's cgroup throttling counters (`nr_throttled`,
+`throttled_usec`) to be **exposed and alerted**. node_exporter does not read a unit's `cpu.stat`, so a
+small script copies it every second into node_exporter's **text-file collector**; Prometheus already
+scrapes node_exporter, and the alert rule `DatabaseCPUThrottled` (`prometheus-rules/resilience.yml`)
+watches it. The harness reports whether the alert fired and its detection time; it never judges a
+run by it (Arch §7.1). Without this setup the runs are judged exactly the same and the report says the
+alert was not recorded.
+
+On the target (with sudo; on 10.11.21.14 each `sudo` runs one program, no shell):
+
+```bash
+# 1. the folder node_exporter reads, writable by its account
+sudo /usr/bin/mkdir -p /var/lib/node_exporter/textfile
+sudo /usr/bin/chown node_exporter:node_exporter /var/lib/node_exporter/textfile
+
+# 2. node_exporter reads it: add the option to ExecStart (today: ExecStart=/usr/local/bin/node_exporter)
+sudo /usr/bin/sed -i 's|^ExecStart=/usr/local/bin/node_exporter$|ExecStart=/usr/local/bin/node_exporter --collector.textfile.directory=/var/lib/node_exporter/textfile|' /etc/systemd/system/node_exporter.service
+sudo /usr/bin/systemctl daemon-reload
+sudo /usr/bin/systemctl restart node_exporter
+
+# 3. the copy script and its unit (from this repository, copied to the target first)
+sudo /usr/bin/install -m 755 cgroup-textfile.sh /usr/local/bin/cgroup-textfile.sh
+sudo /usr/bin/install -m 644 cgroup-textfile.service /etc/systemd/system/cgroup-textfile.service
+sudo /usr/bin/systemctl daemon-reload
+sudo /usr/bin/systemctl enable --now cgroup-textfile.service
+
+# 4. check: four db_cgroup_cpu_* series while the database unit runs
+curl -s localhost:9100/metrics | grep '^db_cgroup_cpu'
+```
+
+On the harness host: regenerate `prometheus.yml` (it now lists `rule_files`), check it and reload:
+
+```bash
+.venv/bin/python -m resilience_tests.observability.scrape_config --env e2-u22-3 --out ~/monitoring/prometheus.yml
+~/monitoring/prometheus/promtool check config ~/monitoring/prometheus.yml
+curl -X POST localhost:9090/-/reload
+curl -s localhost:9090/api/v1/rules | grep -o '"name":"DatabaseCPUThrottled"'
+```
+
+and set `alerting: {source: prometheus}` in the env profile. To undo: `systemctl disable --now
+cgroup-textfile.service`, remove the option from node_exporter's `ExecStart`, `daemon-reload`, restart
+node_exporter, and delete the folder.
+
 Changing the dashboard: edit `metrics.py` / `dashboard.py`, then
 `python -m resilience_tests.observability.dashboard --out infra/monitoring/grafana/dashboards/resilience-run.json`.

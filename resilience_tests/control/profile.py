@@ -130,9 +130,11 @@ class OsSsh(_Model):
 
 class Alerting(_Model):
     """Where the harness reads whether monitoring raised an alert (Framework §10.6 "alerted",
-    §10.7 NL-M-05). `none`: no source is connected, so every "alerted" measure is NOT_MEASURED."""
+    §10.7 NL-M-05). `none`: no source is connected, so every "alerted" measure is NOT_MEASURED.
+    `prometheus`: the harness host's Prometheus (observability.prometheus_url), asked for the alert's
+    firing samples (observability/alerts.py; NL-N-E01's throttling alert, spec 015)."""
 
-    source: Literal["none"] = "none"
+    source: Literal["none", "prometheus"] = "none"
 
 
 class StorageFault(_Model):
@@ -261,6 +263,8 @@ class EnvProfile(_Model):
             raise ValueError("infra idle_leak_login needs every node's `idle_leak` endpoint (the idle leak's login)")
         if "loader_login" in self.infra and any(n.loader is None for n in self.nodes):
             raise ValueError("infra loader_login needs every node's `loader` endpoint (the import's login)")
+        if self.alerting.source == "prometheus" and self.observability is None:
+            raise ValueError("alerting.source prometheus needs the observability section (its prometheus_url)")
         return self
 
     def node(self, name: str) -> Node:

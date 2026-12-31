@@ -1,0 +1,155 @@
+# NL-N-E01a -- CPU limit on the database's service unit, run A1: CPUQuota=50% (external NL-N scenario,
+# not a Framework row). Source: Framework §10.6 row NL-N-02 "cgroup CPU throttling" (P0: systemctl
+# set-property ... CPUQuota=50%, no container; the counters exposed and alerted; graceful degradation,
+# no crash, no failover; contention clears, back to baseline, no recovery action); the lead's test 9;
+# docs/Resilience_Noisy_Neighbour_Scenario_Briefing.pdf card A1 + I9; spec 015.
+#
+# NL-N is split into internal (NL-N-I..) and external (NL-N-E..) scenarios of our own; this is the first
+# external one, in four runs: E01a 50% (Framework NL-N-02's level), E01b 80% and E01c 60% of the unit's
+# measured CPU use, E01d a disk-write limit.
+#
+# Next to the customers (the common TPC-C workload), the operating system limits the database unit's CPU
+# to half of one core for 6 minutes (a runtime systemd property, read back from cpu.max, removed and
+# verified by the harness; the kill switch removes it after a crash). The database is frozen every time it
+# has used its share of a 100 ms period.
+#
+# Judged (every number NEEDS SIGN-OFF except data safety and the 50%):
+#   fault_confirmed        the limit read back in force AND the unit's throttled-period counter grew
+#                          within 60 s of it
+#   proportion_ok          amplification <= 1.25: TPS loss over the hold / expected loss, the expected TPS by the service-demand
+#                          rule: min(offered rate, limit / CPU per transaction measured in the baseline);
+#                          below a 5% expected loss TPS >= 95% instead; one gate, since a rule that does
+#                          not apply is NOT_APPLICABLE and never passes
+#   probe_max_s <= 5, probe_failures == 0   every health check (new connection + SELECT 1) answered
+#   server_crash_restarts == 0, checkpoints_incomplete == 0, wal_dir_peak_ratio <= 1.5
+#   limit_restored          the limit reads back removed and the counter stopped growing
+#   rto_to_slo_s <= 60      back to normal as NL-N-I01a (TPS >= 95%, p99 <= 1.5x, 60 s straight)
+#   data safety             rpo_txn, corruption_count, structural_integrity_errors (Framework §16.3), the
+#                           TPC-C gates; the write prober's longest gap at most 5 s
+# Reported, never judged: p99, efficiency, throttled share and time, the alert and its detection time.
+# Invalid: the unit's cgroup does not hold our postmaster, a limit already in force, throttling in the
+# baseline, the limit not applied or not read back, the workload driver's loop late in the hold.
+
+id: NL-N-E01a
+name: CPU limit on the database service (A1, CPUQuota 50%)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload]
+needs_infra: [service_limits]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as the other NL-N runs
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: resource_limit
+  section: os_ssh
+  target: primary
+  duration: 360                  # 6 minutes: spans at least one checkpoint_timeout (NEEDS SIGN-OFF)
+  resource_limit:
+    resource: cpu
+    level_pct: 50                # Framework NL-N-02
+    confirm_within_s: 60         # NEEDS SIGN-OFF
+    zero_loss_below: 0.05        # NEEDS SIGN-OFF (agreed by the owner on 31 Dec 2026)
+    amplification_max: 1.25      # the briefing's number (NEEDS SIGN-OFF)
+    zero_loss_tps_min: 0.95      # NEEDS SIGN-OFF
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed
+  - baseline_cores_used          # reported
+  - hold_cores_used              # reported
+  - limit_pct                    # reported
+  - cpu_per_txn_ms               # reported
+  - expected_tps_ratio           # reported
+  - expected_loss                # reported
+  - limit_tps_loss               # reported
+  - proportion_ok                # amplification <= amplification_max, or below the zero-loss floor TPS >= zero_loss_tps_min
+  - amplification                # reported (decides proportion_ok above the floor)
+  - limit_tps_ratio_zero_loss    # reported (decides proportion_ok below the floor)
+  - efficiency                   # reported
+  - throttled_share              # reported
+  - throttled_s                  # reported
+  - oltp_tps_ratio               # reported (judged through amplification)
+  - oltp_p99_ratio               # reported, never judged
+  - probe_max_s
+  - probe_failures
+  - probes                       # reported
+  - server_crash_restarts
+  - hold_checkpoints             # reported
+  - checkpoints_incomplete
+  - wal_dir_peak_bytes           # reported
+  - wal_dir_peak_ratio
+  - limit_restored
+  - writer_max_gap_s
+  - throttling_alerted           # reported, never judged
+  - throttling_mttd_s            # reported, never judged
+  - missed_transactions          # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - proportion_ok == true
+  - probe_max_s <= 5
+  - probe_failures == 0
+  - server_crash_restarts == 0
+  - checkpoints_incomplete == 0
+  - wal_dir_peak_ratio <= 1.5
+  - limit_restored == true
+  - rto_to_slo_s <= 60
+  - writer_max_gap_s <= 5
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P0
+
+see_also: [NL-N-I05a]
+
+description: >
+  The operating system limits the database's service unit to half of one CPU core (CPUQuota=50%) for six
+  minutes next to the customers, as Framework §10.6's cgroup CPU throttling row does. The limit must
+  really throttle the database, the customers must lose no more than 1.25x the throughput the cut
+  predicts, every health check must answer within 5 s, no checkpoint may be left unfinished, the limit
+  must be removed and shown gone, and service must be back to normal within 60 s, with nothing lost or
+  damaged. External scenario of category NL-N; every number except data safety and the 50% NEEDS SIGN-OFF.

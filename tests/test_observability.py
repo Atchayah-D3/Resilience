@@ -220,6 +220,7 @@ def test_prometheus_targets_come_from_the_env_profile():
     assert jobs["node"]["static_configs"] == [{"targets": [f"{NODE.ssh.host}:9100"],
                                                "labels": {"env": LAB.name, "node": NODE.name}}]
     assert jobs["postgres"]["static_configs"][0]["targets"] == [f"{NODE.ssh.host}:9187"]
+    assert config["rule_files"] == [str(scrape_config.RULES_FILE)] and scrape_config.RULES_FILE.is_file()
     with pytest.raises(ValueError, match="observability"):
         scrape_config.build([load_profile("e2-dedicated-vm")])
 

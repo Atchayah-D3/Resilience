@@ -107,7 +107,9 @@ with `pip install -e '.[test]'` on Python 3.11+).
 | Owner B | NL-C-02, NL-C-05, NL-M-05, NL-I-01, NL-I-02 |
 
 Change another owner's scenario only with that owner (constitution, workflow section).
-Next candidates: NL-N-02 (cgroup CPU throttling, P0) with NL-R-01/02 (shared resource_limit driver).
+NL-N is split into internal (`NL-N-I..`) and external (`NL-N-E..`) scenarios of our own; no `NL-N-0x` entries.
+Built: NL-N-E01a-d (A1 + I9: CPU and disk limit on the database unit, spec 015, Framework NL-N-02).
+Next candidates: NL-R-01/02 (they can reuse the resource_limit driver).
 
 ## Working rules (summary -- the constitution is authoritative)
 

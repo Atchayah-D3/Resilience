@@ -1,0 +1,16 @@
+# The harness's own Prometheus alert rules (listed in rule_files by
+# python -m resilience_tests.observability.scrape_config). Read back by the `prometheus` alert source
+# (resilience_tests/observability/alerts.py): reported in a run's evidence, never judged (Arch §7.1,
+# Framework §2.3). Spec 015, NL-N-E01: Framework NL-N-02 asks for the cgroup throttling counters to be
+# exposed and alerted.
+groups:
+  - name: resilience
+    rules:
+      - alert: DatabaseCPUThrottled
+        # the database unit used up its CPU share in at least one 100 ms period in the last 15 s
+        # (series from infra/monitoring/cgroup-textfile.sh through node_exporter's text-file collector)
+        expr: increase(db_cgroup_cpu_throttled_periods_total[15s]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "the database unit {{ $labels.unit }} on {{ $labels.node }} is being CPU-throttled"

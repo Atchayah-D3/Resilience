@@ -25,7 +25,8 @@ FORMER_FAULT_FACT_KEY = {"idle_in_transaction": "idle_transaction", "connection_
                          "data_corruption": "data_corruption"}
 # fault types built after the move, with the fact key each keeps its detail under
 ADDED_FAULT_FACT_KEY = {"lock_pileup": "lock_pileup", "analytics_load": "analytics_load",
-                        "connection_leak": "connection_leak", "bulk_load": "bulk_load"}
+                        "connection_leak": "connection_leak", "bulk_load": "bulk_load",
+                        "resource_limit": "resource_limit"}
 ALL_FAULT_TYPES = set(FaultType.__args__)
 
 
@@ -201,12 +202,14 @@ def test_the_report_names_no_fault_and_each_fault_supplies_its_own_section():
     from resilience_tests.control.faults.during import Checkpoint
     from resilience_tests.control.faults.idle_transaction import IdleTransaction
     from resilience_tests.control.faults.lock_pileup import LockPileupFault
+    from resilience_tests.control.faults.resource_limit import ResourceLimitFault
 
     sections = faults.summary_sections()
     assert [s.__func__ for s in sections] == [
         AnalyticsLoadFault.summary_lines.__func__, ConnectionLeakFault.summary_lines.__func__,
         BulkLoadFault.summary_lines.__func__, DataCorruption.summary_lines.__func__, IdleTransaction.summary_lines.__func__,
-        LockPileupFault.summary_lines.__func__, Checkpoint.summary_lines.__func__]
+        LockPileupFault.summary_lines.__func__, ResourceLimitFault.summary_lines.__func__,
+        Checkpoint.summary_lines.__func__]
     source = Path(report.__file__).read_text()
     for fact_key in ("checkpoint_injection", "idle_transaction", "data_corruption"):
         assert fact_key not in source, f"report.py reads the {fact_key!r} fact itself"

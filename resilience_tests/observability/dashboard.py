@@ -55,6 +55,11 @@ ROWS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         ("network_receive_bytes_per_s", "Network receive", "Bps"),
         ("network_transmit_bytes_per_s", "Network transmit", "Bps"),
     )),
+    ("Database service unit (cgroup; empty without the text-file collector)", (
+        ("db_unit_cpu_cores", "Unit CPU (cores)", "short"),
+        ("db_unit_throttled_share", "Throttled share of CPU periods", "percentunit"),
+        ("db_unit_throttled_s_per_s", "Throttled time / s (summed over cores)", "s"),
+    )),
 )
 
 

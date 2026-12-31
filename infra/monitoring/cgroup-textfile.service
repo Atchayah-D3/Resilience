@@ -1,0 +1,15 @@
+# The database unit's cgroup CPU counters for node_exporter's text-file collector (spec 015).
+# Installed by the operator on the target (infra/monitoring/README.md, "Throttling counters");
+# change the unit name in ExecStart for another database unit.
+[Unit]
+Description=Resilience harness: the database unit's cgroup CPU counters for node_exporter
+After=node_exporter.service
+
+[Service]
+User=node_exporter
+ExecStart=/usr/local/bin/cgroup-textfile.sh shaktidb-resilience.service /var/lib/node_exporter/textfile
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

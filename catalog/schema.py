@@ -69,6 +69,8 @@ InfraFeature = Literal[
                                     # operator's idle_session_timeout as well; the node names it
     "loader_login",                 # a login for the bulk import (NL-N-I05), created by the operator
                                     # (LOGIN, not a superuser); the node names it
+    "service_limits",               # the SSH account may run `sudo systemctl set-property` on the node's
+                                    # database unit; cgroup v2 with the cpu and io controllers (NL-N-E01)
 ]
 
 # Framework §9 -- the 21 categories.
@@ -106,13 +108,16 @@ DEFAULT_DRIVER_SECTION = "os_ssh"
 
 FaultTarget = Literal["primary", "sync_standby"]
 
-# A Framework row is `NL-C-01`. An internal scenario -- ours, not a row of the Framework --
-# carries an `I` before its number (`NL-N-I03`): it belongs to a category but is not one of
-# the scenarios the Framework declares, so the reconciliation checks leave it out. An internal
-# scenario run in several variants names each with a letter (`NL-N-I03a`, `NL-N-I03b`).
+# A Framework row is `NL-C-01`. Our own scenarios -- not rows of the Framework -- carry a letter
+# before their number: `I` for an internal scenario (`NL-N-I03`: contention created inside the
+# database) and `E` for an external one (`NL-N-E01`: contention from outside it -- a service
+# limit, a co-tenant, the network). The noisy-neighbour category NL-N is split entirely into these
+# two (spec 015); an `E` scenario cites the Framework row it draws on in `see_also`. Both belong
+# to a category but are not scenarios the Framework declares, so the reconciliation checks leave
+# them out. One run in several variants names each with a letter (`NL-N-I03a`, `NL-N-E01b`).
 SCENARIO_ID_RE = re.compile(
-    r"^(?P<category>(?P<tier>NL|CL|DX)-[A-Z])-(?P<internal>I)?(?P<num>\d{2})(?P<variant>[a-z])?$")
-SCENARIO_REF_RE = re.compile(r"\b(?:NL|CL|DX)-[A-Z]-(?:\d{2}|I\d{2}[a-z]?)\b")
+    r"^(?P<category>(?P<tier>NL|CL|DX)-[A-Z])-(?:(?P<internal>I)|(?P<external>E))?(?P<num>\d{2})(?P<variant>[a-z])?$")
+SCENARIO_REF_RE = re.compile(r"\b(?:NL|CL|DX)-[A-Z]-(?:\d{2}|[IE]\d{2}[a-z]?)\b")
 # "Framework §7.3" / "Arch §4.2" / a bare "§13.1". The document matters: the two documents
 # have different section trees, so a citation without one cannot be checked (Arch §4.1: a
 # documentation defect must be a build failure, not a finding at the next review).
@@ -508,6 +513,48 @@ class BulkLoad(_Model):
     disk_reserve_gb: float = Field(default=10.0, ge=0)
 
 
+class ResourceLimit(_Model):
+    """A limit the operating system puts on the database's service unit (fault type resource_limit,
+    NL-N-E01, spec 015), held for fault.duration and removed by the harness: `cpu` as a CPUQuota, `disk_
+    write_iops` as an IOWriteIOPSMax. The CPU level is either fixed (`level_pct`: 50 = half of one core,
+    Framework NL-N-02) or `level_of_measured_use` x the cores the unit used over the run's baseline.
+    Every number except Framework NL-N-02's 50% is NEEDS SIGN-OFF.
+
+    `confirm_within_s`: the unit's throttled-period counter must grow within this many seconds of the
+    limit (the CPU fault confirmed). `disk_at_limit_min`: the unit's mean writes per second over the hold
+    must reach this share of `write_iops` (the disk fault confirmed). `zero_loss_below`: an expected TPS
+    loss under this counts as none, and the 95% TPS rule is judged instead of the amplification (a tiny
+    expected loss would turn the TPS's normal movement into a large ratio). `amplification_max` (TPS loss /
+    expected loss, the briefing's 1.25) and `zero_loss_tps_min` (the TPS share kept when the expected loss
+    counts as none) decide the measure `proportion_ok`: one gate whichever rule applies, because a rule
+    that does not apply is NOT_APPLICABLE and never passes in `accept`."""
+
+    resource: Literal["cpu", "disk_write_iops"]
+    level_pct: int | None = Field(default=None, ge=1, le=800)
+    level_of_measured_use: float | None = Field(default=None, gt=0, lt=1)
+    write_iops: int | None = Field(default=None, gt=0)
+    confirm_within_s: float = Field(default=60.0, gt=0)
+    disk_at_limit_min: float = Field(default=0.9, gt=0, le=1)
+    zero_loss_below: float = Field(default=0.05, ge=0, lt=1)
+    amplification_max: float = Field(default=1.25, gt=0)
+    zero_loss_tps_min: float = Field(default=0.95, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def _one_level(self) -> ResourceLimit:
+        levels = [x for x in (self.level_pct, self.level_of_measured_use) if x is not None]
+        if self.resource == "cpu":
+            if len(levels) != 1:
+                raise ValueError("resource_limit cpu needs exactly one of level_pct and level_of_measured_use")
+            if self.write_iops is not None:
+                raise ValueError("resource_limit cpu takes no write_iops (that is the disk limit)")
+        else:
+            if self.write_iops is None:
+                raise ValueError("resource_limit disk_write_iops needs write_iops")
+            if levels:
+                raise ValueError("resource_limit disk_write_iops takes no CPU level (level_pct, level_of_measured_use)")
+        return self
+
+
 class Fault(_Model):
     type: FaultType
     # The env-profile section that serves this fault type (os_ssh, power_control, ...); the
@@ -522,6 +569,7 @@ class Fault(_Model):
     analytics_load: AnalyticsLoad | None = None
     connection_leak: ConnectionLeak | None = None
     bulk_load: BulkLoad | None = None
+    resource_limit: ResourceLimit | None = None
 
     @model_validator(mode="after")
     def _driver_section(self) -> Fault:
@@ -559,6 +607,10 @@ class Fault(_Model):
         if self.bulk_load is not None and self.bulk_load.mode == "reload" and self.bulk_load.batch_rows is not None:
             raise ValueError("bulk_load mode reload loads one whole pass of the file per round: batch_rows is "
                              "only defined for mode import")
+        if (self.resource_limit is not None) != (self.type == "resource_limit"):
+            raise ValueError("fault.resource_limit is required for, and only defined for, resource_limit")
+        if self.resource_limit is not None and self.duration == "permanent":
+            raise ValueError("resource_limit is held and removed by the harness: fault.duration must be seconds")
         return self
 
 
@@ -663,8 +715,9 @@ class Scenario(_Model):
             raise ValueError(f"id {self.id} does not belong to category {self.category}")
         if TIER_OF_PREFIX[m["tier"]] != self.tier:
             raise ValueError(f"id {self.id} is tier {TIER_OF_PREFIX[m['tier']]}, not {self.tier}")
-        if m["variant"] and not m["internal"]:
-            raise ValueError(f"id {self.id}: only an internal scenario (`-I`) is run in lettered variants")
+        if m["variant"] and not (m["internal"] or m["external"]):
+            raise ValueError(f"id {self.id}: only an internal (`-I`) or external (`-E`) scenario is run in "
+                             "lettered variants")
 
         # Arch §4.3 / §15: the node ceiling is 1 everywhere; CL-X alone carries an override of 2,
         # and it is category-scoped -- no other scenario may set it.
@@ -735,8 +788,12 @@ class Scenario(_Model):
                 raise ValueError("bulk_load needs needs_infra: [loader_login] (the operator's import login)")
             if self.workload.profile != "tpcc":
                 raise ValueError("bulk_load needs workload.profile tpcc: the customers are the TPC-C workload")
-        if self.internal and self.environment.env_sensitive:
-            raise ValueError("an internal scenario is not a Framework §7.3 environment-sensitive row")
+        if self.fault.resource_limit is not None and "service_limits" not in self.needs_infra:
+            raise ValueError("resource_limit needs needs_infra: [service_limits] (sudo systemctl set-property on "
+                             "the node's unit)")
+        if (self.internal or self.external) and self.environment.env_sensitive:
+            raise ValueError(f"an {'internal' if self.internal else 'external'} scenario is not a Framework §7.3 "
+                             "environment-sensitive row")
 
         # The TPC-C workload is judged on what it exists to prove (docs/tpcc-workload-guide.md 10.3):
         # a scenario file that selects it must gate those measures, so a partial commit can never
@@ -775,6 +832,13 @@ class Scenario(_Model):
         """Ours, not a row of the Framework (`NL-N-I03`): kept out of check 2 and check 6."""
         m = SCENARIO_ID_RE.match(self.id)
         return bool(m and m["internal"])
+
+    @property
+    def external(self) -> bool:
+        """Ours, not a row of the Framework (`NL-N-E01`: contention from outside the database): kept
+        out of check 2 and check 6, as an internal scenario is."""
+        m = SCENARIO_ID_RE.match(self.id)
+        return bool(m and m["external"])
 
 
 def _strings(value: Any) -> list[str]:
@@ -874,10 +938,10 @@ def run_checks(catalog: Catalog, reference: Reference, *, complete: bool = True)
     Framework (more scenarios or P0s than declared, a wrong env_sensitive flag, too many runs)
     but not on what is merely not written yet. The release gate always uses complete=True.
 
-    Internal scenarios (`NL-N-I03`) are checked like any other by checks 1, 3, 4 and 5; checks
+    Internal and external scenarios (`NL-N-I03`, `NL-N-E01`) are checked like any other by checks 1, 3, 4 and 5; checks
     2 and 6 compare the catalog with the Framework's own rows, so they see Framework rows only."""
     s = catalog.scenarios
-    framework_rows = {sid: sc for sid, sc in s.items() if not sc.internal}
+    framework_rows = {sid: sc for sid, sc in s.items() if not (sc.internal or sc.external)}
     return [
         _check1_wellformed(catalog),
         _check2_contiguity(framework_rows, complete=complete),

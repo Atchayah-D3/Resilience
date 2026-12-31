@@ -48,6 +48,12 @@ SNAPSHOT_QUERIES: tuple[tuple[str, str], ...] = (
      'sum by (device) (rate(node_network_receive_bytes_total{{{sel},device!="lo"}}[{rate}]))'),
     ("network_transmit_bytes_per_s",
      'sum by (device) (rate(node_network_transmit_bytes_total{{{sel},device!="lo"}}[{rate}]))'),
+    # --- the database's service unit (cgroup v2 cpu.stat, through node_exporter's text-file collector:
+    # infra/monitoring/cgroup-textfile.sh; spec 015). Empty where the collector is not installed.
+    ("db_unit_cpu_cores", "rate(db_cgroup_cpu_usage_seconds_total{{{sel}}}[{rate}])"),
+    ("db_unit_throttled_share",
+     "rate(db_cgroup_cpu_throttled_periods_total{{{sel}}}[{rate}]) / (rate(db_cgroup_cpu_periods_total{{{sel}}}[{rate}]) > 0)"),
+    ("db_unit_throttled_s_per_s", "rate(db_cgroup_cpu_throttled_seconds_total{{{sel}}}[{rate}])"),
 )
 
 

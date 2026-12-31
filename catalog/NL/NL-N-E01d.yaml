@@ -1,0 +1,128 @@
+# NL-N-E01d -- disk-write limit on the database's service unit, run 9-disk: IOWriteIOPSMax 600 writes per
+# second (external NL-N scenario, not a Framework row). Source: the lead's test 9 (a disk limit next to the
+# CPU levels of Framework §10.6 row NL-N-02); docs/Resilience_Noisy_Neighbour_Scenario_Briefing.pdf card
+# A1 + I9; spec 015.
+#
+# Next to the customers, the operating system lets the database unit write at most 600 operations per
+# second to the data directory's device for 6 minutes (a runtime systemd property, read back from io.max,
+# removed and verified by the harness). Commits wait for their WAL flush and checkpoints take longer.
+#
+# Judged (every number NEEDS SIGN-OFF except data safety):
+#   fault_confirmed        the limit read back in force AND the unit's writes per second on that device
+#                          averaged at least 90% of the limit over the hold AND the commit-flush waits
+#                          (IO:WALSync) rose above the baseline's (this kernel has no pressure information)
+#   probe_max_s <= 5, probe_failures == 0, server_crash_restarts == 0, checkpoints_incomplete == 0,
+#   wal_dir_peak_ratio <= 1.5, limit_restored, rto_to_slo_s <= 60 (as NL-N-I01a), data safety
+# Reported, never judged: the customers' TPS and p99 (the briefing judges proportion for the CPU runs only),
+# the writes per second, the device, the waits.
+# Invalid: as NL-N-E01a.
+
+id: NL-N-E01d
+name: Disk-write limit on the database service (9-disk, 600 writes/s)
+tier: node_local
+category: NL-N
+applies_to: [standalone]
+
+environment:
+  classes: [E1, E2, E3, E4]
+  env_sensitive: false
+
+requires: [transactional_markers, structural_integrity_check, tpcc_workload]
+needs_infra: [service_limits]
+
+steady_state:
+  tps_min: 50                    # floor, not a throughput target; the planned rate is checked before the fault
+  p99_latency_ms_max: 3000
+  duration_s: 600                # 10 minutes of undisturbed baseline, as the other NL-N runs
+  warmup_s: 300                  # 5 minutes of warm-up, not measured
+
+workload:                        # as the common workload (attached: the running one's)
+  profile: tpcc
+  concurrency: 64
+  transaction_markers: true
+  rate_fraction_of_capacity: 0.6 # NEEDS SIGN-OFF, Framework §7.5
+  latency_from: intended_start
+  session:                       # on every customer connection, as the common workload's
+    lock_timeout: "0"
+    statement_timeout: "0"
+    transaction_timeout: "0"
+    idle_in_transaction_session_timeout: "0"
+  tpcc:
+    warehouses: by_cache
+    order_line_cache_multiple: 8
+    active_warehouses: by_cache
+    active_cache_share: 0.5
+    worker_processes: 2
+
+fault:
+  type: resource_limit
+  section: os_ssh
+  target: primary
+  duration: 360                  # 6 minutes: spans at least one checkpoint_timeout (NEEDS SIGN-OFF)
+  resource_limit:
+    resource: disk_write_iops
+    write_iops: 600              # NEEDS SIGN-OFF: the pilot shows the unit's own write rate is above it
+    disk_at_limit_min: 0.9       # NEEDS SIGN-OFF
+
+blast_radius:
+  max_nodes_affected: 1
+  environments: [lab, staging]
+
+measure:
+  - rpo_txn
+  - indeterminate_txn
+  - rto_first_write_s
+  - rto_to_slo_s
+  - corruption_count
+  - structural_integrity_errors
+  - fault_confirmed
+  - hold_cores_used              # reported
+  - disk_device                  # reported
+  - disk_writes_per_s_mean       # reported
+  - walsync_wait_share_baseline  # reported
+  - walsync_wait_share_hold      # reported
+  - oltp_tps_ratio               # reported, never judged
+  - oltp_p99_ratio               # reported, never judged
+  - probe_max_s
+  - probe_failures
+  - probes                       # reported
+  - server_crash_restarts
+  - hold_checkpoints             # reported
+  - checkpoints_incomplete
+  - wal_dir_peak_bytes           # reported
+  - wal_dir_peak_ratio
+  - limit_restored
+  - writer_max_gap_s
+  - missed_transactions          # reported
+  - partial_commits
+  - tpcc_consistency_violations
+  - aborted_markers_present
+
+accept:
+  - fault_confirmed == true
+  - probe_max_s <= 5
+  - probe_failures == 0
+  - server_crash_restarts == 0
+  - checkpoints_incomplete == 0
+  - wal_dir_peak_ratio <= 1.5
+  - limit_restored == true
+  - rto_to_slo_s <= 60
+  - writer_max_gap_s <= 5
+  - rpo_txn == 0
+  - corruption_count == 0
+  - structural_integrity_errors == 0
+  - partial_commits == 0
+  - tpcc_consistency_violations == 0
+  - aborted_markers_present == 0
+
+priority: P1
+
+see_also: [NL-N-I05a]
+
+description: >
+  The operating system lets the database's service unit write at most 600 operations per second to the
+  data directory's device for six minutes next to the customers. The limit must really hold the
+  database's writes, the commit-flush waits must show the cause, every health check must answer within
+  5 s, no checkpoint may be left unfinished, the limit must be removed and shown gone, and service must
+  be back to normal within 60 s, with nothing lost or damaged. External scenario of category NL-N; every
+  number except data safety NEEDS SIGN-OFF.
